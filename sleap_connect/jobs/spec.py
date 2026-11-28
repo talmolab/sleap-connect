@@ -52,6 +52,8 @@ class TrainJobSpec:
     model_types: List[str] = field(default_factory=list)
     labels_path: Optional[str] = None
     labels_content: Optional[str] = None
+    labels_url: Optional[str] = None
+    labels_url_headers: Optional[Dict[str, str]] = None
     val_labels_path: Optional[str] = None
     max_epochs: Optional[int] = None
     batch_size: Optional[int] = None

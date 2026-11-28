@@ -46,6 +46,12 @@ from sleap_connect.protocol_v1.errors import (
 )
 from sleap_connect.jobs.ports import choose_zmq_ports
 from sleap_connect.protocol_v1.job_paths import JobPathPolicy, config_sets_cache_dir
+from sleap_connect.protocol_v1.labels_fetch import (
+    URL_CACHE_DIR_NAME,
+    LabelsDownloadCanceled,
+    fetch_labels_url,
+    validate_labels_url,
+)
 from sleap_connect.protocol_v1.metrics import (
     JobMetricsConsumer,
     read_training_log_epochs,
@@ -201,6 +207,10 @@ class JobMethods:
         # this correctness guarantee should depend on — see
         # `_chain_post_inference`'s docstring.
         self._run_chain_locks: Dict[str, asyncio.Lock] = {}
+        # In-memory-only HTTP headers for `TrainJobSpec.labels_url` (e.g.
+        # private SLEAP Share bearer tokens). Stripped before persisting the
+        # spec to SQLite and dropped as soon as the job finishes.
+        self._url_headers: Dict[str, Dict[str, str]] = {}
 
         server.register("jobs.submit", self.submit)
         server.register("jobs.cancel", self.cancel)
@@ -239,6 +249,9 @@ class JobMethods:
         except Exception as e:
             raise ProtocolError(JOB_SPEC_INVALID, f"Invalid job spec: {e}") from e
 
+        if isinstance(spec, TrainJobSpec) and spec.labels_url is not None:
+            validate_labels_url(spec.labels_url, spec.labels_url_headers)
+
         if self.path_policy is not None:
             self.path_policy.check(spec)
 
@@ -262,6 +275,10 @@ class JobMethods:
         `jobs.submit`, the training job's submitter for chained inference.
         """
         job_id = generate_job_id()
+        if isinstance(spec, TrainJobSpec) and spec.labels_url_headers:
+            # Keep auth headers strictly in RAM, never in SQLite jobs.db.
+            self._url_headers[job_id] = dict(spec.labels_url_headers)
+            spec.labels_url_headers = None
         await self.store.create_job(job_id, spec, submitted_by=submitted_by)
         self._tasks[job_id] = asyncio.create_task(self._run_job(job_id, spec))
         return job_id
@@ -272,6 +289,7 @@ class JobMethods:
             await self._run_job_body(job_id, spec)
         finally:
             self._tasks.pop(job_id, None)
+            self._url_headers.pop(job_id, None)
 
     def queue_position(self, job_id: str) -> Optional[int]:
         """1-based place in line of a job waiting for a slot, else None."""
@@ -319,8 +337,11 @@ class JobMethods:
                 self._materialize_config_contents(spec, job_dir)
                 # An upload that names a file on the worker is a corrected
                 # copy of it: its outputs belong next to that file.
-                original_labels = spec.labels_path if spec.labels_content else None
+                is_snapshot = bool(spec.labels_content or spec.labels_url)
+                original_labels = spec.labels_path if is_snapshot else None
                 self._materialize_labels_content(spec, job_dir / "labels.slp")
+                if spec.labels_url and not spec.labels_content:
+                    await self._materialize_labels_url(job_id, spec)
                 # Like SLEAP: models next to the labels file (a snapshot's
                 # stay in the job folder), in a run folder of this job's own.
                 root = train_output_root(
@@ -332,7 +353,7 @@ class JobMethods:
                         else None
                     ),
                 )
-                if root is not None and spec.labels_content and not spec.output_dir:
+                if root is not None and is_snapshot and not spec.output_dir:
                     # So post-training inference puts its predictions there too.
                     spec.output_dir = str(root)
                 ckpt_dir = (root / "models") if root else (job_dir / "models")
@@ -388,6 +409,10 @@ class JobMethods:
                 # otherwise outlive this one and keep emitting.
                 tail_task.cancel()
             await self._finish(job_id, spec, log_path, returncode)
+        except LabelsDownloadCanceled:
+            self._cancel_requested.pop(job_id, None)
+            self._end_requested.pop(job_id, None)
+            await self._record_canceled(job_id, "canceled during download")
         except Exception as e:
             self._end_requested.pop(job_id, None)
             logging.exception(f"[jobs] Job {job_id} failed with an unexpected error")
@@ -395,6 +420,7 @@ class JobMethods:
             await self._emit(
                 job_id, "job.status", {"state": "failed", "detail": str(e)}
             )
+            await self._cancel_rest_of_run(job_id, spec)
 
     async def _honor_early_cancel(self, job_id: str) -> bool:
         """End a job as canceled if a cancel arrived before its process exists."""
@@ -613,7 +639,9 @@ class JobMethods:
                             "project": spec.project,
                             # A snapshot run's predictions go with its models.
                             "output_dir": (
-                                spec.output_dir if spec.labels_content else None
+                                spec.output_dir
+                                if (spec.labels_content or spec.labels_url)
+                                else None
                             ),
                             "run": {
                                 "id": chain_run_id,
@@ -894,6 +922,26 @@ class JobMethods:
         else:
             dest.write_bytes(raw)
             spec.labels_path = str(dest)
+
+    async def _materialize_labels_url(self, job_id: str, spec: TrainJobSpec) -> None:
+        """Stream `spec.labels_url` into `<runs_dir>/_url_cache/` and set `spec.labels_path`."""
+        if not spec.labels_url:
+            return
+        headers = self._url_headers.pop(job_id, None) or spec.labels_url_headers
+        cache_dir = self.runs_dir / URL_CACHE_DIR_NAME
+
+        async def on_progress(line: str) -> None:
+            await self._emit(job_id, "job.log", {"stream": "stdout", "line": line})
+
+        local_path = await fetch_labels_url(
+            spec.labels_url,
+            cache_dir,
+            job_id=job_id,
+            headers=headers,
+            on_progress=on_progress,
+            is_canceled=lambda: job_id in self._cancel_requested,
+        )
+        spec.labels_path = str(local_path)
 
     def _start_metrics_consumer(
         self, job_id: str, metrics_consumer: JobMetricsConsumer
@@ -1332,6 +1380,7 @@ def _spec_summary(spec) -> dict:
     """
     data = spec.to_dict()
     data.pop("labels_content", None)
+    data.pop("labels_url_headers", None)
     kind = data.get("type")
     return {
         "kind": kind,

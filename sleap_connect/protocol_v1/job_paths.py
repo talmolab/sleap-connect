@@ -94,10 +94,10 @@ class JobPathPolicy:
                     {"field": "run_name", "path": name},
                 )
 
-        if spec.output_dir and spec.labels_content:
+        uploads_labels = bool(spec.labels_content or spec.labels_url)
+        if spec.output_dir and uploads_labels:
             self._require("output_dir", spec.output_dir, roots, write=True)
 
-        uploads_labels = bool(spec.labels_content)
         reads = [
             # Checked even for an upload: one that names a file on the worker
             # is a corrected copy of it (the Connect window re-pointing its

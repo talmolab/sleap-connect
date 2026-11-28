@@ -121,6 +121,7 @@ FEATURES = [
     "output_dir",
     "media_frame",
     "track_options_v2",
+    "labels_url",
 ]
 
 
