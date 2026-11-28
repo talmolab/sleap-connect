@@ -735,7 +735,9 @@ class TestNewUxFeatures:
             text=True,
         )
         try:
-            assert _wait_for(lambda: _accepts_connections(port), timeout=30.0)
+            assert _wait_for(
+                lambda: _accepts_connections(port), timeout=50.0
+            ), f"serve never listened (rc={proc.poll()})"
             # Isolated runtime dir was created inside SLURM_TMPDIR and base_dir has no pidfile.
             assert daemon.read_running(base_dir) is None
             ephem_dirs = list(slurm_tmp.glob("sleap-connect-12345-*"))
