@@ -15,14 +15,19 @@ import asyncio
 import importlib.metadata
 import re
 import shutil
+import socket
 import subprocess
+import sys
 from typing import Any, Dict, List, Optional
 
 from sleap_connect.jobs.queue import JobQueue
-from sleap_connect.jobs.sleap_nn import sleap_nn_command
+from sleap_connect.jobs.sleap_nn import probe_sleap_nn_metadata, sleap_nn_command
 from sleap_connect.protocol_v1.server import Connection, ProtocolV1Server
 
 _TIMEOUT_SECS = 10
+_SUBPROCESS_KWARGS: dict = (
+    {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+)
 
 
 def _run(cmd: List[str]) -> Optional[str]:
@@ -31,7 +36,12 @@ def _run(cmd: List[str]) -> Optional[str]:
         return None
     try:
         out = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=_TIMEOUT_SECS, check=True
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=_TIMEOUT_SECS,
+            check=True,
+            **_SUBPROCESS_KWARGS,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -92,7 +102,14 @@ def _detect_sleap_nn_version() -> str:
 
 def _detect_hardware() -> Dict[str, Any]:
     """Everything `worker.info` reports that doesn't change while serving."""
-    return {**_detect_gpus(), "sleap_nn_version": _detect_sleap_nn_version()}
+    meta = probe_sleap_nn_metadata()
+    nn_ver = meta.get("sleap_nn_version") or _detect_sleap_nn_version()
+    result: Dict[str, Any] = {**_detect_gpus(), "sleap_nn_version": nn_ver}
+    if meta.get("sleap_io_version"):
+        result["sleap_io_version"] = meta["sleap_io_version"]
+    if isinstance(meta.get("extras"), dict):
+        result["sleap_nn_extras"] = meta["extras"]
+    return result
 
 
 # What this worker supports beyond the base protocol, for clients to check
@@ -103,20 +120,32 @@ FEATURES = [
     "sleap_outputs",
     "output_dir",
     "media_frame",
+    "track_options_v2",
 ]
 
 
 class WorkerInfoMethods:
     """Registers `worker.info` on a server."""
 
-    def __init__(self, server: ProtocolV1Server, queue: JobQueue):
+    def __init__(
+        self,
+        server: ProtocolV1Server,
+        queue: JobQueue,
+        *,
+        worker_name: Optional[str] = None,
+        ephemeral: bool = False,
+    ):
         """Register the method (hardware is detected on first use).
 
         Args:
             server: The `ProtocolV1Server` to register on.
             queue: The worker's job queue; a held slot means the worker is busy.
+            worker_name: Display name for this worker (default: hostname).
+            ephemeral: True when started with `--ephemeral` (e.g. a SLURM job).
         """
         self._queue = queue
+        self._worker_name = worker_name or socket.gethostname()
+        self._ephemeral = ephemeral
         self._hardware: Optional[Dict[str, Any]] = None
         self._lock = asyncio.Lock()
         server.register("worker.info", self.info)
@@ -130,4 +159,6 @@ class WorkerInfoMethods:
             **self._hardware,
             "busy": self._queue.running > 0,
             "features": list(FEATURES),
+            "worker_name": self._worker_name,
+            "ephemeral": self._ephemeral,
         }

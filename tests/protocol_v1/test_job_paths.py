@@ -155,6 +155,22 @@ class TestConfigContents:
         weights = f"model_config:\n  pretrained_backbone_weights: {outside}/w.ckpt\n"
         _refused(policy, Train(config_contents=[weights]))
 
+    def test_init_from_and_distillation_teacher_paths_are_checked(self, layout):
+        shared, outside, *_, policy = layout
+        init_from_out = f"model_config:\n  init_from:\n    path: {outside}/model\n"
+        _refused(policy, Train(config_contents=[init_from_out]))
+        init_from_in = f"model_config:\n  init_from:\n    path: {shared}/model\n"
+        policy.check(Train(config_contents=[init_from_in]))
+
+        teacher_out = (
+            f"trainer_config:\n  distillation:\n    teacher: {outside}/teacher\n"
+        )
+        _refused(policy, Train(config_contents=[teacher_out]))
+        teacher_in = (
+            f"trainer_config:\n  distillation:\n    teacher: {shared}/teacher\n"
+        )
+        policy.check(Train(config_contents=[teacher_in]))
+
     def test_path_mappings_apply_before_checking(self, layout):
         shared, *_, policy = layout
         cfg = self._cfg(test_file_path="/Volumes/lab/t.mp4")

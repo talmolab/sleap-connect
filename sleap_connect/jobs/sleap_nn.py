@@ -19,27 +19,184 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional, Tuple
 
 _EXE = "sleap-nn.exe" if sys.platform == "win32" else "sleap-nn"
 _PYTHON = "python.exe" if sys.platform == "win32" else "python"
+
+# First sleap-nn release where `sleap-nn predict` is reliable end-to-end
+# (matches sleap-app's MIN_SLEAP_NN_PREDICT_VERSION).
+MIN_PREDICT_VERSION = "0.3.2"
 
 # Importing the training code pulls in torch and friends: slow on a cold
 # start (several seconds), so give it room.
 CHECK_TIMEOUT_SECS = 120
 
+_SUBPROCESS_KWARGS: dict = (
+    {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+)
+
+_PEP440_RE = re.compile(
+    r"^v?(\d+(?:\.\d+)*)"
+    r"(?:[._-]?(a|alpha|b|beta|rc|c)(\d*))?"
+    r"(?:[._-]?post(\d*))?"
+    r"(?:[._-]?dev(\d*))?"
+    r"(?:\+[A-Za-z0-9._-]+)?$",
+    re.IGNORECASE,
+)
+
 _CHECK_SCRIPT = """\
-import json, sleap_nn, sleap_nn.train, torch
+import importlib.metadata, importlib.util, json, sleap_nn, sleap_nn.train, torch
+def _ver(name):
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+def _has(*mods):
+    return all(importlib.util.find_spec(m) is not None for m in mods)
 cuda = torch.cuda.is_available()
 mps = getattr(torch.backends, "mps", None)
 print(json.dumps({
     "version": getattr(sleap_nn, "__version__", None),
+    "sleap_io_version": _ver("sleap-io"),
+    "extras": {
+        "backbones": _has("timm", "transformers"),
+        "export": _has("onnx", "onnxruntime"),
+        "tensorrt": _has("tensorrt"),
+    },
     "torch": torch.__version__,
     "cuda": cuda,
     "gpu": torch.cuda.get_device_name(0) if cuda else None,
     "mps": bool(mps and mps.is_available()),
 }))
 """
+
+_FAST_META_SCRIPT = """\
+import importlib.metadata, importlib.util, json
+def _ver(name):
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+def _has(*mods):
+    return all(importlib.util.find_spec(m) is not None for m in mods)
+print(json.dumps({
+    "sleap_nn_version": _ver("sleap-nn"),
+    "sleap_io_version": _ver("sleap-io"),
+    "extras": {
+        "backbones": _has("timm", "transformers"),
+        "export": _has("onnx", "onnxruntime"),
+        "tensorrt": _has("tensorrt"),
+    },
+}))
+"""
+
+_cached_version_key: Optional[str] = None
+_cached_version_val: Optional[str] = None
+
+
+def parse_pep440(version: Optional[str]) -> Optional[Tuple]:
+    """Parse a PEP 440 version into a comparable tuple, or None if unparseable."""
+    if not version:
+        return None
+    m = _PEP440_RE.match(version.strip())
+    if not m:
+        return None
+    release = tuple(int(n) for n in m.group(1).split("."))
+    pre_tag = m.group(2).lower() if m.group(2) else None
+    pre_num = int(m.group(3)) if m.group(3) else 0
+    has_post = m.group(4) is not None
+    post_num = int(m.group(4)) if m.group(4) else 0
+    has_dev = m.group(5) is not None
+    dev_num = int(m.group(5)) if m.group(5) else 0
+
+    stage = 3  # final
+    stage_num = 0
+    if pre_tag:
+        stage = (
+            0 if pre_tag in ("a", "alpha") else (1 if pre_tag in ("b", "beta") else 2)
+        )
+        stage_num = pre_num
+    elif has_post:
+        stage = 4
+        stage_num = post_num
+    elif has_dev:
+        stage = -1
+        stage_num = dev_num
+
+    # Trailing .devN on a pre/post release sorts before the non-dev release.
+    dev_key = (0, dev_num) if (has_dev and stage != -1) else (1, 0)
+    return (release, stage, stage_num, dev_key)
+
+
+def compare_pep440(a: Optional[str], b: Optional[str]) -> Optional[int]:
+    """Compare two PEP 440 version strings (-1, 0, 1), or None if unparseable."""
+    pa, pb = parse_pep440(a), parse_pep440(b)
+    if pa is None or pb is None:
+        return None
+    ra, rb = pa[0], pb[0]
+    width = max(len(ra), len(rb))
+    ra_pad = ra + (0,) * (width - len(ra))
+    rb_pad = rb + (0,) * (width - len(rb))
+    ka = (ra_pad, *pa[1:])
+    kb = (rb_pad, *pb[1:])
+    return -1 if ka < kb else (1 if ka > kb else 0)
+
+
+def sleap_nn_supports_predict(version: Optional[str] = None) -> bool:
+    """Whether `sleap-nn` supports the unified `predict` subcommand (>= 0.3.2).
+
+    Returns True when the version is unknown/unparseable so newer installs are
+    never held back on the legacy `track` pipeline (mirrors sleap-app's
+    `isPredictSupported`).
+    """
+    ver = version if version is not None else detect_sleap_nn_version()
+    if not ver:
+        return True
+    cmp = compare_pep440(ver, MIN_PREDICT_VERSION)
+    return True if cmp is None else cmp >= 0
+
+
+def probe_sleap_nn_metadata(timeout: float = 15.0) -> Dict[str, object]:
+    """Fast metadata probe (versions + installed extras) without importing torch."""
+    bundled = bundled_sleap_nn()
+    found = str(bundled) if bundled is not None else shutil.which("sleap-nn")
+    if found is None:
+        return {}
+    python = _python_for(Path(found))
+    if python is None:
+        return {}
+    try:
+        out = subprocess.run(
+            [python, "-c", _FAST_META_SCRIPT],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            **_SUBPROCESS_KWARGS,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if out.returncode != 0:
+        return {}
+    try:
+        return json.loads(out.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return {}
+
+
+def detect_sleap_nn_version() -> Optional[str]:
+    """Installed `sleap-nn` version (cached per resolved executable), or None."""
+    global _cached_version_key, _cached_version_val
+    cmd = sleap_nn_command()
+    if cmd == _cached_version_key and _cached_version_val is not None:
+        return _cached_version_val
+    meta = probe_sleap_nn_metadata()
+    ver = meta.get("sleap_nn_version") if isinstance(meta, dict) else None
+    if isinstance(ver, str) and ver:
+        _cached_version_key = cmd
+        _cached_version_val = ver
+        return ver
+    return None
 
 
 def bundled_sleap_nn() -> Optional[Path]:
@@ -76,6 +233,8 @@ class SleapNNCheck:
     path: Optional[str]
     bundled: bool = False
     version: Optional[str] = None
+    sleap_io_version: Optional[str] = None
+    extras: Optional[Dict[str, bool]] = None
     error: Optional[str] = None
     torch: Optional[str] = None
     cuda: bool = False
@@ -154,7 +313,11 @@ def check_sleap_nn(timeout: float = CHECK_TIMEOUT_SECS) -> SleapNNCheck:
         # Can't find its Python (e.g. a Windows launcher): the version only.
         try:
             out = subprocess.run(
-                [found, "--version"], capture_output=True, text=True, timeout=30
+                [found, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                **_SUBPROCESS_KWARGS,
             )
             match = re.search(r"(\d+\.\d+[\w.+-]*)", out.stdout)
             check.version = match.group(1) if match else None
@@ -168,6 +331,7 @@ def check_sleap_nn(timeout: float = CHECK_TIMEOUT_SECS) -> SleapNNCheck:
             capture_output=True,
             text=True,
             timeout=timeout,
+            **_SUBPROCESS_KWARGS,
         )
     except subprocess.TimeoutExpired:
         check.error = f"importing sleap-nn took longer than {timeout:.0f}s"
@@ -183,6 +347,9 @@ def check_sleap_nn(timeout: float = CHECK_TIMEOUT_SECS) -> SleapNNCheck:
     except (ValueError, IndexError):
         return check
     check.version = info.get("version")
+    check.sleap_io_version = info.get("sleap_io_version")
+    extras = info.get("extras")
+    check.extras = extras if isinstance(extras, dict) else None
     check.torch = info.get("torch")
     check.cuda = bool(info.get("cuda"))
     check.gpu = info.get("gpu")

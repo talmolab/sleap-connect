@@ -20,7 +20,7 @@ import re
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import List, Optional, Tuple, Union
+from typing import List, Optional, Sequence, Tuple, Union
 
 from sleap_connect.config import MountConfig
 from sleap_connect.worker.file_manager import FileManager
@@ -159,12 +159,20 @@ class SharedFolderFileManager(FileManager):
         shared: SharedFolders,
         data_dir: Path,
         serve_folder: Optional[Path] = None,
+        extra_excluded_dirs: Sequence[Path] = (),
     ):
         """Wrap `shared` for the `fs.*` methods."""
         self._shared = shared
         self._data_dir = Path(data_dir).resolve()
+        self._excluded_dirs = (
+            self._data_dir,
+            *(Path(d).resolve() for d in extra_excluded_dirs),
+        )
         self._serve_folder = serve_folder
         super().__init__()
+
+    def _is_excluded(self, resolved: Path) -> bool:
+        return any(_within(resolved, d) for d in self._excluded_dirs)
 
     @property
     def mounts(self) -> list:  # type: ignore[override]
@@ -195,7 +203,7 @@ class SharedFolderFileManager(FileManager):
             resolved = Path(path).resolve()
         except (OSError, ValueError):
             return super().stat_path(path)
-        if self._is_path_allowed(resolved) or _within(resolved, self._data_dir):
+        if self._is_path_allowed(resolved) or self._is_excluded(resolved):
             return super().stat_path(path)
         if not resolved.exists():
             return {
@@ -214,6 +222,6 @@ class SharedFolderFileManager(FileManager):
             resolved = path.resolve()
         except (OSError, ValueError):
             return False
-        if _within(resolved, self._data_dir):
+        if self._is_excluded(resolved):
             return False
         return super()._is_path_allowed(resolved)

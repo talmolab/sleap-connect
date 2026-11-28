@@ -123,6 +123,26 @@ class PendingPairings:
             iroh=iroh,
         )
 
+    def register(self, secret: str, expires_at: float) -> None:
+        """Register an externally generated one-time secret (e.g. a `sleap2` invite).
+
+        Persists atomically to `path` when configured so an already-running
+        worker picks it up live via `claim`.
+        """
+        if self._path is not None:
+            self._secrets = self._load()
+        self._secrets[secret] = float(expires_at)
+        self._prune_expired()
+        if self._path is not None:
+            self._save()
+
+    def is_pending(self, secret: str) -> bool:
+        """Whether `secret` is currently registered and unexpired."""
+        if self._path is not None:
+            self._secrets = self._load()
+        self._prune_expired()
+        return secret in self._secrets
+
     def claim(self, secret: str) -> bool:
         """Consume a pairing secret if it's valid and unexpired.
 

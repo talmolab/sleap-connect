@@ -181,6 +181,9 @@ async def start_worker_server(
     iroh_preset: Optional[Any] = None,
     enable_metrics: bool = False,
     iroh_online_timeout: Optional[float] = None,
+    worker_name: Optional[str] = None,
+    ephemeral: bool = False,
+    trust_store_dir: Optional[Path] = None,
 ) -> WorkerServer:
     """Assemble every protocol v1 piece and start listening.
 
@@ -238,7 +241,9 @@ async def start_worker_server(
         blob_port = 0 if port == 0 else port + DEFAULT_BLOB_PORT_OFFSET
 
     identity = WorkerIdentity(identity_path(data_dir))
-    trust_store = open_trust_store(data_dir)
+    trust_store = open_trust_store(
+        Path(trust_store_dir) if trust_store_dir is not None else data_dir
+    )
     pending_pairings = PendingPairings(path=pairing_path(data_dir))
 
     store = JobStore(job_store_path(data_dir))
@@ -274,7 +279,12 @@ async def start_worker_server(
         )
         AuthMethods(server, identity, trust_store, pending_pairings)
         queue = JobQueue(max_concurrent=1)
-        WorkerInfoMethods(server, queue)
+        WorkerInfoMethods(
+            server,
+            queue,
+            worker_name=worker_name,
+            ephemeral=ephemeral,
+        )
         MediaMethods(server)
         job_methods = JobMethods(
             server,

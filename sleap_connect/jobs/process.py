@@ -168,6 +168,17 @@ async def spawn_detached(
     exit_path = exit_code_path(log_path)
     exit_path.unlink(missing_ok=True)
 
+    popen_kwargs: dict = {}
+    if sys.platform == "win32":
+        # `start_new_session=True` is ignored on Windows; CREATE_NO_WINDOW +
+        # CREATE_NEW_PROCESS_GROUP avoids blank console popups and keeps jobs
+        # alive if the worker exits.
+        popen_kwargs["creationflags"] = (
+            subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+
     with open(log_path, "ab", buffering=0) as log_file:
         # Popen, not asyncio's subprocess support: see `JobProcess`.
         process = JobProcess(
@@ -177,7 +188,7 @@ async def spawn_detached(
                 stderr=subprocess.STDOUT,
                 cwd=cwd,
                 env=env,
-                start_new_session=True,
+                **popen_kwargs,
             )
         )
     # `log_file` is closed here in the parent, but the child received its own

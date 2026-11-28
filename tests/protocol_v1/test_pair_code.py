@@ -15,14 +15,21 @@ import pytest
 from sleap_connect.protocol_v1.iroh_live import build_iroh_section
 from sleap_connect.protocol_v1.pair_code import (
     CODE_PREFIX,
+    INVITE_PREFIX,
     RELAY_TABLE,
     PairCodeError,
+    PairInvite,
     decode_pair_code,
+    decode_pair_invite,
     encode_pair_code,
+    encode_pair_invite,
+    is_pair_code,
+    is_pair_invite,
 )
 from sleap_connect.protocol_v1.pairing import PairingTicket
 
 VECTORS_PATH = Path(__file__).parent / "pair_code_vectors.json"
+INVITE_VECTORS_PATH = Path(__file__).parent / "pair_invite_vectors.json"
 
 
 def _b64u(n: int, start: int = 0) -> str:
@@ -246,6 +253,71 @@ class TestCaseInsensitivity:
         code = encode_pair_code(ticket)
 
         assert decode_pair_code(f"  \n{code}\t ") == ticket
+
+    def test_internal_line_wraps_and_surrounding_terminal_text_are_tolerated(self):
+        ticket = _ticket(
+            addrs=["ws://192.168.1.42:9631"],
+            iroh=build_iroh_section(NODE_ID, RELAY_TABLE[0], []),
+        )
+        code = encode_pair_code(ticket)
+        wrapped = f"{code[:40]}\r\n{code[40:80]}  \n{code[80:]}"
+        assert decode_pair_code(wrapped) == ticket
+
+        dirty = f"Pairing code\n  {code[:50]}\n{code[50:]}\nExpires in 300 seconds.\n"
+        assert is_pair_code(dirty) is True
+        assert decode_pair_code(dirty) == ticket
+
+
+class TestPairInvite:
+    """Tests for `sleap2` app-generated invite codes and shared vectors."""
+
+    def test_round_trip_web_only_and_desktop(self):
+        app_id = _b64u(32, 11)
+        web = PairInvite(secret=SECRET, expires_at=1_700_003_600.0, ws_port=9631)
+        web_code = encode_pair_invite(web)
+        assert web_code.startswith(INVITE_PREFIX)
+        assert len(web_code) <= 52
+        assert is_pair_invite(web_code) is True
+        assert decode_pair_invite(web_code) == web
+
+        desktop = PairInvite(
+            secret=SECRET,
+            expires_at=1_700_003_600.0,
+            app_iroh_id=app_id,
+            relay_url=RELAY_TABLE[2],
+            ws_port=9631,
+        )
+        desktop_code = encode_pair_invite(desktop)
+        assert desktop_code.startswith(INVITE_PREFIX)
+        assert decode_pair_invite(f"  {desktop_code[:45]}\n{desktop_code[45:]}") == desktop
+
+    def test_shared_invite_vectors(self):
+        vectors = json.loads(INVITE_VECTORS_PATH.read_text())
+        assert len(vectors) >= 4
+        for v in vectors:
+            inv_d = v["invite"]
+            inv = PairInvite(
+                secret=inv_d["secret"],
+                expires_at=float(inv_d["expires_at"]),
+                app_iroh_id=inv_d["app_iroh_id"],
+                relay_url=inv_d["relay_url"],
+                ws_port=inv_d["ws_port"],
+            )
+            assert encode_pair_invite(inv) == v["code"], v["description"]
+            assert decode_pair_invite(v["code"]) == inv, v["description"]
+
+    def test_rejects_bad_prefix_checksum_and_empty_flags(self):
+        with pytest.raises(PairCodeError):
+            decode_pair_invite("sleap1abc")
+        with pytest.raises(ValueError):
+            encode_pair_invite(PairInvite(secret=SECRET, expires_at=1_700_003_600.0))
+        code = encode_pair_invite(
+            PairInvite(secret=SECRET, expires_at=1_700_003_600.0, ws_port=9631)
+        )
+        i = len(code) // 2
+        bad = code[:i] + ("a" if code[i] != "a" else "b") + code[i + 1 :]
+        with pytest.raises(PairCodeError, match="checksum"):
+            decode_pair_invite(bad)
 
 
 @pytest.fixture(scope="module")

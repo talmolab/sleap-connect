@@ -568,3 +568,221 @@ class TestForegroundSigterm:
         assert proc.returncode == 0, output
         assert "Traceback" not in output
         assert not daemon.pid_path(tmp_path).exists()
+
+
+class TestNewUxFeatures:
+    """Tests for Windows flags, NFS host safety, silent share, SLURM, ephemeral, idempotent serve, and --pair."""
+
+    def test_pidfile_records_hostname_and_protects_remote_host_nfs_lock(self, tmp_path):
+        daemon.pid_path(tmp_path).write_text(
+            json.dumps({"pid": 999999, "started_at": 1.0, "hostname": "other-slurm-node"})
+        )
+        running = daemon.read_running(tmp_path)
+        assert running is not None
+        assert daemon.is_different_host(running) is True
+        # Must NOT delete the remote host's pidfile!
+        assert daemon.pid_path(tmp_path).exists()
+
+        with pytest.raises(daemon.DifferentHostRunningError, match="other-slurm-node"):
+            daemon.acquire_pidfile(tmp_path)
+
+        with pytest.raises(daemon.DifferentHostRunningError, match="other-slurm-node"):
+            daemon.stop_running(tmp_path)
+
+    def test_windows_daemon_and_job_spawn_use_create_no_window(self, tmp_path, monkeypatch):
+        from sleap_connect.jobs import process as jobs_process
+        from sleap_connect.jobs.store import JobStore
+        import asyncio
+
+        CREATE_NO_WINDOW = 0x08000000
+        CREATE_NEW_PROCESS_GROUP = 0x00000200
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", CREATE_NO_WINDOW, raising=False)
+        monkeypatch.setattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", CREATE_NEW_PROCESS_GROUP, raising=False
+        )
+
+        captured_daemon = {}
+
+        class _FakeProc:
+            pid = os.getpid()
+            returncode = 0
+
+            def poll(self):
+                return None
+
+        def _fake_popen_daemon(cmd, **kwargs):
+            captured_daemon.update(kwargs)
+            daemon.write_ready(daemon.ready_path(tmp_path), {"pid": os.getpid()})
+            return _FakeProc()
+
+        monkeypatch.setattr(daemon.subprocess, "Popen", _fake_popen_daemon)
+        daemon.spawn_daemon(["serve"], tmp_path, ready_timeout=2.0)
+        assert captured_daemon["creationflags"] == (
+            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        )
+
+        captured_job = {}
+
+        def _fake_popen_job(cmd, **kwargs):
+            captured_job.update(kwargs)
+            return _FakeProc()
+
+        monkeypatch.setattr(jobs_process.subprocess, "Popen", _fake_popen_job)
+
+        async def _spawn_job():
+            async with JobStore(tmp_path / "jobs.sqlite") as store:
+                from sleap_connect.jobs.spec import TrainJobSpec
+
+                await store.create_job("j1", TrainJobSpec(config_path="/x.yaml"))
+                await jobs_process.spawn_detached(
+                    ["echo", "hi"], job_id="j1", store=store, log_path=tmp_path / "j1.log"
+                )
+
+        asyncio.run(_spawn_job())
+        assert captured_job["creationflags"] == (
+            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        )
+        assert "start_new_session" not in captured_job
+
+    def test_serve_silently_auto_shares_cwd_without_yes_and_is_idempotent(self, tmp_path):
+        from sleap_connect.protocol_v1.runner import open_shared_folders
+
+        data_dir = tmp_path / "state"
+        folder_a = tmp_path / "exp_a"
+        folder_b = tmp_path / "exp_b"
+        folder_a.mkdir()
+        folder_b.mkdir()
+        port = _free_port()
+
+        first = _run_cli(*_serve_args(data_dir, port), cwd=folder_a)
+        assert first.returncode == 0, first.stdout + first.stderr
+        try:
+            shared = [Path(f.path) for f in open_shared_folders(data_dir).list()]
+            assert shared == [folder_a.resolve()]
+
+            # Re-running compatible `serve` in another folder reuses the running worker
+            # and shares the new folder live instead of failing!
+            second = _run_cli(
+                "serve", "--data-dir", str(data_dir), "--no-metrics", cwd=folder_b
+            )
+            assert second.returncode == 0, second.stdout + second.stderr
+            assert "already running" in second.stdout
+            shared_after = [Path(f.path) for f in open_shared_folders(data_dir).list()]
+            assert set(shared_after) == {folder_a.resolve(), folder_b.resolve()}
+        finally:
+            _run_cli("serve", "--stop", "--data-dir", str(data_dir))
+
+    def test_serve_never_auto_installs_shell_hook(self, tmp_path):
+        fake_home = tmp_path / "home"
+        fake_home.mkdir()
+        data_dir = tmp_path / "state"
+        port = _free_port()
+        env = {
+            "HOME": str(fake_home),
+            "SHELL": "/bin/zsh",
+            "SLEAP_CONNECT_HOME": str(fake_home / ".sleap-connect"),
+        }
+        started = _run_cli(*_serve_args(data_dir, port), env=env)
+        assert started.returncode == 0, started.stdout + started.stderr
+        try:
+            assert not (fake_home / ".zshrc").exists()
+        finally:
+            _run_cli("serve", "--stop", "--data-dir", str(data_dir), env=env)
+
+    @posix_only
+    def test_slurm_env_auto_foregrounds_and_ephemeral_inherits_trust(self, tmp_path):
+        from sleap_connect.protocol_v1.runner import (
+            open_shared_folders,
+            open_trust_store,
+        )
+
+        base_dir = tmp_path / "base"
+        slurm_tmp = tmp_path / "slurm_tmp"
+        project = tmp_path / "project"
+        slurm_tmp.mkdir()
+        project.mkdir()
+        open_trust_store(base_dir).add_trusted("trusted-client-node", {"device_name": "Mac"})
+        open_shared_folders(base_dir).add(project.resolve())
+
+        port = _free_port()
+        blob_port = _free_port()
+        proc = subprocess.Popen(
+            [
+                *_CLI,
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--blob-port",
+                str(blob_port),
+                "--data-dir",
+                str(base_dir),
+                "--no-iroh",
+                "--no-metrics",
+                "--ephemeral",
+            ],
+            cwd=project,
+            env={
+                **os.environ,
+                "SLURM_JOB_ID": "12345",
+                "SLURM_TMPDIR": str(slurm_tmp),
+                "SLEAP_CONNECT_SKIP_SLEAP_NN_CHECK": "1",
+            },
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            assert _wait_for(lambda: _accepts_connections(port), timeout=30.0)
+            # Isolated runtime dir was created inside SLURM_TMPDIR and base_dir has no pidfile.
+            assert daemon.read_running(base_dir) is None
+            ephem_dirs = list(slurm_tmp.glob("sleap-connect-12345-*"))
+            assert len(ephem_dirs) == 1
+            proc.send_signal(signal.SIGTERM)
+            output, _ = proc.communicate(timeout=30)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+        assert proc.returncode == 0, output
+        assert "Detected SLURM environment" in output
+        assert "(SLURM 12345)" in output
+        assert "Paired devices: 1" in output
+        # Ephemeral runtime directory is cleaned up on exit.
+        assert list(slurm_tmp.glob("sleap-connect-12345-*")) == []
+
+    def test_serve_pair_registers_invite_secret_via_flag_and_env(self, tmp_path):
+        import base64
+        from sleap_connect.protocol_v1.pair_code import PairInvite, encode_pair_invite
+        from sleap_connect.protocol_v1.pairing import PendingPairings
+        from sleap_connect.protocol_v1.runner import pairing_path
+
+        secret = base64.urlsafe_b64encode(b"abcdefghijklmnop").rstrip(b"=").decode()
+        invite_code = encode_pair_invite(
+            PairInvite(secret=secret, expires_at=time.time() + 3600, ws_port=9631)
+        )
+        data_dir = tmp_path / "state"
+        port = _free_port()
+        started = _run_cli(
+            *_serve_args(data_dir, port),
+            env={"SLEAP_CONNECT_PAIR": invite_code, "SLEAP_CONNECT_SKIP_SLEAP_NN_CHECK": "1"},
+        )
+        assert started.returncode == 0, started.stdout + started.stderr
+        try:
+            assert PendingPairings(path=pairing_path(data_dir)).is_pending(secret) is True
+        finally:
+            _run_cli("serve", "--stop", "--data-dir", str(data_dir))
+
+    def test_cli_prefix_detects_uvx_cache(self, monkeypatch):
+        from sleap_connect.protocol_v1 import cli as v1_cli
+
+        monkeypatch.setattr(
+            sys, "executable", "/Users/u/.cache/uv/archive-v0/abc/bin/python"
+        )
+        assert v1_cli._cli_prefix() == "uvx sleap-connect"
+
+        monkeypatch.setattr(sys, "executable", "/usr/local/bin/python")
+        monkeypatch.setattr(v1_cli.shutil, "which", lambda name: "/usr/local/bin/sleap-connect")
+        assert v1_cli._cli_prefix() == "sleap-connect"

@@ -22,10 +22,27 @@ async def test_reports_hardware_and_live_busy_state(monkeypatch):
     info = await methods.info({}, conn=None)
     assert {k: info[k] for k in _FAKE_HARDWARE} == _FAKE_HARDWARE
     assert info["busy"] is False
-    assert {"shared_folders", "path_checks", "media_frame"} <= set(info["features"])
+    assert {"shared_folders", "path_checks", "media_frame", "track_options_v2"} <= set(
+        info["features"]
+    )
+    assert isinstance(info["worker_name"], str) and info["worker_name"]
+    assert info["ephemeral"] is False
 
     async with queue.slot():
         assert (await methods.info({}, conn=None))["busy"] is True
+
+
+async def test_reports_custom_worker_name_and_ephemeral_flag(monkeypatch):
+    monkeypatch.setattr(worker_info, "_detect_hardware", lambda: dict(_FAKE_HARDWARE))
+    methods = WorkerInfoMethods(
+        ProtocolV1Server(node_id="n"),
+        JobQueue(max_concurrent=1),
+        worker_name="gpu-node-4 (SLURM 99)",
+        ephemeral=True,
+    )
+    info = await methods.info({}, conn=None)
+    assert info["worker_name"] == "gpu-node-4 (SLURM 99)"
+    assert info["ephemeral"] is True
 
 
 async def test_is_registered_on_the_server(monkeypatch):

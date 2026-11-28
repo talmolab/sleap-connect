@@ -9,40 +9,28 @@ from [sleap-app](https://app.sleap.ai), with no account or server in between.
 
 ## Quick start
 
-**1. Install on the GPU machine.** The `nn` extra installs [sleap-nn](https://nn.sleap.ai), which runs
-the training and inference jobs, along with the worker; `--torch-backend auto` picks the PyTorch build
-for your GPU:
+**1. Open Connect in sleap-app.** In [app.sleap.ai](https://app.sleap.ai) (same machine / SSH tunnel) or the SLEAP desktop app (remote GPU machines anywhere), open **Connect → Add a worker** and copy the one-liner.
 
-```bash
-uv tool install --python 3.11 "sleap-connect[nn]" --torch-backend auto
-```
-
-Check the machine is ready with `sleap-connect doctor`: it shows the GPU, and whether sleap-nn can start.
-
-**2. Start the worker in your data folder.**
+**2. Run it in your data folder on the GPU machine** (requires [uv](https://docs.astral.sh/uv/)):
 
 ```bash
 cd /path/to/your/data
-sleap-connect serve
+uvx --python 3.11 --from "sleap-connect[nn]" --torch-backend auto sleap-connect serve --pair sleap2...
 ```
 
-Or name the folder instead of `cd`-ing into it: `sleap-connect serve /path/to/your/data` (handy with
-`uv run`). The first time, it asks whether to share this folder with the devices you pair. Answer **y**:
-they can then browse it, and their jobs can read and write inside it. The answer is remembered.
+For the **SLP 3.0 / `sleap-nn 0.4` pre-release** (includes `sleap-nn[torch,backbones]>=0.4.0a0` and `sleap-io>=0.10.0a0`):
 
-The worker then runs in the background: you get your prompt back, and it keeps running after you
-close the terminal or log out. Check on it with `sleap-connect status` and stop it with
-`sleap-connect serve --stop`. So you don't forget it's running, new terminals show a one-line
-reminder while it is (`sleap-connect shell-hook uninstall` removes it). Use `--foreground` to keep it
-attached to the terminal instead.
+```bash
+uvx --python 3.11 --from "sleap-connect[nn]>=0.1.0a0" --torch-backend auto sleap-connect serve --pair sleap2...
+```
 
-Once it's running, `serve` prints a **pairing code**: one line starting with `sleap1`. It works once
-and expires after 5 minutes; `sleap-connect pair` prints a new one (for another device, or if it
-expired).
+`serve` automatically shares the folder you run it in (and its subfolders) with paired devices — no interactive prompt — starts the worker, and pairs automatically back to SLEAP with zero copy-back.
 
-**3. Pair from sleap-app.** In [app.sleap.ai](https://app.sleap.ai) or the desktop app, open
-**Connect → Pair a worker** and paste the code. Then train or run inference from the Training
-panel or the Connect window.
+- **Persistent install (optional):** `uv tool install --python 3.11 "sleap-connect[nn]" --torch-backend auto` puts `sleap-connect` directly on your `PATH`.
+- **Check / stop:** `uvx sleap-connect status` and `uvx sleap-connect serve --stop` (or `sleap-connect status` / `sleap-connect serve --stop` if installed with `uv tool install`).
+- **SLURM / non-interactive clusters:** `serve` detects `SLURM_JOB_ID`, `PBS_JOBID`, `LSB_JOBID`, `SGE_TASK_ID`, `RUNAI_JOB_NAME`, and `KUBERNETES_SERVICE_HOST` and stays in the foreground automatically (pass `--background` to override). For parallel multi-node jobs sharing an NFS `$HOME`, pass `--ephemeral` (and optionally `--worker-name "Node 1"`) or set `SLEAP_CONNECT_PAIR=sleap2...` via environment variable.
+- **Manual pairing fallback:** Without `--pair`, `serve` prints a one-time `sleap1...` pairing code to paste into **Connect → Paste a code** (`sleap-connect pair` generates a fresh one).
+- **Optional terminal reminder:** `sleap-connect shell-hook install` is strictly opt-in and adds a one-line notice in new terminals while a worker is running (`shell-hook uninstall` removes it).
 
 The full guide (connection routes, the Connect window, troubleshooting) is in the
 [sleap-app docs](https://app.sleap.ai/docs/main/guides/remote-compute/).
@@ -51,16 +39,16 @@ The full guide (connection routes, the Connect window, troubleshooting) is in th
 
 | Command | What it does |
 |---|---|
-| `sleap-connect serve [FOLDER]` | Start the worker in the background, sharing FOLDER (default: the current folder), and print a pairing code. `--stop` stops it; `--foreground` keeps it attached to the terminal (Ctrl-C to stop); `--local-only` accepts connections from this machine only (see below). |
+| `sleap-connect serve [FOLDER]` | Start (or reuse) the worker, automatically sharing FOLDER (default: the current folder). Pass `--pair sleap2...` (or `$SLEAP_CONNECT_PAIR`) for automatic pairing, `--ephemeral` / `--worker-name` for multi-node SLURM jobs, `--stop` to stop it, `--foreground` / `--background` to control detachment, `--local-only` for SSH-tunneled / loopback-only access. |
 | `sleap-connect status` | Show whether the worker is running: PID, uptime, address, shared folders, paired devices, jobs. |
-| `sleap-connect pair` | Print a new one-time pairing code (`serve` prints one when it starts). Warns if the code can't connect, e.g. no worker is running. |
+| `sleap-connect pair` | Print a new one-time `sleap1...` pairing code. Warns if the code can't connect, e.g. no worker is running. |
 | `sleap-connect folders` | List the folders shared with paired devices. |
 | `sleap-connect add-folder [FOLDER]` | Share another folder (relative paths are fine). |
 | `sleap-connect remove-folder FOLDER` | Stop sharing a folder (by path or label). |
 | `sleap-connect clients` | List paired devices: name, app, when paired, last seen. |
 | `sleap-connect clients remove NAME` | Unpair a device (by name or ID prefix). `--all` unpairs every device and cancels unused pairing codes. |
 | `sleap-connect doctor` | Check this machine is ready to run a worker: Python, dependencies, GPU, sleap-nn. |
-| `sleap-connect shell-hook uninstall` | Remove the new-terminal reminder (`install` adds it back; set `SLEAP_CONNECT_NO_SHELL_HOOK=1` to never add it). |
+| `sleap-connect shell-hook install` | Opt-in: add a one-line new-terminal reminder while a worker runs (`uninstall` removes it). |
 | `sleap-connect legacy …` | The older signaling-server workflow (accounts, rooms, `train`/`track`), being retired. The old top-level names still work. |
 
 ## How it works
