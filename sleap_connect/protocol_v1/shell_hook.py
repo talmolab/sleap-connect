@@ -79,6 +79,11 @@ def _powershell_profiles() -> List[Path]:
     "Documents" may be redirected (OneDrive), so ask each one rather than
     guessing.
     """
+    popen_kwargs: dict = (
+        {"creationflags": subprocess.CREATE_NO_WINDOW}
+        if sys.platform == "win32"
+        else {}
+    )
     found = []
     for exe in ("pwsh", "powershell"):
         if shutil.which(exe) is None:
@@ -89,6 +94,7 @@ def _powershell_profiles() -> List[Path]:
                 capture_output=True,
                 text=True,
                 timeout=20,
+                **popen_kwargs,
             ).stdout.strip()
         except (OSError, subprocess.SubprocessError):
             continue
@@ -102,6 +108,40 @@ def _powershell_profiles() -> List[Path]:
             / "Microsoft.PowerShell_profile.ps1"
         )
     return found
+
+
+def powershell_execution_policy() -> Optional[str]:
+    """Return the active PowerShell execution policy on Windows, or None."""
+    if sys.platform != "win32":
+        return None
+    popen_kwargs: dict = {"creationflags": subprocess.CREATE_NO_WINDOW}
+    for exe in ("pwsh", "powershell"):
+        if shutil.which(exe) is None:
+            continue
+        try:
+            out = subprocess.run(
+                [
+                    exe,
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Get-ExecutionPolicy",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                **popen_kwargs,
+            ).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if out:
+            return out
+    return None
+
+
+def is_powershell_policy_restricted(policy: Optional[str]) -> bool:
+    """Whether `policy` prevents unsigned PowerShell profile scripts from running."""
+    return bool(policy and policy.strip().lower() in {"restricted", "allsigned"})
 
 
 def startup_files(shell: str) -> List[Path]:

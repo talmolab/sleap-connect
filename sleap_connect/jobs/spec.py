@@ -52,6 +52,8 @@ class TrainJobSpec:
     model_types: List[str] = field(default_factory=list)
     labels_path: Optional[str] = None
     labels_content: Optional[str] = None
+    labels_url: Optional[str] = None
+    labels_url_headers: Optional[Dict[str, str]] = None
     val_labels_path: Optional[str] = None
     max_epochs: Optional[int] = None
     batch_size: Optional[int] = None
@@ -165,6 +167,23 @@ class TrackJobSpec:
     output_path: Optional[str] = None
     batch_size: Optional[int] = None
     peak_threshold: Optional[float] = None
+    max_instances: Optional[int] = None
+    integral_refinement: Optional[str] = None
+    integral_patch_size: Optional[int] = None
+    precision: Optional[str] = None
+    upload_batches: bool = False
+    flip_test: bool = False
+    rescore: bool = False
+    bbox_nms_iou: Optional[float] = None
+    slp_version: Optional[str] = None
+    centroid_only: bool = False
+    centroid_output: Optional[str] = None
+    n_points: Optional[int] = None
+    max_edge_length_ratio: Optional[float] = None
+    dist_penalty_weight: Optional[float] = None
+    min_line_scores: Optional[float] = None
+    device: Optional[str] = None
+    runtime: Optional[str] = None
     only_suggested_frames: bool = False
     exclude_user_labeled: bool = False
     frames: Optional[str] = None
@@ -172,13 +191,38 @@ class TrackJobSpec:
     video_index: Optional[int] = None
     path_mappings: Dict[str, str] = field(default_factory=dict)
     # Tracking parameters
-    tracker: Optional[str] = None  # "simple" or "flow"
+    tracker: Optional[str] = None  # "simple", "flow", or "kalman"
     similarity: Optional[str] = None  # "oks", "iou", "centroids", "euclidean_dist"
     match: Optional[str] = None  # "hungarian" or "greedy"
     track_window: Optional[int] = None
     robust: Optional[float] = None
     max_tracks: Optional[int] = None
     connect_single_breaks: bool = False
+    min_match_points: Optional[int] = None
+    min_new_track_points: Optional[int] = None
+    scoring_reduction: Optional[str] = None
+    tracking_target_instance_count: Optional[int] = None
+    tracking_pre_cull_to_target: bool = False
+    tracking_pre_cull_iou_threshold: Optional[float] = None
+    tracking_clean_instance_count: Optional[int] = None
+    tracking_clean_iou_threshold: Optional[float] = None
+    of_img_scale: Optional[float] = None
+    of_window_size: Optional[int] = None
+    of_max_levels: Optional[int] = None
+    use_kalman: bool = False
+    kf_track_features: Optional[str] = None
+    kf_init_frame_count: Optional[int] = None
+    kf_node_indices: Optional[str] = None
+    kf_reset_gap_size: Optional[int] = None
+    # Post-processing filters
+    filter_overlapping: bool = False
+    filter_overlapping_method: Optional[str] = None
+    filter_overlapping_threshold: Optional[float] = None
+    filter_min_visible_nodes: Optional[int] = None
+    filter_min_visible_node_fraction: Optional[float] = None
+    filter_min_mean_node_score: Optional[float] = None
+    filter_min_instance_score: Optional[float] = None
+    filter_min_centroid_distance: Optional[float] = None
     # Preprocessing
     ensure_channels: Optional[str] = None  # "rgb" or "grayscale"
     # Identity of the project that submitted the job ({"name", "id"}), so a

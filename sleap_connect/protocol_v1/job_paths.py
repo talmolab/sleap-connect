@@ -94,10 +94,10 @@ class JobPathPolicy:
                     {"field": "run_name", "path": name},
                 )
 
-        if spec.output_dir and spec.labels_content:
+        uploads_labels = bool(spec.labels_content or spec.labels_url)
+        if spec.output_dir and uploads_labels:
             self._require("output_dir", spec.output_dir, roots, write=True)
 
-        uploads_labels = bool(spec.labels_content)
         reads = [
             # Checked even for an upload: one that names a file on the worker
             # is a corrected copy of it (the Connect window re-pointing its
@@ -199,6 +199,7 @@ def config_read_paths(text: str, *, overrides_train: bool, overrides_val: bool):
         return []
     data = cfg.get("data_config") or {}
     model = cfg.get("model_config") or {}
+    trainer = cfg.get("trainer_config") or {}
     out = []
     if not overrides_train:
         out += [
@@ -209,6 +210,14 @@ def config_read_paths(text: str, *, overrides_train: bool, overrides_val: bool):
     out += [("test_file_path", p) for p in _as_list(data.get("test_file_path"))]
     for key in ("pretrained_backbone_weights", "pretrained_head_weights"):
         out += [(key, p) for p in _as_list(model.get(key))]
+    init_from = model.get("init_from")
+    if isinstance(init_from, dict):
+        out += [("init_from.path", p) for p in _as_list(init_from.get("path"))]
+    distillation = trainer.get("distillation")
+    if isinstance(distillation, dict):
+        out += [
+            ("distillation.teacher", p) for p in _as_list(distillation.get("teacher"))
+        ]
     return out
 
 

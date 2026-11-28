@@ -34,7 +34,9 @@ other gets caught immediately.
 
 import base64
 import binascii
+from dataclasses import dataclass
 import hashlib
+import re
 import struct
 from ipaddress import IPv4Address, IPv6Address, ip_address
 from typing import List, Optional, Tuple
@@ -45,6 +47,11 @@ from sleap_connect.protocol_v1.pairing import PairingTicket
 
 CODE_PREFIX = "sleap1"
 FORMAT_VERSION = 1
+
+INVITE_PREFIX = "sleap2"
+INVITE_FORMAT_VERSION = 2
+INVITE_FLAG_IROH = 0x01
+INVITE_FLAG_LOCAL_WS = 0x02
 
 # iroh's current default (n0) relay URLs, verified against the installed
 # `iroh` (1.1.0) Python package:
@@ -87,10 +94,109 @@ _CHECKSUM_LEN = 2
 # relay tag(1) + checksum(2) — the smallest a well-formed code's decoded
 # body can be (no addrs, no relay).
 _MIN_BODY_LEN = 1 + 32 + 16 + 4 + 1 + 1 + _CHECKSUM_LEN
+# version(1) + flags(1) + secret(16) + expires_at(4) + checksum(2)
+_MIN_INVITE_BODY_LEN = 1 + 1 + 16 + 4 + _CHECKSUM_LEN
+_BASE32_RE = re.compile(r"^[a-z2-7]+$")
+
+
+@dataclass(frozen=True)
+class PairInvite:
+    """An app-generated `sleap2` pairing invite passed to `serve --pair`.
+
+    Attributes:
+        secret: One-time 16-byte secret (unpadded URL-safe base64).
+        expires_at: Unix timestamp (seconds) after which the invite expires.
+        app_iroh_id: Optional 32-byte Ed25519 public key (unpadded URL-safe
+            base64) of the app's temporary iroh invite listener.
+        relay_url: Optional iroh relay URL for reaching `app_iroh_id`.
+        ws_port: Optional local WebSocket port (e.g. 9631) the app will poll
+            on `127.0.0.1` for same-machine or SSH-tunneled workers.
+    """
+
+    secret: str
+    expires_at: float
+    app_iroh_id: Optional[str] = None
+    relay_url: Optional[str] = None
+    ws_port: Optional[int] = None
+
+    @property
+    def has_iroh(self) -> bool:
+        """Whether this invite includes an iroh reverse-bootstrap endpoint."""
+        return bool(self.app_iroh_id)
+
+    @property
+    def has_local_ws(self) -> bool:
+        """Whether the app is also polling localhost WebSocket for this invite."""
+        return self.ws_port is not None
 
 
 class PairCodeError(ValueError):
     """A pairing code is malformed: bad prefix/version, truncated, or a bad checksum."""
+
+
+def _has_valid_checksum(token: str, prefix: str) -> bool:
+    if not token.startswith(prefix):
+        return False
+    body_b32 = token[len(prefix) :]
+    if not body_b32 or not _BASE32_RE.match(body_b32):
+        return False
+    try:
+        payload = _b32_decode(body_b32)
+    except PairCodeError:
+        return False
+    if len(payload) <= _CHECKSUM_LEN:
+        return False
+    body, checksum = payload[:-_CHECKSUM_LEN], payload[-_CHECKSUM_LEN:]
+    return hashlib.sha256(body).digest()[:_CHECKSUM_LEN] == checksum
+
+
+def _extract_code(raw: str, prefix: str) -> Optional[str]:
+    """Extract a `prefix`-prefixed code, tolerating wraps and surrounding text.
+
+    Returns the normalized lowercase token (no whitespace), or `None` if no
+    `prefix`-prefixed token is present.
+    """
+    compact = re.sub(r"\s+", "", raw).lower()
+    if compact.startswith(prefix) and _has_valid_checksum(compact, prefix):
+        return compact
+
+    # Search line-by-line so surrounding prose (e.g. "Pairing code\nsleap1...\nExpires...")
+    # does not get glued onto a wrapped code's tail.
+    lines = raw.splitlines()
+    pattern = re.compile(rf"(?<![a-z0-9]){re.escape(prefix)}[a-z2-7]+", re.IGNORECASE)
+    first_match: Optional[str] = None
+    for idx, line in enumerate(lines):
+        for match in pattern.finditer(line):
+            candidate = match.group(0).lower()
+            if first_match is None:
+                first_match = candidate
+            if _has_valid_checksum(candidate, prefix):
+                return candidate
+            # If the token runs to the end of this line (trailing spaces ok),
+            # try joining consecutive pure-base32 continuation lines (terminal wrap).
+            if line[match.end() :].strip() == "":
+                joined = candidate
+                for cont in lines[idx + 1 :]:
+                    piece = re.sub(r"\s+", "", cont).lower()
+                    if not piece or not _BASE32_RE.match(piece):
+                        break
+                    joined += piece
+                    if _has_valid_checksum(joined, prefix):
+                        return joined
+
+    if compact.startswith(prefix):
+        return compact
+    return first_match
+
+
+def is_pair_code(raw: str) -> bool:
+    """Whether `raw` looks like a `sleap1...` worker pairing code."""
+    return _extract_code(raw, CODE_PREFIX) is not None
+
+
+def is_pair_invite(raw: str) -> bool:
+    """Whether `raw` looks like a `sleap2...` app-generated invite code."""
+    return _extract_code(raw, INVITE_PREFIX) is not None
 
 
 def encode_pair_code(ticket: PairingTicket) -> str:
@@ -166,8 +272,8 @@ def decode_pair_code(code: str) -> PairingTicket:
             signal of a truncated or mistyped paste), or is otherwise too
             short/malformed to parse.
     """
-    lowered = code.strip().lower()
-    if not lowered.startswith(CODE_PREFIX):
+    lowered = _extract_code(code, CODE_PREFIX)
+    if lowered is None or not lowered.startswith(CODE_PREFIX):
         raise PairCodeError(
             f"Not a sleap-connect pairing code (expected it to start with "
             f"{CODE_PREFIX!r})"
@@ -236,6 +342,145 @@ def decode_pair_code(code: str) -> PairingTicket:
         secret=secret,
         expires_at=float(expires_at),
         iroh=iroh,
+    )
+
+
+def encode_pair_invite(invite: PairInvite) -> str:
+    """Pack an app-generated `PairInvite` into a one-line `sleap2...` code.
+
+    Binary layout (before 2-byte SHA-256 checksum):
+      - 1 byte: format version = 2
+      - 1 byte: flags (0x01 = has_iroh, 0x02 = has_local_ws)
+      - 16 bytes: one-time secret
+      - 4 bytes: expires_at (uint32 big-endian Unix seconds)
+      - If has_iroh: 32 bytes app_iroh_id + relay tag (+ optional UTF-8 URL)
+      - If has_local_ws: 2 bytes ws_port (uint16 big-endian)
+      - 2 bytes: SHA-256(body)[:2]
+    """
+    secret = _b64url_decode(invite.secret)
+    if len(secret) != 16:
+        raise ValueError(f"secret must decode to 16 bytes, got {len(secret)}")
+
+    flags = 0
+    app_iroh_bytes: Optional[bytes] = None
+    if invite.app_iroh_id is not None:
+        app_iroh_bytes = _b64url_decode(invite.app_iroh_id)
+        if len(app_iroh_bytes) != 32:
+            raise ValueError(
+                f"app_iroh_id must decode to 32 bytes, got {len(app_iroh_bytes)}"
+            )
+        flags |= INVITE_FLAG_IROH
+
+    if invite.ws_port is not None:
+        if not (1 <= int(invite.ws_port) <= 65535):
+            raise ValueError(f"ws_port must be 1..65535, got {invite.ws_port}")
+        flags |= INVITE_FLAG_LOCAL_WS
+
+    if flags == 0:
+        raise ValueError("PairInvite must include app_iroh_id, ws_port, or both")
+
+    body = bytearray()
+    body.append(INVITE_FORMAT_VERSION)
+    body.append(flags)
+    body += secret
+    body += struct.pack(">I", int(invite.expires_at))
+    if app_iroh_bytes is not None:
+        body += app_iroh_bytes
+        body += _encode_relay(
+            {"relay_url": invite.relay_url} if invite.relay_url else None
+        )
+    if invite.ws_port is not None:
+        body += struct.pack(">H", int(invite.ws_port))
+
+    checksum = hashlib.sha256(bytes(body)).digest()[:_CHECKSUM_LEN]
+    body += checksum
+    return INVITE_PREFIX + _b32_encode(bytes(body))
+
+
+def decode_pair_invite(code: str) -> PairInvite:
+    """Reverse `encode_pair_invite`. Tolerates whitespace, wraps, and case."""
+    lowered = _extract_code(code, INVITE_PREFIX)
+    if lowered is None or not lowered.startswith(INVITE_PREFIX):
+        raise PairCodeError(
+            f"Not a sleap-connect invite code (expected it to start with "
+            f"{INVITE_PREFIX!r})"
+        )
+
+    payload = _b32_decode(lowered[len(INVITE_PREFIX) :])
+    if len(payload) < _MIN_INVITE_BODY_LEN:
+        raise PairCodeError(
+            "This invite code is too short — it's probably truncated or mistyped"
+        )
+
+    body, checksum = payload[:-_CHECKSUM_LEN], payload[-_CHECKSUM_LEN:]
+    if hashlib.sha256(body).digest()[:_CHECKSUM_LEN] != checksum:
+        raise PairCodeError(
+            "This invite code is incomplete or mistyped (checksum mismatch)"
+        )
+
+    pos = 0
+    version = body[pos]
+    pos += 1
+    if version != INVITE_FORMAT_VERSION:
+        raise PairCodeError(f"Unsupported invite code version: {version}")
+
+    flags = body[pos]
+    pos += 1
+    known_flags = INVITE_FLAG_IROH | INVITE_FLAG_LOCAL_WS
+    if flags == 0 or (flags & ~known_flags):
+        raise PairCodeError(f"Unsupported invite flags: 0x{flags:02x}")
+
+    try:
+        secret = _b64url_encode(body[pos : pos + 16])
+        pos += 16
+        (expires_at,) = struct.unpack(">I", body[pos : pos + 4])
+        pos += 4
+
+        app_iroh_id: Optional[str] = None
+        relay_url: Optional[str] = None
+        if flags & INVITE_FLAG_IROH:
+            if pos + 32 > len(body):
+                raise IndexError("truncated app_iroh_id")
+            app_iroh_id = _b64url_encode(body[pos : pos + 32])
+            pos += 32
+            relay_tag = body[pos]
+            pos += 1
+            if relay_tag == _RELAY_TAG_NONE:
+                relay_url = None
+            elif relay_tag == _RELAY_TAG_URL:
+                url_len = body[pos]
+                pos += 1
+                if pos + url_len > len(body):
+                    raise IndexError("truncated relay_url")
+                relay_url = body[pos : pos + url_len].decode("utf-8")
+                pos += url_len
+            elif 1 <= relay_tag <= len(RELAY_TABLE):
+                relay_url = RELAY_TABLE[relay_tag - 1]
+            else:
+                raise PairCodeError(f"Unknown relay table index: {relay_tag}")
+
+        ws_port: Optional[int] = None
+        if flags & INVITE_FLAG_LOCAL_WS:
+            (ws_port,) = struct.unpack(">H", body[pos : pos + 2])
+            pos += 2
+            if ws_port == 0:
+                raise PairCodeError("Invalid ws_port 0 in invite code")
+    except (IndexError, struct.error, UnicodeDecodeError) as e:
+        raise PairCodeError(
+            "This invite code is too short — it's probably truncated or mistyped"
+        ) from e
+
+    if pos != len(body):
+        raise PairCodeError(
+            "This invite code has unexpected trailing data — it's probably mistyped"
+        )
+
+    return PairInvite(
+        secret=secret,
+        expires_at=float(expires_at),
+        app_iroh_id=app_iroh_id,
+        relay_url=relay_url,
+        ws_port=ws_port,
     )
 
 

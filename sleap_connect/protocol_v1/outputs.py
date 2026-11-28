@@ -44,11 +44,12 @@ def train_output_root(
     `may_write` allows it. None — keep outputs in the job folder — otherwise,
     or for a folder the worker can't write to.
     """
-    if spec.labels_content and not spec.output_dir and original_labels_path:
+    is_snapshot = bool(spec.labels_content or spec.labels_url)
+    if is_snapshot and not spec.output_dir and original_labels_path:
         folder = Path(original_labels_path).expanduser().resolve().parent
         if may_write is not None and not may_write(str(folder)):
             return None
-    elif spec.labels_content:
+    elif is_snapshot:
         if not spec.output_dir:
             return None
         folder = Path(spec.output_dir).expanduser().resolve()

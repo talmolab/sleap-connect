@@ -2,7 +2,7 @@
 # Published on PyPI as `sleap-connect` from v0.0.8; `sleap-rtc` (the old
 # name) stops at 0.0.7. The `sleap-rtc` command stays as an alias.
 name = "sleap-connect"
-version = "0.0.8"
+version = "0.1.0a0"
 description = "Remote SLEAP training and inference: run sleap-nn on a GPU machine from sleap-app"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -42,9 +42,12 @@ sleap-rtc = "sleap_connect.cli:cli"
 
 [project.optional-dependencies]
 # sleap-nn, which runs the jobs, installed with the worker. Pick the PyTorch
-# build at install time: `uv tool install "sleap-connect[nn]" --torch-backend auto`.
+# build at install time:
+# `uvx --python 3.11 --from "sleap-connect[nn]>=0.1.0a0" --torch-backend auto sleap-connect serve`
+# Bundles `[backbones]` (timm + transformers) so bbox_detr & HF backbones work out of the box.
 nn = [
-    "sleap-nn[torch]>=0.3.3,<0.4.0",
+    "sleap-nn[torch,backbones]>=0.4.0a0,<0.5.0",
+    "sleap-io>=0.10.0a0,<0.11.0",
 ]
 dev = [
     "pytest",

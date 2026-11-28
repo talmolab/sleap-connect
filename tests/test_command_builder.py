@@ -196,7 +196,7 @@ class TestBuildTrackCommand:
         cmd = builder.build_track_command(spec)
 
         assert cmd[0] == "sleap-nn"
-        assert cmd[1] == "track"
+        assert cmd[1] == "predict"
         assert "--data_path" in cmd
         assert "/vast/data.slp" in cmd
         assert "--model_paths" in cmd
@@ -323,7 +323,7 @@ class TestBuildTrackCommand:
         cmd = builder.build_track_command(spec)
 
         assert "sleap-nn" in cmd
-        assert "track" in cmd
+        assert "predict" in cmd
         assert "--data_path" in cmd
         assert "/vast/data.slp" in cmd
         assert cmd.count("--model_paths") == 2
@@ -451,7 +451,7 @@ class TestBuildCommandGeneric:
         cmd = builder.build_command(spec)
 
         assert cmd[0] == "sleap-nn"
-        assert cmd[1] == "track"
+        assert cmd[1] == "predict"
 
     def test_build_command_with_zmq_ports(self):
         """Test generic build_command passes zmq_ports to train."""
@@ -486,3 +486,124 @@ class TestDefaultZmqPorts:
         """Test default port values."""
         assert DEFAULT_ZMQ_PORTS["controller"] == 9000
         assert DEFAULT_ZMQ_PORTS["publish"] == 9001
+
+
+class TestTrackOptionsV2AndVersionGating:
+    """Tests for sleap-nn predict vs track gating and track_options_v2 flags."""
+
+    def test_uses_track_only_for_sleap_nn_below_0_3_2(self):
+        spec = TrackJobSpec(data_path="/d/a.slp", model_paths=["/m/1"])
+        assert CommandBuilder(sleap_nn_version="0.3.1").build_track_command(spec)[1] == "track"
+        assert CommandBuilder(sleap_nn_version="0.3.2").build_track_command(spec)[1] == "predict"
+        assert CommandBuilder(sleap_nn_version="0.4.0a0").build_track_command(spec)[1] == "predict"
+
+    def test_emits_0_4_and_track_options_v2_flags(self):
+        builder = CommandBuilder(sleap_nn_version="0.4.0a0")
+        spec = TrackJobSpec(
+            data_path="/d/a.slp",
+            model_paths=["/m/bbox", "/m/ci"],
+            max_instances=4,
+            integral_refinement="dark",
+            integral_patch_size=7,
+            precision="bf16",
+            upload_batches=True,
+            flip_test=True,
+            rescore=True,
+            bbox_nms_iou=0.45,
+            slp_version="v3",
+            centroid_only=True,
+            centroid_output="centroid",
+            device="cuda",
+            runtime="onnx",
+            n_points=12,
+            max_edge_length_ratio=1.5,
+            dist_penalty_weight=0.8,
+            min_line_scores=0.25,
+            tracker="kalman",
+            similarity="iou",
+            use_kalman=True,
+            kf_track_features="keypoints",
+            kf_init_frame_count=3,
+            kf_node_indices="0,2",
+            kf_reset_gap_size=5,
+            filter_overlapping=True,
+            filter_overlapping_method="oks",
+            filter_overlapping_threshold=0.7,
+            filter_min_visible_nodes=2,
+            filter_min_visible_node_fraction=0.5,
+            filter_min_mean_node_score=0.4,
+            filter_min_instance_score=0.6,
+            filter_min_centroid_distance=10.5,
+        )
+        cmd = builder.build_track_command(spec)
+        assert cmd[:2] == ["sleap-nn", "predict"]
+        pairs = [
+            ("--max_instances", "4"),
+            ("--integral_refinement", "dark"),
+            ("--precision", "bf16"),
+            ("--bbox_nms_iou", "0.45"),
+            ("--slp_version", "v3"),
+            ("--centroid-output", "centroid"),
+            ("--device", "cuda"),
+            ("--runtime", "onnx"),
+            ("--n_points", "12"),
+            ("--max_edge_length_ratio", "1.5"),
+            ("--dist_penalty_weight", "0.8"),
+            ("--min_line_scores", "0.25"),
+            ("--features", "bboxes"),
+            ("--scoring_method", "iou"),
+            ("--kf_track_features", "keypoints"),
+            ("--kf_init_frame_count", "3"),
+            ("--kf_node_indices", "0,2"),
+            ("--kf_reset_gap_size", "5"),
+            ("--filter_overlapping_method", "oks"),
+            ("--filter_overlapping_threshold", "0.7"),
+            ("--filter_min_visible_nodes", "2"),
+            ("--filter_min_visible_node_fraction", "0.5"),
+            ("--filter_min_mean_node_score", "0.4"),
+            ("--filter_min_instance_score", "0.6"),
+            ("--filter_min_centroid_distance", "10.5"),
+        ]
+        for flag, expected in pairs:
+            assert flag in cmd, f"missing {flag} in {cmd}"
+            assert cmd[cmd.index(flag) + 1] == expected
+        for flag in (
+            "--upload_batches",
+            "--flip_test",
+            "--rescore",
+            "--centroid_only",
+            "--use_kalman",
+            "--filter_overlapping",
+        ):
+            assert flag in cmd, f"missing {flag} in {cmd}"
+
+    def test_omits_auto_integral_refinement_and_default_slp_version(self):
+        builder = CommandBuilder(sleap_nn_version="0.4.0a0")
+        spec = TrackJobSpec(
+            data_path="/d/a.slp",
+            model_paths=["/m/1"],
+            integral_refinement="auto",
+            precision="32",
+            slp_version="auto",
+            similarity="oks",
+            tracker="simple",
+        )
+        cmd = builder.build_track_command(spec)
+        assert "--integral_refinement" not in cmd
+        assert "--precision" not in cmd
+        assert "--slp_version" not in cmd
+        assert "--similarity" not in cmd
+        assert "--scoring_method" not in cmd
+        assert "--features" not in cmd
+
+    def test_emits_integral_patch_size_for_integral_refinement(self):
+        builder = CommandBuilder(sleap_nn_version="0.4.0a0")
+        spec = TrackJobSpec(
+            data_path="/d/a.slp",
+            model_paths=["/m/1"],
+            integral_refinement="integral",
+            integral_patch_size=7,
+        )
+        cmd = builder.build_track_command(spec)
+        assert cmd[cmd.index("--integral_refinement") + 1] == "integral"
+        assert cmd[cmd.index("--integral_patch_size") + 1] == "7"

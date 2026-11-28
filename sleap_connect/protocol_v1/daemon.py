@@ -32,6 +32,7 @@ import hashlib
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -100,6 +101,12 @@ class ServeProcess:
 
     pid: int
     started_at: float
+    hostname: Optional[str] = None
+
+
+def is_different_host(running: ServeProcess) -> bool:
+    """Whether `running` was recorded by a different host (e.g. shared NFS home)."""
+    return bool(running.hostname and running.hostname != socket.gethostname())
 
 
 class AlreadyRunningError(RuntimeError):
@@ -110,18 +117,40 @@ class AlreadyRunningError(RuntimeError):
         super().__init__(f"a worker is already running (pid {running.pid})")
 
 
+class DifferentHostRunningError(AlreadyRunningError):
+    """Another host holds this --data-dir (e.g. over shared NFS $HOME)."""
+
+    def __init__(self, running: ServeProcess):
+        self.running = running
+        RuntimeError.__init__(
+            self,
+            f"a worker is already running on host {running.hostname!r} "
+            f"(pid {running.pid})",
+        )
+
+
 def read_running(data_dir: Path) -> Optional[ServeProcess]:
     """Return the live `serve` process for `data_dir`, if there is one.
 
     A pidfile whose process is gone (or whose PID now belongs to a different
     process, per the recorded start time) is stale: it is removed, and this
     returns None.
+
+    When the pidfile was written by a *different* host (for example on a
+    shared NFS ``$HOME`` across SLURM nodes), we cannot check its PID
+    locally — return the recorded process untouched rather than clobbering
+    a live worker's SQLite store.
     """
     path = pid_path(data_dir)
     try:
         data = json.loads(path.read_text())
+        hostname = data.get("hostname")
+        if hostname is not None and not isinstance(hostname, str):
+            hostname = None
         recorded = ServeProcess(
-            pid=int(data["pid"]), started_at=float(data["started_at"])
+            pid=int(data["pid"]),
+            started_at=float(data["started_at"]),
+            hostname=hostname,
         )
     except FileNotFoundError:
         return None
@@ -129,6 +158,9 @@ def read_running(data_dir: Path) -> Optional[ServeProcess]:
         # Truncated or hand-edited — no way to tell what it referred to.
         path.unlink(missing_ok=True)
         return None
+
+    if is_different_host(recorded):
+        return recorded
 
     if is_alive(recorded.pid, recorded.started_at):
         return recorded
@@ -161,12 +193,21 @@ def acquire_pidfile(data_dir: Path, details: Optional[dict] = None) -> ServeProc
             by `sleap-connect status`, read back with `read_details`).
 
     Raises:
+        DifferentHostRunningError: if another host holds this `--data-dir`.
         AlreadyRunningError: if another live `serve` already holds it.
     """
     data_dir.mkdir(parents=True, exist_ok=True)
-    me = ServeProcess(pid=os.getpid(), started_at=psutil.Process().create_time())
+    host = socket.gethostname()
+    me = ServeProcess(
+        pid=os.getpid(), started_at=psutil.Process().create_time(), hostname=host
+    )
     payload = json.dumps(
-        {**(details or {}), "pid": me.pid, "started_at": me.started_at}
+        {
+            **(details or {}),
+            "pid": me.pid,
+            "started_at": me.started_at,
+            "hostname": host,
+        }
     )
     path = pid_path(data_dir)
 
@@ -179,6 +220,8 @@ def acquire_pidfile(data_dir: Path, details: Optional[dict] = None) -> ServeProc
             running = read_running(data_dir)
             if running is None:
                 continue
+            if is_different_host(running):
+                raise DifferentHostRunningError(running)
             if running.pid == me.pid:
                 return me
             raise AlreadyRunningError(running)
@@ -189,6 +232,8 @@ def acquire_pidfile(data_dir: Path, details: Optional[dict] = None) -> ServeProc
 
     # Lost a race with another starting worker between removal and re-create.
     running = read_running(data_dir)
+    if running is not None and is_different_host(running):
+        raise DifferentHostRunningError(running)
     raise AlreadyRunningError(running or me)
 
 
@@ -224,7 +269,11 @@ def release_pidfile(data_dir: Path) -> None:
     """
     path = pid_path(data_dir)
     try:
-        if int(json.loads(path.read_text())["pid"]) == os.getpid():
+        data = json.loads(path.read_text())
+        if int(data["pid"]) == os.getpid() and data.get("hostname") in (
+            None,
+            socket.gethostname(),
+        ):
             path.unlink(missing_ok=True)
             registry_path(data_dir).unlink(missing_ok=True)
     except (FileNotFoundError, ValueError, KeyError, TypeError):
@@ -266,11 +315,17 @@ def list_running() -> List[Tuple[Path, ServeProcess]]:
             pid, started_at, _since, data_dir = (
                 entry.read_text().rstrip("\n").split("\t")
             )
-            process = ServeProcess(pid=int(pid), started_at=float(started_at))
+            details = read_details(Path(data_dir))
+            hostname = details.get("hostname")
+            if hostname is not None and not isinstance(hostname, str):
+                hostname = None
+            process = ServeProcess(
+                pid=int(pid), started_at=float(started_at), hostname=hostname
+            )
         except (OSError, ValueError):
             entry.unlink(missing_ok=True)
             continue
-        if is_alive(process.pid, process.started_at):
+        if is_different_host(process) or is_alive(process.pid, process.started_at):
             found.append((Path(data_dir), process))
         else:
             entry.unlink(missing_ok=True)
@@ -295,6 +350,9 @@ def serve_argv(
     metrics: bool,
     serve_folder: Optional[Path] = None,
     local_only: bool = False,
+    worker_name: Optional[str] = None,
+    ephemeral: bool = False,
+    base_data_dir: Optional[Path] = None,
 ) -> List[str]:
     """Build the `serve` arguments that reproduce these options in a child."""
     argv = ["serve", "--host", host, "--port", str(port), "--data-dir", str(data_dir)]
@@ -304,6 +362,12 @@ def serve_argv(
         argv += ["--mount", mount]
     if serve_folder is not None:
         argv += ["--serve-folder", str(serve_folder)]
+    if worker_name is not None:
+        argv += ["--worker-name", worker_name]
+    if ephemeral:
+        argv.append("--ephemeral")
+    if base_data_dir is not None:
+        argv += ["--trust-store-dir", str(base_data_dir)]
     argv.append("--iroh" if iroh else "--no-iroh")
     argv.append("--metrics" if metrics else "--no-metrics")
     if local_only:
@@ -359,8 +423,14 @@ def spawn_daemon(
     env = {**os.environ, "PYTHONUNBUFFERED": "1"}
     popen_kwargs: dict = {}
     if sys.platform == "win32":
+        # CREATE_NO_WINDOW (not DETACHED_PROCESS): uv's venv trampoline
+        # (`Scripts\python.exe`) spawns the real `python.exe` (CUI), which
+        # allocates a blank visible Windows Terminal window when its parent
+        # has DETACHED_PROCESS. CREATE_NO_WINDOW suppresses console creation
+        # across the child tree while CREATE_NEW_PROCESS_GROUP detaches it
+        # from the parent's Ctrl-C signals.
         popen_kwargs["creationflags"] = (
-            subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+            subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
         )
     else:
         # Own session: no controlling terminal, so closing the terminal or
@@ -434,6 +504,8 @@ def stop_running(
     running = read_running(data_dir)
     if running is None:
         return None
+    if is_different_host(running):
+        raise DifferentHostRunningError(running)
 
     proc = psutil.Process(running.pid)
     if sys.platform == "win32":
