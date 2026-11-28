@@ -96,7 +96,7 @@ _cached_version_val: Optional[str] = None
 
 
 def parse_pep440(version: Optional[str]) -> Optional[Tuple]:
-    """Parse a PEP 440 version into a comparable tuple, or None if unparseable."""
+    """Parse a PEP 440 version into a comparable tuple, or None if unparsable."""
     if not version:
         return None
     m = _PEP440_RE.match(version.strip())
@@ -130,7 +130,7 @@ def parse_pep440(version: Optional[str]) -> Optional[Tuple]:
 
 
 def compare_pep440(a: Optional[str], b: Optional[str]) -> Optional[int]:
-    """Compare two PEP 440 version strings (-1, 0, 1), or None if unparseable."""
+    """Compare two PEP 440 version strings (-1, 0, 1), or None if unparsable."""
     pa, pb = parse_pep440(a), parse_pep440(b)
     if pa is None or pb is None:
         return None
@@ -146,7 +146,7 @@ def compare_pep440(a: Optional[str], b: Optional[str]) -> Optional[int]:
 def sleap_nn_supports_predict(version: Optional[str] = None) -> bool:
     """Whether `sleap-nn` supports the unified `predict` subcommand (>= 0.3.2).
 
-    Returns True when the version is unknown/unparseable so newer installs are
+    Returns True when the version is unknown/unparsable so newer installs are
     never held back on the legacy `track` pipeline (mirrors sleap-app's
     `isPredictSupported`).
     """
