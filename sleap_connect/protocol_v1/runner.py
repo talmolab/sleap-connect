@@ -515,7 +515,7 @@ async def start_worker_server(
                     ),
                     addrs=addrs_param,
                     iroh_endpoint=iroh_endpoint,
-                    app_direct_addrs=direct_param,
+                    app_direct_addrs=direct_param or (),
                     relay_token=relay_token,
                     timeout=timeout_clamped,
                 )

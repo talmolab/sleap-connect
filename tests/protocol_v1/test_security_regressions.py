@@ -1274,6 +1274,48 @@ class TestA3LifecycleAndShutdown:
             # Peer QUIC identity matches worker_node_id byte-for-byte!
             assert captured["remote_node_id"] == worker.identity.node_id
             assert captured["worker_sig_valid"] is True
+
+            # 3. Omitting `app_direct_addrs` must NOT raise TypeError (passes () cleanly),
+            # and `cli._complete_pair_invite_async` daemon RPC path imports PairedClientInfo cleanly.
+            from sleap_connect.protocol_v1 import cli as v1_cli
+            from sleap_connect.protocol_v1 import pair_invite as pair_invite_mod
+
+            orig_claim = pair_invite_mod.claim_invite_over_iroh
+            seen_direct = []
+
+            async def _spy_claim(*args, **kwargs):
+                seen_direct.append(kwargs.get("app_direct_addrs"))
+                return pair_invite_mod.PairedClientInfo(
+                    node_id=client_node_id, device_name="Spy Mac", platform="tauri"
+                )
+
+            pair_invite_mod.claim_invite_over_iroh = _spy_claim
+            try:
+                daemon.acquire_pidfile(
+                    tmp_path, {"host": "127.0.0.1", "port": ws_port, "iroh": True}
+                )
+                try:
+                    ok_cli = await v1_cli._complete_pair_invite_async(
+                        PairInvite(
+                            secret=secret,
+                            expires_at=time.time() + 600,
+                            app_iroh_id=app_id,
+                            relay_url=None,
+                            ws_port=None,
+                        ),
+                        tmp_path,
+                        trust_store_dir=tmp_path,
+                        worker_name="gpu-daemon",
+                        ephemeral=False,
+                        local_only=False,
+                        iroh_endpoint=None,
+                    )
+                    assert ok_cli is True
+                    assert seen_direct == [()]
+                finally:
+                    daemon.release_pidfile(tmp_path)
+            finally:
+                pair_invite_mod.claim_invite_over_iroh = orig_claim
         finally:
             await app_ep.close()
             await worker.close()

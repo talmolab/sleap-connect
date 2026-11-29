@@ -77,7 +77,7 @@ async def claim_invite_over_iroh(
     worker_info: Optional[dict] = None,
     iroh_endpoint: Optional[Any] = None,
     iroh_preset: Optional[Any] = None,
-    app_direct_addrs: Sequence[str] = (),
+    app_direct_addrs: Optional[Sequence[str]] = (),
     relay_token: Optional[str] = None,
     timeout: float = DEFAULT_INVITE_TIMEOUT_SECS,
 ) -> PairedClientInfo:
@@ -106,7 +106,7 @@ async def claim_invite_over_iroh(
         raise PairInviteError(f"Invalid app iroh ID in invite code: {e}") from e
 
     target_addr = iroh.EndpointAddr(
-        app_ep_id, validated_relay_url, list(app_direct_addrs)
+        app_ep_id, validated_relay_url, list(app_direct_addrs or ())
     )
 
     own_endpoint = iroh_endpoint is None

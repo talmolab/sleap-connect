@@ -1204,7 +1204,7 @@ async def _complete_pair_invite_async(
                 # on the relay and `conn.remote_id() == worker_node_id` holds.
                 from sleap_connect.protocol_v1.jobs_cli import _call_worker
                 from sleap_connect.protocol_v1.pair_code import encode_pair_invite
-                from sleap_connect.protocol_v1.pair_invite import PairedClient
+                from sleap_connect.protocol_v1.pair_invite import PairedClientInfo
 
                 replies = await _call_worker(
                     data_dir,
@@ -1226,7 +1226,7 @@ async def _complete_pair_invite_async(
                         reply.error.get("msg") or "Daemon failed to claim invite"
                     )
                 res = reply.result or {}
-                client = PairedClient(
+                client = PairedClientInfo(
                     node_id=str(res.get("node_id") or ""),
                     device_name=res.get("device_name"),
                     platform=res.get("platform"),
