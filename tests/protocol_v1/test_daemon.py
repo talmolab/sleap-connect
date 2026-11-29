@@ -1,5 +1,6 @@
 """Tests for background `serve`, `serve --stop`, the serve pidfile, and the
-running-worker registry."""
+running-worker registry.
+"""
 
 import json
 import os
@@ -41,8 +42,8 @@ def _run_cli(*args, timeout=90, cwd=None, env=None):
     )
 
 
-def _serve_args(data_dir, port):
-    return [
+def _serve_args(data_dir, port, *, background=True):
+    args = [
         "serve",
         "--host",
         "127.0.0.1",
@@ -52,9 +53,12 @@ def _serve_args(data_dir, port):
         str(_free_port()),
         "--data-dir",
         str(data_dir),
-        "--no-iroh",
+        "--local-only",
         "--no-metrics",
     ]
+    if background:
+        args.append("--background")
+    return args
 
 
 def _wait_for(predicate, timeout=60.0):
@@ -254,14 +258,14 @@ class TestServeArgv:
             "--blob-port", "9005",
             "--mount", "/a:lab",
             "--mount", "/b",
-            "--no-iroh",
+            "--local-only",
             "--metrics",
             "--foreground",
         ]  # fmt: skip
 
     def test_omits_blob_port_when_defaulted(self, tmp_path):
         argv = daemon.serve_argv(
-            host="0.0.0.0",
+            host="127.0.0.1",
             port=9000,
             blob_port=None,
             data_dir=tmp_path,
@@ -270,6 +274,7 @@ class TestServeArgv:
             metrics=False,
         )
         assert "--blob-port" not in argv
+        assert "--remote" in argv
 
     # The background child must stay local-only, not fall back to the network.
     def test_passes_local_only(self, tmp_path):
@@ -288,7 +293,7 @@ class TestServeArgv:
 
     def test_passes_the_folder_serve_was_started_in(self, tmp_path):
         argv = daemon.serve_argv(
-            host="0.0.0.0",
+            host="127.0.0.1",
             port=9000,
             blob_port=None,
             data_dir=tmp_path,
@@ -306,19 +311,18 @@ class TestDaemonize:
 
     def test_returns_once_listening_and_stop_shuts_it_down(self, tmp_path):
         port = _free_port()
-        # Background is the default: no flag needed.
         started = _run_cli(*_serve_args(tmp_path, port))
         assert started.returncode == 0, started.stdout + started.stderr
         assert "running in the background" in started.stdout
         assert "sleap-connect status" in started.stdout
-        assert "sleap-connect serve --stop" in started.stdout
+        assert "sleap-connect stop" in started.stdout
         # Not at a terminal: the startup-file reminder is never added.
         assert "new-terminal reminder" not in started.stdout
 
         try:
             running = daemon.read_running(tmp_path)
             assert running is not None
-            # Ready means ready: listening by the time --daemonize returns.
+            # Ready means ready: listening by the time --background returns.
             assert _accepts_connections(port)
             # Fully detached: its own session, not our child process group.
             if sys.platform != "win32":
@@ -330,7 +334,7 @@ class TestDaemonize:
             assert status.returncode == 0, status.stdout + status.stderr
             assert f"pid {running.pid}" in status.stdout
         finally:
-            stopped = _run_cli("serve", "--stop", "--data-dir", str(tmp_path))
+            stopped = _run_cli("stop", "--data-dir", str(tmp_path))
 
         assert stopped.returncode == 0, stopped.stdout + stopped.stderr
         assert f"Stopped worker (pid {running.pid})" in stopped.stdout
@@ -342,13 +346,19 @@ class TestDaemonize:
 
     def test_prints_a_pairing_code_that_pairs_with_it(self, tmp_path):
         """Setup is one command: `serve` prints a code the worker accepts,
-        and the code isn't written to the background worker's log."""
+        and the code isn't written to the background worker's log.
+        """
         import asyncio
         import re
 
         import websockets
 
-        from sleap_connect.auth.keypair import generate_keypair, public_key_to_b64
+        from sleap_connect.auth.keypair import (
+            generate_keypair,
+            pair_claim_payload,
+            public_key_to_b64,
+            sign_nonce,
+        )
         from sleap_connect.protocol_v1.envelope import Hello, Req, parse_envelope
         from sleap_connect.protocol_v1.pair_code import decode_pair_code
 
@@ -362,23 +372,30 @@ class TestDaemonize:
             ticket = decode_pair_code(codes[0])
 
             async def claim():
-                _, public_key = generate_keypair()
+                priv, public_key = generate_keypair()
                 node_id = public_key_to_b64(public_key)
                 async with websockets.connect(f"ws://127.0.0.1:{port}") as ws:
                     await ws.send(
                         Hello(
-                            proto={"min": 1, "max": 1},
+                            proto={"min": 2, "max": 2},
                             agent={"name": "t", "version": "0", "platform": "t"},
                             node_id=node_id,
                             nonce="n",
                         ).to_json()
                     )
-                    await ws.recv()
+                    server_hello = parse_envelope(await ws.recv())
+                    sig = sign_nonce(
+                        priv, pair_claim_payload(server_hello.nonce, ticket.secret)
+                    )
                     await ws.send(
                         Req(
                             id=1,
                             method="pair.claim",
-                            params={"secret": ticket.secret, "node_id": node_id},
+                            params={
+                                "secret": ticket.secret,
+                                "node_id": node_id,
+                                "sig": sig,
+                            },
                         ).to_json()
                     )
                     return parse_envelope(await ws.recv())
@@ -386,21 +403,37 @@ class TestDaemonize:
             assert asyncio.run(claim()).result == {}
             assert codes[0] not in daemon.log_path(tmp_path).read_text()
         finally:
-            _run_cli("serve", "--stop", "--data-dir", str(tmp_path))
+            _run_cli("stop", "--data-dir", str(tmp_path))
 
-    def test_refuses_a_second_worker_on_the_same_data_dir(self, tmp_path):
+    @pytest.mark.timeout(150)
+    def test_reinvoking_serve_shows_status_and_replace_restarts(self, tmp_path):
         started = _run_cli(*_serve_args(tmp_path, _free_port()))
         assert started.returncode == 0, started.stdout + started.stderr
+        assert "until_jobs_done" not in started.stdout
+        assert "objc[" not in started.stderr
+        first_pid = daemon.read_running(tmp_path).pid
         try:
-            # The old flag still works (and is still refused here).
+            # Bare re-invocation exits 0 cleanly without blocking or spawning a second worker.
             second = _run_cli(*_serve_args(tmp_path, _free_port()), "--daemonize")
-            assert second.returncode != 0
-            assert "already running" in second.stderr
-            foreground = _run_cli(*_serve_args(tmp_path, _free_port()), "--foreground")
-            assert foreground.returncode != 0
-            assert "already running" in foreground.stderr
+            assert second.returncode == 0, second.stdout + second.stderr
+            assert f"pid {first_pid}" in second.stdout
+            assert "serve --replace" in second.stdout
+            assert daemon.read_running(tmp_path).pid == first_pid
+
+            foreground = _run_cli(
+                *_serve_args(tmp_path, _free_port(), background=False), "--foreground"
+            )
+            assert foreground.returncode == 0, foreground.stdout + foreground.stderr
+            assert f"pid {first_pid}" in foreground.stdout
+            assert daemon.read_running(tmp_path).pid == first_pid
+
+            # `--replace` stops the old worker and starts a fresh one without prompting.
+            replaced = _run_cli(*_serve_args(tmp_path, _free_port()), "--replace")
+            assert replaced.returncode == 0, replaced.stdout + replaced.stderr
+            new_pid = daemon.read_running(tmp_path).pid
+            assert new_pid != first_pid
         finally:
-            _run_cli("serve", "--stop", "--data-dir", str(tmp_path))
+            _run_cli("stop", "--data-dir", str(tmp_path))
 
     def test_reports_a_child_that_fails_to_start(self, tmp_path):
         with socket.socket() as taken:
@@ -411,14 +444,11 @@ class TestDaemonize:
 
         assert started.returncode != 0
         assert "exited during startup" in started.stderr
-        # The child's own traceback is surfaced, not just "it failed".
-        # The bind error's wording is the OS's own: POSIX says "address already
-        # in use", Windows (WSAEADDRINUSE, 10048) "only one usage of each
-        # socket address".
         stderr = started.stderr.lower()
         assert "address already in use" in stderr or "only one usage" in stderr
         assert daemon.read_running(tmp_path) is None
 
+    @pytest.mark.timeout(150)
     def test_shares_the_folder_given_as_an_argument(self, tmp_path):
         from sleap_connect.protocol_v1.runner import open_shared_folders
 
@@ -427,16 +457,30 @@ class TestDaemonize:
         )
         project.mkdir()
         elsewhere.mkdir()
+        # Default is session-only: does NOT persist into shared_folders.json.
         started = _run_cli(
-            *_serve_args(data_dir, _free_port()), "project", "--yes", cwd=tmp_path
+            *_serve_args(data_dir, _free_port()), "project", cwd=tmp_path
         )
         assert started.returncode == 0, started.stdout + started.stderr
         try:
+            assert open_shared_folders(data_dir).list() == []
+            assert str(project.resolve()) in started.stdout
+        finally:
+            _run_cli("stop", "--data-dir", str(data_dir))
+
+        # Passing --save-folders persists the shared folder.
+        saved = _run_cli(
+            *_serve_args(data_dir, _free_port()),
+            "project",
+            "--save-folders",
+            cwd=tmp_path,
+        )
+        assert saved.returncode == 0, saved.stdout + saved.stderr
+        try:
             shared = [Path(f.path) for f in open_shared_folders(data_dir).list()]
-            # Relative to where it was run, and only that folder (not the cwd).
             assert shared == [project.resolve()]
         finally:
-            _run_cli("serve", "--stop", "--data-dir", str(data_dir))
+            _run_cli("stop", "--data-dir", str(data_dir))
 
     def test_rejects_a_folder_argument_that_isnt_a_folder(self, tmp_path):
         started = _run_cli(
@@ -456,6 +500,7 @@ class TestDaemonize:
         port, blob_port = _free_port(), _free_port()
         started = _run_cli(
             "serve",
+            "--background",
             "--local-only",
             "--port",
             str(port),
@@ -479,9 +524,10 @@ class TestDaemonize:
             details = daemon.read_details(tmp_path)
             assert details["local_only"] is True and details["iroh"] is False
             status = _run_cli("status", "--data-dir", str(tmp_path))
-            assert "this machine only" in status.stdout
+            assert f"This machine only (127.0.0.1:{port})" in status.stdout
+            assert "until_jobs_done" not in status.stdout
         finally:
-            _run_cli("serve", "--stop", "--data-dir", str(tmp_path))
+            _run_cli("stop", "--data-dir", str(tmp_path))
 
     # `--host ::1` crashed at startup, and `--port 0` put port 0 in the code.
     @pytest.mark.skipif(not _ipv6_loopback_available(), reason="no IPv6 loopback")
@@ -492,6 +538,7 @@ class TestDaemonize:
 
         started = _run_cli(
             "serve",
+            "--background",
             "--local-only",
             "--host",
             "::1",
@@ -514,13 +561,12 @@ class TestDaemonize:
             assert decode_pair_code(codes[0]).addrs == [f"ws://[::1]:{port}"]
             assert f"ssh -L {port}:[::1]:{port}" in started.stdout
             status = _run_cli("status", "--data-dir", str(tmp_path))
-            assert f"ws://[::1]:{port} (this machine only" in _plain(status.stdout)
+            assert f"This machine only ([::1]:{port})" in _plain(status.stdout)
         finally:
-            _run_cli("serve", "--stop", "--data-dir", str(tmp_path))
+            _run_cli("stop", "--data-dir", str(tmp_path))
 
     # Asking for both is a contradiction, so it's refused before anything starts.
     def test_local_only_refuses_iroh_and_a_network_host(self, tmp_path):
-        # A wide terminal, so Rich's error box doesn't wrap the message.
         wide = {"COLUMNS": "200"}
         both = _run_cli(
             "serve", "--local-only", "--iroh", "--data-dir", str(tmp_path), env=wide
@@ -537,11 +583,11 @@ class TestDaemonize:
             env=wide,
         )
         assert host.returncode == 2
-        assert "--host 0.0.0.0" in _plain(host.stderr)
+        assert "loopback" in _plain(host.stderr).lower()
         assert daemon.read_running(tmp_path) is None
 
     def test_stop_with_nothing_running(self, tmp_path):
-        result = _run_cli("serve", "--stop", "--data-dir", str(tmp_path))
+        result = _run_cli("stop", "--data-dir", str(tmp_path))
         assert result.returncode == 0
         assert "No worker is running" in result.stdout
 
@@ -551,7 +597,12 @@ class TestForegroundSigterm:
     def test_sigterm_shuts_down_cleanly(self, tmp_path):
         ready = tmp_path / "ready.json"
         proc = subprocess.Popen(
-            [*_CLI, *_serve_args(tmp_path, _free_port()), "--ready-file", str(ready)],
+            [
+                *_CLI,
+                *_serve_args(tmp_path, _free_port(), background=False),
+                "--ready-file",
+                str(ready),
+            ],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -567,6 +618,33 @@ class TestForegroundSigterm:
 
         assert proc.returncode == 0, output
         assert "Traceback" not in output
+        assert not daemon.pid_path(tmp_path).exists()
+
+    def test_sigint_shuts_down_immediately_with_clean_message(self, tmp_path):
+        port = _free_port()
+        proc = subprocess.Popen(
+            [*_CLI, *_serve_args(tmp_path, port, background=False)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert _wait_for(lambda: _accepts_connections(port)), "serve never listened"
+            # Wait briefly so stdout flushes `Listening. Press Ctrl-C to stop.`
+            time.sleep(0.2)
+            t0 = time.monotonic()
+            proc.send_signal(signal.SIGINT)
+            stdout, stderr = proc.communicate(timeout=15)
+            elapsed = time.monotonic() - t0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+        assert proc.returncode == 0, stdout + stderr
+        assert elapsed < 3.0, f"SIGINT took too long ({elapsed:.2f}s)"
+        assert "objc[" not in stderr
+        assert "Listening. Press Ctrl-C to stop." in stdout
+        assert stdout.rstrip().endswith("Stopped worker.")
         assert not daemon.pid_path(tmp_path).exists()
 
 
@@ -645,7 +723,9 @@ class TestNewUxFeatures:
         )
         assert "start_new_session" not in captured_job
 
-    def test_serve_silently_auto_shares_cwd_without_yes_and_is_idempotent(self, tmp_path):
+    def test_serve_session_only_cwd_and_explicit_reuse_does_not_mutate_folders(
+        self, tmp_path
+    ):
         from sleap_connect.protocol_v1.runner import open_shared_folders
 
         data_dir = tmp_path / "state"
@@ -658,22 +738,45 @@ class TestNewUxFeatures:
         first = _run_cli(*_serve_args(data_dir, port), cwd=folder_a)
         assert first.returncode == 0, first.stdout + first.stderr
         try:
-            shared = [Path(f.path) for f in open_shared_folders(data_dir).list()]
-            assert shared == [folder_a.resolve()]
+            # Session-only CWD sharing does NOT persist into shared_folders.json.
+            assert open_shared_folders(data_dir).list() == []
+            assert str(folder_a.resolve()) in first.stdout
 
-            # Re-running compatible `serve` in another folder reuses the running worker
-            # and shares the new folder live instead of failing!
-            second = _run_cli(
-                "serve", "--data-dir", str(data_dir), "--no-metrics", cwd=folder_b
+            # Bare re-invocation prints active-worker status + copyable next steps
+            # cleanly (exit 0, unattended-compatible) without mutating shared_folders.json.
+            reinvoked = _run_cli(
+                "serve",
+                "--background",
+                "--data-dir",
+                str(data_dir),
+                "--no-metrics",
+                cwd=folder_b,
             )
-            assert second.returncode == 0, second.stdout + second.stderr
-            assert "already running" in second.stdout
-            shared_after = [Path(f.path) for f in open_shared_folders(data_dir).list()]
-            assert set(shared_after) == {folder_a.resolve(), folder_b.resolve()}
-        finally:
-            _run_cli("serve", "--stop", "--data-dir", str(data_dir))
+            assert reinvoked.returncode == 0, reinvoked.stdout + reinvoked.stderr
+            assert "running in the background" in reinvoked.stdout
+            assert "Stop it:" in reinvoked.stdout
+            assert "serve --replace" in reinvoked.stdout
+            assert "Get a pairing code:" in reinvoked.stdout
+            assert open_shared_folders(data_dir).list() == []
 
-    def test_serve_never_auto_installs_shell_hook(self, tmp_path):
+            # Explicit --reuse prints a fresh pairing code and NEVER silently appends CWD.
+            reused = _run_cli(
+                "serve",
+                "--background",
+                "--reuse",
+                "--data-dir",
+                str(data_dir),
+                "--no-metrics",
+                cwd=folder_b,
+            )
+            assert reused.returncode == 0, reused.stdout + reused.stderr
+            assert "running in the background" in reused.stdout
+            assert "sleap1" in reused.stdout
+            assert open_shared_folders(data_dir).list() == []
+        finally:
+            _run_cli("stop", "--data-dir", str(data_dir))
+
+    def test_serve_never_auto_installs_shell_hook_or_notice_scripts(self, tmp_path):
         fake_home = tmp_path / "home"
         fake_home.mkdir()
         data_dir = tmp_path / "state"
@@ -687,8 +790,10 @@ class TestNewUxFeatures:
         assert started.returncode == 0, started.stdout + started.stderr
         try:
             assert not (fake_home / ".zshrc").exists()
+            # Notice scripts are not written unless `shell-hook` was installed.
+            assert not (fake_home / ".sleap-connect" / "shell" / "notice.sh").exists()
         finally:
-            _run_cli("serve", "--stop", "--data-dir", str(data_dir), env=env)
+            _run_cli("stop", "--data-dir", str(data_dir), env=env)
 
     @posix_only
     def test_slurm_env_auto_foregrounds_and_ephemeral_inherits_trust(self, tmp_path):
@@ -751,7 +856,8 @@ class TestNewUxFeatures:
         assert proc.returncode == 0, output
         assert "Detected SLURM environment" in output
         assert "(SLURM 12345)" in output
-        assert "Paired devices: 1" in output
+        assert "1 (Mac)" in output
+        assert "Paired:" in output
         # Ephemeral runtime directory is cleaned up on exit.
         assert list(slurm_tmp.glob("sleap-connect-12345-*")) == []
 

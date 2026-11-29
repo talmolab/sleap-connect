@@ -274,7 +274,8 @@ class TestStatPath:
 
 class TestReadFile:
     """Tests for fs.read's FileManager.read_file (item 3.1) — small direct
-    reads, NOT the bulk-transfer path (see the blob API for that)."""
+    reads, NOT the bulk-transfer path (see the blob API for that).
+    """
 
     def test_reads_whole_small_file(self, file_manager, temp_mount):
         result = file_manager.read_file(str(temp_mount / "fly.slp"))

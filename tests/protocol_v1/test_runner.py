@@ -1,4 +1,4 @@
-"""Integration tests for start_worker_server — the full assembly."""
+"""Integration tests for start_worker_server — the full Protocol v2 assembly."""
 
 import asyncio
 import urllib.error
@@ -8,30 +8,37 @@ import iroh
 import pytest
 import websockets
 
-from sleap_connect.auth.keypair import generate_keypair, public_key_to_b64
+from sleap_connect.auth.keypair import (
+    generate_keypair,
+    pair_claim_payload,
+    public_key_to_b64,
+    sign_nonce,
+)
 from sleap_connect.jobs.builder import DEFAULT_ZMQ_PORTS
 from sleap_connect.protocol_v1.envelope import Hello, Req, parse_envelope
 from sleap_connect.protocol_v1.iroh_transport import ALPN, IrohStreamTransport
 from sleap_connect.protocol_v1.runner import start_worker_server
 
 
-async def _pair_and_call(ws_port, ticket_secret, node_id, method, params=None):
+async def _pair_and_call(ws_port, ticket_secret, priv, node_id, method, params=None):
     ws = await websockets.connect(f"ws://127.0.0.1:{ws_port}")
     await ws.send(
         Hello(
-            proto={"min": 1, "max": 1},
+            proto={"min": 2, "max": 2},
             agent={"name": "test-client", "version": "0.0.0", "platform": "test"},
             node_id=node_id,
             nonce="client-nonce",
         ).to_json()
     )
-    await ws.recv()  # server's hello
+    server_hello = parse_envelope(await ws.recv())
+    assert isinstance(server_hello, Hello)
 
+    sig = sign_nonce(priv, pair_claim_payload(server_hello.nonce, ticket_secret))
     await ws.send(
         Req(
             id=0,
             method="pair.claim",
-            params={"secret": ticket_secret, "node_id": node_id},
+            params={"secret": ticket_secret, "node_id": node_id, "sig": sig},
         ).to_json()
     )
     pair_reply = parse_envelope(await ws.recv())
@@ -52,12 +59,12 @@ class TestStartWorkerServer:
         worker = await start_worker_server(host="127.0.0.1", port=0, data_dir=tmp_path)
         try:
             port = worker.ws_server.sockets[0].getsockname()[1]
-            _priv, public_key = generate_keypair()
+            priv, public_key = generate_keypair()
             client_node_id = public_key_to_b64(public_key)
             ticket = worker.pending_pairings.create(worker.identity.node_id, [])
 
             reply = await _pair_and_call(
-                port, ticket.secret, client_node_id, "jobs.list"
+                port, ticket.secret, priv, client_node_id, "jobs.list"
             )
 
             assert reply.result == {"jobs": []}
@@ -70,14 +77,14 @@ class TestStartWorkerServer:
         try:
             assert (tmp_path / "identity.json").exists()
             assert (tmp_path / "jobs.sqlite").exists()
+            assert (tmp_path / "admin.token").exists()
         finally:
             await worker.close()
+        assert not (tmp_path / "admin.token").exists()
 
     async def test_reattach_outcomes_reported_for_a_stuck_job_from_a_prior_run(
         self, tmp_path
     ):
-        # Simulate a previous instance's job store showing a job as
-        # "running" with no real process behind it (e.g. after a crash).
         from sleap_connect.jobs.spec import TrainJobSpec
         from sleap_connect.jobs.store import JobStore
 
@@ -95,13 +102,6 @@ class TestStartWorkerServer:
 
 
 class TestFileManagerWiring:
-    """fs.mounts/fs.list must be reachable once a FileManager is passed
-    through — this is what `sleap-connect serve` does today (always, even with
-    zero configured mounts), after previously never passing one at all,
-    which left every real client's unconditional fsMounts() call during
-    pairing hitting `proto.unknown_method`.
-    """
-
     async def test_fs_mounts_responds_instead_of_unknown_method(self, tmp_path):
         from sleap_connect.worker.file_manager import FileManager
 
@@ -110,12 +110,12 @@ class TestFileManagerWiring:
         )
         try:
             port = worker.ws_server.sockets[0].getsockname()[1]
-            _priv, public_key = generate_keypair()
+            priv, public_key = generate_keypair()
             client_node_id = public_key_to_b64(public_key)
             ticket = worker.pending_pairings.create(worker.identity.node_id, [])
 
             reply = await _pair_and_call(
-                port, ticket.secret, client_node_id, "fs.mounts"
+                port, ticket.secret, priv, client_node_id, "fs.mounts"
             )
 
             assert reply.error is None
@@ -137,12 +137,12 @@ class TestFileManagerWiring:
         )
         try:
             port = worker.ws_server.sockets[0].getsockname()[1]
-            _priv, public_key = generate_keypair()
+            priv, public_key = generate_keypair()
             client_node_id = public_key_to_b64(public_key)
             ticket = worker.pending_pairings.create(worker.identity.node_id, [])
 
             reply = await _pair_and_call(
-                port, ticket.secret, client_node_id, "fs.mounts"
+                port, ticket.secret, priv, client_node_id, "fs.mounts"
             )
 
             assert reply.result == {
@@ -154,13 +154,6 @@ class TestFileManagerWiring:
 
 
 async def _wait_for_direct_addresses(endpoint, timeout=5.0):
-    """Poll until `endpoint.addr()` reports at least one direct address.
-
-    `preset_minimal()` disables relay entirely, and `online()` hangs
-    forever with no relay to become "online" via — direct addresses show
-    up almost immediately without it (see iroh_transport.py's test suite
-    for the same helper, verified by hand there).
-    """
     deadline = asyncio.get_event_loop().time() + timeout
     while asyncio.get_event_loop().time() < deadline:
         if endpoint.addr().direct_addresses():
@@ -170,8 +163,6 @@ async def _wait_for_direct_addresses(endpoint, timeout=5.0):
 
 
 class TestIrohWiring:
-    """Tests that `enable_iroh=True` assembles a genuinely reachable iroh endpoint."""
-
     async def test_iroh_endpoint_id_matches_the_workers_node_id(self, tmp_path):
         worker = await start_worker_server(
             host="127.0.0.1",
@@ -181,8 +172,6 @@ class TestIrohWiring:
             iroh_preset=iroh.preset_minimal(),
         )
         try:
-            # str(EndpointId) is hex, node_id is base64 -- compare the
-            # underlying bytes, not the string encodings.
             import base64
 
             decoded = base64.urlsafe_b64decode(worker.identity.node_id + "==")
@@ -205,7 +194,7 @@ class TestIrohWiring:
                 iroh.EndpointOptions(preset=iroh.preset_minimal())
             )
             try:
-                _priv, public_key = generate_keypair()
+                priv, public_key = generate_keypair()
                 client_node_id = public_key_to_b64(public_key)
                 conn = await client_ep.connect(worker.iroh_endpoint.addr(), ALPN)
                 bi = await conn.open_bi()
@@ -213,7 +202,7 @@ class TestIrohWiring:
 
                 await transport.send(
                     Hello(
-                        proto={"min": 1, "max": 1},
+                        proto={"min": 2, "max": 2},
                         agent={
                             "name": "test-client",
                             "version": "0.0.0",
@@ -228,11 +217,18 @@ class TestIrohWiring:
                 assert hello_reply.node_id == worker.identity.node_id
 
                 ticket = worker.pending_pairings.create(worker.identity.node_id, [])
+                sig = sign_nonce(
+                    priv, pair_claim_payload(hello_reply.nonce, ticket.secret)
+                )
                 await transport.send(
                     Req(
                         id=0,
                         method="pair.claim",
-                        params={"secret": ticket.secret, "node_id": client_node_id},
+                        params={
+                            "secret": ticket.secret,
+                            "node_id": client_node_id,
+                            "sig": sig,
+                        },
                     ).to_json()
                 )
                 pair_reply = parse_envelope(await transport.recv())
@@ -249,9 +245,6 @@ class TestIrohWiring:
     async def test_worker_still_accepts_plain_ws_when_iroh_is_also_enabled(
         self, tmp_path
     ):
-        # enable_iroh must be additive, not a replacement for the WS
-        # binding -- a client on the same network shouldn't need iroh at
-        # all just because the worker also happens to support it.
         worker = await start_worker_server(
             host="127.0.0.1",
             port=0,
@@ -261,12 +254,12 @@ class TestIrohWiring:
         )
         try:
             ws_port = worker.ws_server.sockets[0].getsockname()[1]
-            _priv, public_key = generate_keypair()
+            priv, public_key = generate_keypair()
             client_node_id = public_key_to_b64(public_key)
             ticket = worker.pending_pairings.create(worker.identity.node_id, [])
 
             reply = await _pair_and_call(
-                ws_port, ticket.secret, client_node_id, "jobs.list"
+                ws_port, ticket.secret, priv, client_node_id, "jobs.list"
             )
             assert reply.result == {"jobs": []}
         finally:
@@ -274,11 +267,7 @@ class TestIrohWiring:
 
 
 class TestBlobServing:
-    """Tests that start_worker_server also wires up real blob serving."""
-
     async def test_blob_port_is_a_real_bound_port_not_a_placeholder(self, tmp_path):
-        # port=0 (OS picks the WS port) must not leave blob_port resolved to
-        # the nonsensical "0 + 1" default — see runner.py's own note on why.
         worker = await start_worker_server(host="127.0.0.1", port=0, data_dir=tmp_path)
         try:
             assert worker.blob_port not in (0, 1)
@@ -293,7 +282,7 @@ class TestBlobServing:
             ws = await websockets.connect(f"ws://127.0.0.1:{ws_port}")
             await ws.send(
                 Hello(
-                    proto={"min": 1, "max": 1},
+                    proto={"min": 2, "max": 2},
                     agent={},
                     node_id="client-node",
                     nonce="client-nonce",
@@ -305,7 +294,9 @@ class TestBlobServing:
         finally:
             await worker.close()
 
-    async def test_a_registered_blob_is_fetchable_over_real_http(self, tmp_path):
+    async def test_a_registered_blob_is_fetchable_over_authenticated_http(
+        self, tmp_path
+    ):
         worker = await start_worker_server(host="127.0.0.1", port=0, data_dir=tmp_path)
         try:
             content = b"real end-to-end predictions bytes"
@@ -317,7 +308,31 @@ class TestBlobServing:
             await worker.blob_index.register(sha256, str(f), size)
 
             url = f"http://127.0.0.1:{worker.blob_port}/blobs/{sha256}"
-            with urllib.request.urlopen(url, timeout=5) as resp:
+            # Unauthenticated request MUST fail with 401.
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                urllib.request.urlopen(url, timeout=5)
+            assert exc.value.code == 401
+
+            # Mint token over authenticated WS RPC `blobs.token` and fetch.
+            ws_port = worker.ws_server.sockets[0].getsockname()[1]
+            priv, pub = generate_keypair()
+            client_node_id = public_key_to_b64(pub)
+            ticket = worker.pending_pairings.create(worker.identity.node_id, [])
+            tok_reply = await _pair_and_call(
+                ws_port,
+                ticket.secret,
+                priv,
+                client_node_id,
+                "blobs.token",
+                {"sha256": sha256},
+            )
+            assert tok_reply.error is None
+            token = tok_reply.result["token"]
+
+            req = urllib.request.Request(
+                url, headers={"Authorization": f"Bearer {token}"}
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
                 assert resp.status == 200
                 assert resp.read() == content
         finally:
@@ -335,15 +350,6 @@ class TestBlobServing:
 
 
 class TestMetricsWiring:
-    """Tests that `enable_metrics` threads through to `JobMethods` (item 3.1).
-
-    The actual ZMQ-forwarding behavior is exercised in test_job_methods.py
-    (`TestMetricsWiring`) and test_metrics.py (`TestJobMetricsConsumer`) —
-    this only checks that `start_worker_server` itself wires the flag
-    correctly, per this repo's thin-integration-test convention for a pure
-    assembly/wiring concern.
-    """
-
     async def test_metrics_disabled_by_default(self, tmp_path):
         worker = await start_worker_server(host="127.0.0.1", port=0, data_dir=tmp_path)
         try:
@@ -362,8 +368,6 @@ class TestMetricsWiring:
 
 
 class TestPartialStartupCleanup:
-    """A failed startup must not leave anything running behind it."""
-
     async def test_ws_port_in_use_closes_the_already_started_blob_server(
         self, tmp_path
     ):
@@ -386,8 +390,6 @@ class TestPartialStartupCleanup:
             for t in set(threading.enumerate()) - threads_before
             if t.is_alive() and not t.daemon
         ]
-        # A leftover non-daemon thread is what kept `serve` hanging forever
-        # after printing the bind error.
         assert leftover == []
 
 
@@ -395,13 +397,13 @@ class TestIrohOnlineWait:
     async def test_startup_continues_when_no_relay_arrives_in_time(
         self, tmp_path, caplog
     ):
-        # preset_minimal has no relay at all, so `online()` never resolves.
+        # Unreachable custom relay URL in remote mode causes `online()` to time out.
         worker = await start_worker_server(
             host="127.0.0.1",
             port=0,
             data_dir=tmp_path,
-            enable_iroh=True,
-            iroh_preset=iroh.preset_minimal(),
+            network_scope="remote",
+            relay_urls=["https://127.0.0.1:1/"],
             iroh_online_timeout=0.3,
         )
         try:
@@ -421,7 +423,7 @@ class TestAgentInfo:
             ws = await websockets.connect(f"ws://127.0.0.1:{port}")
             await ws.send(
                 Hello(
-                    proto={"min": 1, "max": 1},
+                    proto={"min": 2, "max": 2},
                     agent={"name": "t", "version": "0", "platform": "t"},
                     node_id=public_key_to_b64(generate_keypair()[1]),
                     nonce="n",
@@ -455,9 +457,14 @@ class TestWorkerInfoWiring:
         try:
             port = worker.ws_server.sockets[0].getsockname()[1]
             ticket = worker.pending_pairings.create(worker.identity.node_id, [])
-            node_id = public_key_to_b64(generate_keypair()[1])
-            reply = await _pair_and_call(port, ticket.secret, node_id, "worker.info")
+            priv, pub = generate_keypair()
+            node_id = public_key_to_b64(pub)
+            reply = await _pair_and_call(
+                port, ticket.secret, priv, node_id, "worker.info"
+            )
         finally:
             await worker.close()
         assert reply.result["gpu_model"] == "CPU"
         assert reply.result["busy"] is False
+        assert "lifecycle" in reply.result
+        assert reply.result["lifecycle"]["network_scope"] == "local"

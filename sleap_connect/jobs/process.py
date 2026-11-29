@@ -107,6 +107,86 @@ class JobProcess:
         self._popen.wait()
 
 
+# Allowlist of safe environment variable names/prefixes inherited by detached
+# job subprocesses (C2 remediation: prevents leaking AWS_*, HF_TOKEN,
+# WANDB_API_KEY, SLEAP_CONNECT_PAIR, SSH_*, etc. into training jobs).
+_SAFE_ENV_EXACT = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "LANG",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "TERM",
+        "TZ",
+        "VIRTUAL_ENV",
+        "LD_LIBRARY_PATH",
+        "PYTHONPATH",
+        "PYTHONUTF8",
+        "PYTHONUNBUFFERED",
+        "PYTHONIOENCODING",
+        "PYTHONHOME",
+        "SYSTEMROOT",
+        "COMSPEC",
+        "PATHEXT",
+        "WINDIR",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "PROGRAMDATA",
+        "SYSTEMDRIVE",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "WANDB_MODE",
+        "WANDB_PROJECT",
+        "WANDB_ENTITY",
+        "WANDB_DIR",
+        "HF_HOME",
+        "TRANSFORMERS_CACHE",
+        "TORCH_HOME",
+        "MPLCONFIGDIR",
+    }
+)
+_SAFE_ENV_PREFIXES = (
+    "LC_",
+    "CUDA_",
+    "NVIDIA_",
+    "NCCL_",
+    "CUDNN_",
+    "TORCH_",
+    "PYTORCH_",
+    "OMP_",
+    "MKL_",
+    "OPENBLAS_",
+    "NUMEXPR_",
+    "CONDA_",
+    "UV_",
+    "XDG_",
+    "DYLD_",
+    "SLURM_",
+    "PBS_",
+)
+
+
+def scrub_job_env(base_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Filter environment variables to a safe allowlist for job subprocesses."""
+    source = os.environ if base_env is None else base_env
+    safe: Dict[str, str] = {}
+    for key, value in source.items():
+        upper = key.upper()
+        if upper in _SAFE_ENV_EXACT or any(
+            upper.startswith(prefix) for prefix in _SAFE_ENV_PREFIXES
+        ):
+            safe[key] = value
+    return safe
+
+
 def exit_code_path(log_path: Union[str, Path]) -> Path:
     """Where a job's exit code is recorded, next to its log file."""
     return Path(log_path).with_suffix(".exit")
@@ -179,6 +259,8 @@ async def spawn_detached(
     else:
         popen_kwargs["start_new_session"] = True
 
+    effective_env = scrub_job_env() if env is None else env
+
     with open(log_path, "ab", buffering=0) as log_file:
         # Popen, not asyncio's subprocess support: see `JobProcess`.
         process = JobProcess(
@@ -187,7 +269,7 @@ async def spawn_detached(
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
                 cwd=cwd,
-                env=env,
+                env=effective_env,
                 **popen_kwargs,
             )
         )
@@ -337,27 +419,24 @@ def send_stop_signal(pid: int) -> None:
         pass
 
 
-def send_cancel_signal(pid: int) -> None:
+def send_cancel_signal(pid: int, started_at: Optional[float] = None) -> None:
     """Hard-cancel a job's process group (SIGTERM, escalating to SIGKILL).
 
-    Mirrors `job_executor.py`'s `cancel_running_job`, with the escalation
-    delay implemented as an `asyncio` task instead of a `threading.Thread`,
-    to match the rest of this module. Must be called from a running event
-    loop.
-
-    Args:
-        pid: PID of the job's subprocess (the process group leader).
+    Passes `started_at` into `_escalate_to_sigkill` to guard against PID reuse
+    during the grace window.
     """
     try:
+        if started_at is not None and not is_alive(pid, started_at):
+            return
         if sys.platform == "win32":
             for proc in _windows_job_processes(pid):
                 proc.kill()
             return
 
         pgid = os.getpgid(pid)
-        logging.info(f"Sending SIGTERM to process group {pgid} (hard cancel)")
+        logging.info("Sending SIGTERM to process group %d (hard cancel)", pgid)
         os.killpg(pgid, signal.SIGTERM)
-        task = asyncio.create_task(_escalate_to_sigkill(pid))
+        task = asyncio.create_task(_escalate_to_sigkill(pid, started_at=started_at))
         _background_tasks.add(task)
         task.add_done_callback(_background_tasks.discard)
     except (ProcessLookupError, psutil.NoSuchProcess):
@@ -373,15 +452,19 @@ def _windows_job_processes(pid: int) -> list:
     return wrapper.children(recursive=True) or [wrapper]
 
 
-async def _escalate_to_sigkill(pid: int) -> None:
+async def _escalate_to_sigkill(pid: int, started_at: Optional[float] = None) -> None:
     await asyncio.sleep(_CANCEL_GRACE_SECS)
     try:
-        if not psutil.pid_exists(pid):
+        if started_at is not None:
+            if not is_alive(pid, started_at):
+                return
+        elif not psutil.pid_exists(pid):
             return
         pgid = os.getpgid(pid)
         logging.warning(
-            f"Process group {pgid} did not exit after SIGTERM "
-            f"({_CANCEL_GRACE_SECS}s), escalating to SIGKILL"
+            "Process group %d did not exit after SIGTERM (%ds), escalating to SIGKILL",
+            pgid,
+            _CANCEL_GRACE_SECS,
         )
         os.killpg(pgid, signal.SIGKILL)
     except (ProcessLookupError, psutil.NoSuchProcess):

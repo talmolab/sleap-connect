@@ -25,7 +25,8 @@ def fake_home(tmp_path, monkeypatch):
 
 def _start_old_worker(monkeypatch, old):
     """Make this test process stand in for a worker sleap-rtc started: its
-    pidfile and registry entry live under the old folder."""
+    pidfile and registry entry live under the old folder.
+    """
     from sleap_connect.protocol_v1 import daemon
 
     monkeypatch.setenv("SLEAP_CONNECT_HOME", str(old))
@@ -134,7 +135,8 @@ class TestMigration:
 
 def _plain(output: str) -> str:
     """CLI output with colors, rich-click's box borders and line wrapping
-    removed, so a message can be matched however wide the terminal is."""
+    removed, so a message can be matched however wide the terminal is.
+    """
     import re
 
     text = re.sub(r"\x1b\[[0-9;]*m", "", output)
@@ -162,7 +164,7 @@ class TestCli:
         try:
             result = CliRunner().invoke(cli, ["folders"])
             assert result.exit_code != 0
-            assert "sleap-connect serve --stop" in _plain(result.output)
+            assert "sleap-connect stop" in _plain(result.output)
             # Read-only commands still run, with the warning.
             result = CliRunner().invoke(cli, ["shell-hook", "status"])
             assert result.exit_code == 0

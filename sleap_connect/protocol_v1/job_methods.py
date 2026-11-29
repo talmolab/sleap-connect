@@ -15,6 +15,7 @@ binding real ZMQ sockets); see `sleap_connect.protocol_v1.metrics`.
 import asyncio
 import base64
 import binascii
+import copy
 import json
 import logging
 import os
@@ -23,7 +24,7 @@ import secrets
 import tempfile
 import time
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Sequence
 
 from sleap_connect.jobs.builder import DEFAULT_ZMQ_PORTS, CommandBuilder
 from sleap_connect.jobs.process import (
@@ -36,7 +37,12 @@ from sleap_connect.jobs.process import (
 from sleap_connect.jobs.queue import JobQueue
 from sleap_connect.jobs.spec import TrackJobSpec, TrainJobSpec, parse_job_spec
 from sleap_connect.jobs.store import TERMINAL_STATES, JobRecord, JobStore
-from sleap_connect.protocol_v1.blobs import BlobIndex, compute_chunk_hashes, hash_file
+from sleap_connect.protocol_v1.blobs import (
+    BlobIndex,
+    chunk_hashes_commitment,
+    compute_chunk_hashes,
+    hash_file,
+)
 from sleap_connect.protocol_v1.envelope import Event
 from sleap_connect.protocol_v1.errors import (
     JOB_ACTIVE,
@@ -45,11 +51,17 @@ from sleap_connect.protocol_v1.errors import (
     ProtocolError,
 )
 from sleap_connect.jobs.ports import choose_zmq_ports
-from sleap_connect.protocol_v1.job_paths import JobPathPolicy, config_sets_cache_dir
+from sleap_connect.protocol_v1.job_paths import (
+    JobPathPolicy,
+    config_sets_cache_dir,
+    run_name_escapes,
+    validate_training_yaml,
+)
 from sleap_connect.protocol_v1.labels_fetch import (
     URL_CACHE_DIR_NAME,
     LabelsDownloadCanceled,
     fetch_labels_url,
+    redact_labels_url,
     validate_labels_url,
 )
 from sleap_connect.protocol_v1.metrics import (
@@ -118,56 +130,34 @@ class JobMethods:
         blob_index: Optional[BlobIndex] = None,
         metrics_ports: Optional[Dict[str, int]] = None,
         check_paths: bool = False,
+        *,
+        extra_excluded_dirs: Sequence[Path] = (),
+        url_cache_dir: Optional[Path] = None,
+        allowed_labels_domains: Optional[Sequence[str]] = None,
+        on_job_event: Optional[Callable[[str, str], None]] = None,
     ):
-        """Wire up and register the method handlers.
-
-        Args:
-            server: The `ProtocolV1Server` to register methods on.
-            store: The job store (item 1.2).
-            queue: The concurrency-gating job queue (item 1.3).
-            log_dir: Directory to write each job's subprocess log file into.
-            file_manager: An existing `FileManager` instance, if `fs.mounts`
-                /`fs.list`/`fs.stat`/`fs.read` should be exposed. Omit to
-                leave those methods unregistered.
-            command_builder: An object with `build_command(spec, zmq_ports=None) -> list[str]`.
-                Defaults to the real `CommandBuilder` (builds actual
-                ``sleap-nn`` invocations); tests inject a fake one so they
-                can exercise the full submit → spawn → tail → complete flow
-                with a trivial command instead of requiring sleap-nn.
-            blob_index: Where to register a completed track job's output
-                file so it becomes fetchable as a `job.result` blob (item
-                1.10). Omit to leave `job.result` reporting `{blobs: {}}`
-                like before — e.g. a worker not running the blob HTTP
-                server has nowhere for a client to fetch the bytes from.
-            metrics_ports: ZMQ `{"controller": port, "publish": port}` to
-                bind a `JobMetricsConsumer` on for each train job, forwarding
-                sleap-nn's epoch/loss stream as `job.metric`/`job.curve`
-                events. Omit (default) to leave metrics forwarding disabled
-                — e.g. for every existing caller of this class (tests
-                especially), which shouldn't suddenly start binding real
-                ZMQ sockets just by constructing a `JobMethods`. Production
-                code passes `sleap_connect.jobs.builder.DEFAULT_ZMQ_PORTS` (the
-                same ports `CommandBuilder` wires into the actual `sleap-nn`
-                invocation when no override is given).
-            check_paths: Refuse a submitted job that names a path outside
-                `file_manager`'s shared folders or this worker's job-runs
-                folder (`job.path_not_shared`). Off by default so tests can
-                submit jobs with arbitrary temp paths; `start_worker_server`
-                turns it on whenever folders are shared through a file manager.
-        """
         self.server = server
         self.store = store
         self.queue = queue
         self.log_dir = Path(log_dir)
-        # Per-job working folders (sleap-nn's ckpt_dir, materialized labels),
-        # alongside the logs, so a train job's model is always findable.
         self.runs_dir = self.log_dir.parent / "job-runs"
+        self.url_cache_dir = (
+            Path(url_cache_dir)
+            if url_cache_dir is not None
+            else (self.log_dir.parent / URL_CACHE_DIR_NAME)
+        )
+        self._allowed_labels_domains = (
+            list(allowed_labels_domains) if allowed_labels_domains else None
+        )
+        self._on_job_event = on_job_event
         self.file_manager = file_manager
+        excluded = [*extra_excluded_dirs, self.url_cache_dir]
         self.path_policy: Optional[JobPathPolicy] = (
             JobPathPolicy(
                 lambda: [m.path for m in getattr(file_manager, "mounts", [])],
                 self.runs_dir,
                 data_dir=self.log_dir.parent,
+                extra_excluded_dirs=excluded,
             )
             if check_paths
             else None
@@ -242,15 +232,93 @@ class JobMethods:
         if task is not None:
             await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
 
+    def _notify_job_event(self, job_id: str, message: str) -> None:
+        if self._on_job_event is not None:
+            try:
+                self._on_job_event(job_id, message)
+            except Exception:
+                logging.debug("[jobs] on_job_event callback failed", exc_info=True)
+
+    async def cancel_all_active(self) -> int:
+        """Cancel all queued/running jobs on this worker. Returns count canceled."""
+        canceled = 0
+        for record in await self.store.list_jobs():
+            if record.state in TERMINAL_STATES:
+                continue
+            try:
+                await self._cancel_job_record(record, mode="cancel")
+                canceled += 1
+            except Exception:
+                logging.debug(
+                    "[jobs] Failed to cancel job %s during shutdown",
+                    record.job_id,
+                    exc_info=True,
+                )
+        return canceled
+
     async def submit(self, params: dict, conn: Connection) -> dict:
-        """Handle `jobs.submit` — validate the spec, create the job, run it in the background."""
+        """Handle `jobs.submit` — validate the spec, YAML, URL, and paths, then queue."""
+        if "spec" not in params or not isinstance(params["spec"], dict):
+            raise ProtocolError(
+                JOB_SPEC_INVALID, "jobs.submit requires a 'spec' object"
+            )
         try:
             spec = parse_job_spec(json.dumps(params["spec"]))
         except Exception as e:
             raise ProtocolError(JOB_SPEC_INVALID, f"Invalid job spec: {e}") from e
 
-        if isinstance(spec, TrainJobSpec) and spec.labels_url is not None:
-            validate_labels_url(spec.labels_url, spec.labels_url_headers)
+        if isinstance(spec, TrainJobSpec):
+            if spec.max_epochs is not None and spec.max_epochs < 1:
+                raise ProtocolError(JOB_SPEC_INVALID, "max_epochs must be >= 1")
+            if spec.batch_size is not None and spec.batch_size < 1:
+                raise ProtocolError(JOB_SPEC_INVALID, "batch_size must be >= 1")
+            if spec.learning_rate is not None and spec.learning_rate <= 0:
+                raise ProtocolError(JOB_SPEC_INVALID, "learning_rate must be > 0")
+            # Always validate run_name / model_types against Hydra escape/interpolation.
+            for name in [spec.run_name, *(spec.model_types or [])]:
+                if name and run_name_escapes(name):
+                    raise ProtocolError(
+                        JOB_SPEC_INVALID,
+                        f"Invalid run_name or model_type: {name!r}",
+                    )
+            # Always strictly validate inline YAML configs (fail-closed, C2).
+            for content in spec.config_contents or []:
+                validate_training_yaml(content)
+            if spec.labels_url is not None:
+                validate_labels_url(
+                    spec.labels_url,
+                    spec.labels_url_headers,
+                    allowed_domains=self._allowed_labels_domains,
+                )
+            # Validate post_inference entries at submit() time (H2).
+            if spec.post_inference:
+                for idx, entry in enumerate(spec.post_inference):
+                    if not isinstance(entry, dict):
+                        raise ProtocolError(
+                            JOB_SPEC_INVALID,
+                            f"post_inference[{idx}] must be an object",
+                        )
+                    try:
+                        TrackJobSpec.from_dict(
+                            {
+                                **entry,
+                                "type": "track",
+                                "data_path": entry.get("data_path")
+                                or "placeholder.slp",
+                                "model_paths": entry.get("model_paths") or [],
+                            }
+                        )
+                    except Exception as e:
+                        raise ProtocolError(
+                            JOB_SPEC_INVALID,
+                            f"Invalid post_inference[{idx}] spec: {e}",
+                        ) from None
+
+        elif isinstance(spec, TrackJobSpec):
+            if spec.batch_size is not None and spec.batch_size < 1:
+                raise ProtocolError(JOB_SPEC_INVALID, "batch_size must be >= 1")
+            if spec.peak_threshold is not None and spec.peak_threshold < 0:
+                raise ProtocolError(JOB_SPEC_INVALID, "peak_threshold must be >= 0")
 
         if self.path_policy is not None:
             self.path_policy.check(spec)
@@ -262,24 +330,23 @@ class JobMethods:
         }
 
     async def _submit_spec(self, spec, submitted_by: Optional[str] = None) -> str:
-        """Create a job record and start running it in the background.
-
-        The common path behind both a client's `jobs.submit` and worker-
-        internal chaining (post-train inference, `_chain_post_inference`):
-        either way the job is recorded in the store, gated by the same
-        queue, and emits the usual `job.status`/`job.log`/`job.result`
-        events — so a chained job is indistinguishable from one a client
-        submitted directly, including showing up in `jobs.list`.
-
-        `submitted_by` is the paired device behind it: the caller for
-        `jobs.submit`, the training job's submitter for chained inference.
-        """
+        """Create a sanitized job record in SQLite and run the full spec in the background."""
         job_id = generate_job_id()
         if isinstance(spec, TrainJobSpec) and spec.labels_url_headers:
             # Keep auth headers strictly in RAM, never in SQLite jobs.db.
             self._url_headers[job_id] = dict(spec.labels_url_headers)
             spec.labels_url_headers = None
-        await self.store.create_job(job_id, spec, submitted_by=submitted_by)
+
+        # Strip bulky base64 labels_content and redact query/userinfo from
+        # labels_url before inserting into jobs.sqlite (H1 + M5).
+        stored_spec = copy.copy(spec)
+        if isinstance(stored_spec, TrainJobSpec):
+            stored_spec.labels_content = None
+            stored_spec.labels_url_headers = None
+            if stored_spec.labels_url:
+                stored_spec.labels_url = redact_labels_url(stored_spec.labels_url)
+
+        await self.store.create_job(job_id, stored_spec, submitted_by=submitted_by)
         self._tasks[job_id] = asyncio.create_task(self._run_job(job_id, spec))
         return job_id
 
@@ -330,16 +397,20 @@ class JobMethods:
                 return
             await self.store.update_state(job_id, "running")
             await self._emit(job_id, "job.status", {"state": "running"})
+            kind = "train" if isinstance(spec, TrainJobSpec) else "track"
+            self._notify_job_event(job_id, f"started ({kind})")
 
             if isinstance(spec, TrainJobSpec):
                 job_dir = self._job_dir(job_id)
                 job_dir.mkdir(parents=True, exist_ok=True)
-                self._materialize_config_contents(spec, job_dir)
-                # An upload that names a file on the worker is a corrected
-                # copy of it: its outputs belong next to that file.
+                await asyncio.to_thread(
+                    self._materialize_config_contents, spec, job_dir
+                )
                 is_snapshot = bool(spec.labels_content or spec.labels_url)
                 original_labels = spec.labels_path if is_snapshot else None
-                self._materialize_labels_content(spec, job_dir / "labels.slp")
+                await asyncio.to_thread(
+                    self._materialize_labels_content, spec, job_dir / "labels.slp"
+                )
                 if spec.labels_url and not spec.labels_content:
                     await self._materialize_labels_url(job_id, spec)
                 # Like SLEAP: models next to the labels file (a snapshot's
@@ -500,6 +571,7 @@ class JobMethods:
             # would silently go nowhere.
             await self._emit(job_id, "job.result", result)
             await self._emit(job_id, "job.status", {"state": "completed"})
+            self._notify_job_event(job_id, "completed")
         elif end_requested is not None:
             detail = (
                 "stopped early by request"
@@ -510,6 +582,7 @@ class JobMethods:
             await self._emit(
                 job_id, "job.status", {"state": "canceled", "detail": detail}
             )
+            self._notify_job_event(job_id, "canceled")
         else:
             if returncode is None:
                 detail = (
@@ -522,6 +595,7 @@ class JobMethods:
             await self._emit(
                 job_id, "job.status", {"state": "failed", "detail": detail}
             )
+            self._notify_job_event(job_id, f"failed ({detail})")
             await self._cancel_rest_of_run(job_id, spec)
 
     def _job_dir(self, job_id: str) -> Path:
@@ -651,6 +725,8 @@ class JobMethods:
                             },
                         }
                     )
+                    if self.path_policy is not None:
+                        self.path_policy.check(track_spec)
                     chained_job_ids.append(
                         await self._submit_spec(track_spec, submitted_by=submitted_by)
                     )
@@ -924,23 +1000,40 @@ class JobMethods:
             spec.labels_path = str(dest)
 
     async def _materialize_labels_url(self, job_id: str, spec: TrainJobSpec) -> None:
-        """Stream `spec.labels_url` into `<runs_dir>/_url_cache/` and set `spec.labels_path`."""
+        """Stream `spec.labels_url` into `<data_dir>/url_cache/` (outside `runs_dir`)."""
         if not spec.labels_url:
             return
         headers = self._url_headers.pop(job_id, None) or spec.labels_url_headers
-        cache_dir = self.runs_dir / URL_CACHE_DIR_NAME
 
         async def on_progress(line: str) -> None:
             await self._emit(job_id, "job.log", {"stream": "stdout", "line": line})
 
+        job_dir = self._job_dir(job_id)
+        job_dir.mkdir(parents=True, exist_ok=True)
+        private_dest = job_dir / "labels.slp"
         local_path = await fetch_labels_url(
             spec.labels_url,
-            cache_dir,
+            self.url_cache_dir,
             job_id=job_id,
             headers=headers,
             on_progress=on_progress,
             is_canceled=lambda: job_id in self._cancel_requested,
+            allowed_domains=self._allowed_labels_domains,
+            private_dest=private_dest,
         )
+        # Materialize cached public downloads into the job's own runs_dir via
+        # hardlink (fallback copy) so follow-up track jobs stay within
+        # JobPathPolicy while `<data_dir>/url_cache` remains excluded.
+        if local_path.resolve() != private_dest.resolve():
+            import shutil
+
+            try:
+                if private_dest.exists():
+                    private_dest.unlink()
+                os.link(local_path, private_dest)
+            except OSError:
+                shutil.copy2(local_path, private_dest)
+            local_path = private_dest
         spec.labels_path = str(local_path)
 
     def _start_metrics_consumer(
@@ -1103,12 +1196,28 @@ class JobMethods:
             return {}
         try:
             output_path = self._resolve_track_output_path(spec, log_path)
-            if output_path is None or not output_path.is_file():
+            if output_path is None:
+                return {}
+            if self.path_policy is not None and not self.path_policy.allows(
+                output_path
+            ):
+                logging.warning(
+                    "[jobs] Refusing to register result blob outside allowed paths: %s",
+                    output_path,
+                )
+                return {}
+            if not await asyncio.to_thread(output_path.is_file):
                 return {}
             sha256, size = await hash_file(output_path)
             chunk_hashes = await compute_chunk_hashes(output_path)
             await self.blob_index.register(sha256, str(output_path), size, chunk_hashes)
-            return {"predictions": {"sha256": sha256, "size": size}}
+            return {
+                "predictions": {
+                    "sha256": sha256,
+                    "size": size,
+                    "chunk_hashes_sha256": chunk_hashes_commitment(chunk_hashes),
+                }
+            }
         except Exception:
             logging.exception(
                 f"[jobs] Job {job_id} completed but its result blob could not "
@@ -1158,22 +1267,17 @@ class JobMethods:
         )
 
     async def cancel(self, params: dict, conn: Connection) -> dict:
-        """Handle `jobs.cancel` — graceful stop or hard cancel of a running job.
-
-        If the job is already in a terminal state, this is a no-op. If the
-        store still shows it as active but its recorded process isn't
-        actually alive (or was never recorded) — the worker restarted
-        without a `reattach_all` pass, or some other inconsistency — this
-        corrects the store to "failed" instead of silently doing nothing
-        and leaving the job stuck "running" forever with no way to cancel
-        it (there's nothing left to send a signal to).
-        """
+        """Handle `jobs.cancel` — graceful stop or hard cancel of a running job."""
         job_id = params["job_id"]
         mode = params.get("mode", "cancel")
         record = await self._get_job_or_raise(job_id)
+        await self._cancel_job_record(record, mode=mode)
+        return {}
 
+    async def _cancel_job_record(self, record: JobRecord, *, mode: str) -> None:
+        job_id = record.job_id
         if record.state in TERMINAL_STATES:
-            return {}
+            return
 
         if (
             record.pid is not None
@@ -1187,16 +1291,14 @@ class JobMethods:
                 and consumer is not None
                 and consumer.request_training_stop()
             ):
-                pass  # sleap-nn stops at its next batch end and exits cleanly
+                pass
             elif mode == "stop":
                 send_stop_signal(record.pid)
             else:
-                send_cancel_signal(record.pid)
+                send_cancel_signal(record.pid, started_at=record.process_started_at)
         elif await self._cancel_waiting(job_id, "canceled before it started"):
-            pass  # was waiting in the queue: ended now, the line moves up
+            pass
         elif job_id in self._tasks:
-            # Ours, past the queue but its process doesn't exist yet (about to
-            # spawn): make sure it never starts, or is signalled on start.
             self._cancel_requested[job_id] = mode
         else:
             detail = "job's subprocess was not running when cancel was requested"
@@ -1204,8 +1306,6 @@ class JobMethods:
             await self._emit(
                 job_id, "job.status", {"state": "failed", "detail": detail}
             )
-
-        return {}
 
     async def status(self, params: dict, conn: Connection) -> dict:
         """Handle `jobs.status` — a full snapshot of one job."""
@@ -1307,31 +1407,33 @@ class JobMethods:
         return record.job_id in self._tasks or record.state == "running"
 
     async def fs_mounts(self, params: dict, conn: Connection) -> dict:
-        """Handle `fs.mounts` — the shared folders (browsable roots).
-
-        Also `serve_folder`: the folder `sleap-connect serve` started in, when
-        it's shared (else null) — where the app puts outputs it has no
-        better folder for.
-        """
+        """Handle `fs.mounts` — the shared folders (browsable roots)."""
+        mounts = await asyncio.to_thread(self.file_manager.get_mounts)
+        serve_folder = await asyncio.to_thread(
+            lambda: getattr(self.file_manager, "serve_folder", None)
+        )
         return {
-            "mounts": self.file_manager.get_mounts(),
-            "serve_folder": getattr(self.file_manager, "serve_folder", None),
+            "mounts": mounts,
+            "serve_folder": serve_folder,
         }
 
     async def fs_list(self, params: dict, conn: Connection) -> dict:
         """Handle `fs.list` — directory listing, scoped to configured mounts."""
-        return self.file_manager.list_directory(params["path"], params.get("offset", 0))
+        return await asyncio.to_thread(
+            self.file_manager.list_directory, params["path"], params.get("offset", 0)
+        )
 
     async def fs_stat(self, params: dict, conn: Connection) -> dict:
         """Handle `fs.stat` — metadata for one path, scoped to configured mounts."""
-        return self.file_manager.stat_path(params["path"])
+        return await asyncio.to_thread(self.file_manager.stat_path, params["path"])
 
     async def fs_read(self, params: dict, conn: Connection) -> dict:
-        """Handle `fs.read` — a small direct byte range read, scoped to
-        configured mounts. NOT the bulk-transfer path (see the blob API).
-        """
-        return self.file_manager.read_file(
-            params["path"], params.get("offset", 0), params.get("length")
+        """Handle `fs.read` — a small direct byte range read, scoped to configured mounts."""
+        return await asyncio.to_thread(
+            self.file_manager.read_file,
+            params["path"],
+            params.get("offset", 0),
+            params.get("length"),
         )
 
     async def _get_job_or_raise(self, job_id: str) -> JobRecord:
@@ -1372,15 +1474,12 @@ def _has_chain_outcome(result: Optional[dict]) -> bool:
 
 
 def _spec_summary(spec) -> dict:
-    """What a client needs to list or re-run a job, minus bulky inline labels.
-
-    `labels_content` (a base64 SLP, possibly hundreds of MB) is dropped;
-    `config_contents` is kept, since "run again" and "start from a past job"
-    need it.
-    """
+    """What a client needs to list or re-run a job, minus bulky/secret inline fields."""
     data = spec.to_dict()
     data.pop("labels_content", None)
     data.pop("labels_url_headers", None)
+    if isinstance(data.get("labels_url"), str) and data["labels_url"]:
+        data["labels_url"] = redact_labels_url(data["labels_url"])
     kind = data.get("type")
     return {
         "kind": kind,

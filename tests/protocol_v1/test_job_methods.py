@@ -114,7 +114,8 @@ async def _wait_for_state(store, job_id, state, timeout=15):
 @pytest.fixture(autouse=True)
 def _skip_input_preflight(request, monkeypatch):
     """Most tests here run a fake command against made-up input paths (they
-    never read them); only `TestPreflight` exercises the missing-input check."""
+    never read them); only `TestPreflight` exercises the missing-input check.
+    """
     if request.cls is None or request.cls.__name__ != "TestPreflight":
         monkeypatch.setattr(job_methods_module, "_missing_inputs", lambda spec: [])
 
@@ -220,9 +221,11 @@ class TestResultBlobs:
         record = await _wait_for_terminal(methods, store, result["job_id"])
 
         expected_sha256 = hashlib.sha256(content).hexdigest()
-        assert record.result == {
-            "blobs": {"predictions": {"sha256": expected_sha256, "size": len(content)}}
-        }
+        preds_ref = record.result["blobs"]["predictions"]
+        assert preds_ref["sha256"] == expected_sha256
+        assert preds_ref["size"] == len(content)
+        assert isinstance(preds_ref["chunk_hashes_sha256"], str)
+        assert len(preds_ref["chunk_hashes_sha256"]) == 64
         blob = await index.get(expected_sha256)
         assert blob is not None
         assert blob.path == str(output_path)
@@ -860,7 +863,8 @@ class TestStopEarly:
 
     class _PortsBuilder:
         """Builds the fake trainer on the controller port the job was given,
-        as the real builder passes it to sleap-nn."""
+        as the real builder passes it to sleap-nn.
+        """
 
         def __init__(self, make_cmd):
             self._make_cmd = make_cmd
@@ -1674,21 +1678,41 @@ class TestPostInferenceChaining:
         assert len(jobs) == 2  # no chained job was created
 
     async def test_chained_submit_error_is_recorded_without_failing_the_job(
-        self, store, tmp_path
+        self, store, tmp_path, monkeypatch
     ):
-        spec = TrainJobSpec(
+        # Invalid post_inference specs are rejected upfront at submit().
+        bad_spec = TrainJobSpec(
             config_path="/data/centroid.yaml",
             labels_path="/data/train.slp",
             post_inference=[{"frame_filter": "not-a-real-filter"}],
         )
         methods = _make_chaining_methods(store, tmp_path)
+        with pytest.raises(ProtocolError) as exc:
+            await methods.submit({"spec": bad_spec.to_dict()}, conn=None)
+        assert exc.value.code == "job.spec_invalid"
+
+        # Runtime chaining errors (e.g. policy/submit failure when chaining)
+        # are still recorded in chain_error without failing the train job.
+        spec = TrainJobSpec(
+            config_path="/data/centroid.yaml",
+            labels_path="/data/train.slp",
+            post_inference=[{"frame_filter": "suggested"}],
+        )
+        orig_submit = methods._submit_spec
+
+        async def fail_track(s, submitted_by=None):
+            if isinstance(s, TrackJobSpec):
+                raise RuntimeError("boom during chained submit")
+            return await orig_submit(s, submitted_by=submitted_by)
+
+        monkeypatch.setattr(methods, "_submit_spec", fail_track)
 
         job_id = (await methods.submit({"spec": spec.to_dict()}, conn=None))["job_id"]
         record = await _wait_for_terminal(methods, store, job_id)
 
         assert record.state == "completed"
         assert record.result["chained_job_ids"] == []
-        assert "frame_filter" in record.result["chain_error"]
+        assert "boom during chained submit" in record.result["chain_error"]
 
     async def test_concurrent_finishers_chain_the_run_exactly_once(
         self, store, tmp_path
@@ -1886,7 +1910,8 @@ class TestPreflight:
 
 class TestCancelBeforeSpawn:
     """Cancelling a job that hasn't started its process yet must stop it from
-    ever starting (previously it was marked failed and then ran anyway)."""
+    ever starting (previously it was marked failed and then ran anyway).
+    """
 
     async def test_cancelling_a_queued_job_means_it_never_runs(
         self, store, spec, tmp_path
@@ -1930,7 +1955,8 @@ class TestCancelBeforeSpawn:
 
 class TestQueueControl:
     """Canceling a queued job takes effect right away, a failed model ends
-    the rest of its run, and job summaries say when a job started."""
+    the rest of its run, and job summaries say when a job started.
+    """
 
     @staticmethod
     def _blocker(go):
@@ -2033,7 +2059,8 @@ class TestQueueControl:
 
 class TestResumeQueued:
     """Jobs still waiting when the worker went away are queued again, in
-    submission order, by the next worker, rather than sitting "queued" forever."""
+    submission order, by the next worker, rather than sitting "queued" forever.
+    """
 
     async def _restart_with_one_running_two_queued(self, store, spec, tmp_path):
         from sleap_connect.jobs.process import reattach_all

@@ -1,14 +1,9 @@
-"""The `worker.info` method: what this machine is, and whether it's busy.
+"""The `worker.info` and `worker.shutdown` RPC handlers.
 
-Clients show this on a worker's card (GPU, memory, CUDA, sleap-nn version,
-Idle/Busy). Hardware is detected once, on the first call, in a thread:
-detection shells out and can take seconds (so it must not delay startup or
-block the event loop), and none of it changes while `serve` runs.
-
-Detection prefers the command-line tools over imports: sleap-nn may be its
-own `uv tool`, separate from this worker's environment (rather than
-installed with it, via the `nn` extra), so neither `sleap_nn` nor `torch` is
-necessarily importable here.
+Reports hardware, busy state, features, and the Protocol v2 `lifecycle` object
+(mode, started_at, shutdown_policy, idle/max-lifetime timestamps, network_scope,
+relay_host, active_clients_count, remote_stop_allowed), and handles gated
+remote/local shutdown requests (`worker.shutdown`).
 """
 
 import asyncio
@@ -18,10 +13,18 @@ import shutil
 import socket
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional
+import time
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable, Dict, List, Optional
+from urllib.parse import urlsplit
 
 from sleap_connect.jobs.queue import JobQueue
 from sleap_connect.jobs.sleap_nn import probe_sleap_nn_metadata, sleap_nn_command
+from sleap_connect.protocol_v1.errors import (
+    AUTH_FORBIDDEN,
+    JOB_SPEC_INVALID,
+    ProtocolError,
+)
 from sleap_connect.protocol_v1.server import Connection, ProtocolV1Server
 
 _TIMEOUT_SECS = 10
@@ -112,8 +115,87 @@ def _detect_hardware() -> Dict[str, Any]:
     return result
 
 
-# What this worker supports beyond the base protocol, for clients to check
-# before relying on it (`worker.info.features`). Later stages add entries.
+def relay_host_from_url(url: Optional[str]) -> Optional[str]:
+    """Extract the hostname from a relay URL (or None)."""
+    if not url:
+        return None
+    try:
+        return urlsplit(url).hostname
+    except ValueError:
+        return None
+
+
+@dataclass
+class WorkerLifecycle:
+    """Mutable runtime lifecycle state surfaced in `worker.info.lifecycle`.
+
+    Matches Wave 1 contract section 6:
+    `mode`: `"foreground" | "background" | "ephemeral"`
+    `shutdown_policy`: `"manual" | "until_jobs_done" | "idle_timeout" | "persistent"`
+    `network_scope`: `"local" | "lan" | "remote"`
+    """
+
+    mode: str = "foreground"
+    started_at: float = field(default_factory=time.time)
+    shutdown_policy: str = "manual"
+    idle_timeout_secs: Optional[float] = None
+    idle_shutdown_at: Optional[float] = None
+    max_lifetime_at: Optional[float] = None
+    network_scope: str = "local"
+    relay_host: Optional[str] = None
+    allow_remote_stop: Optional[bool] = None
+
+    def is_remote_stop_allowed(
+        self, paired_devices_count: int, *, ephemeral: bool = False
+    ) -> bool:
+        """Compute `remote_stop_allowed` per Wave 1 contract.
+
+        True for:
+        - Explicit `--allow-remote-stop` (`allow_remote_stop=True`)
+        - `--ephemeral` workers
+        - Single-client (`paired_devices_count <= 1`) finite-TTL background or
+          foreground workers (`shutdown_policy != "persistent"`)
+        False for:
+        - Explicit `allow_remote_stop=False`
+        - Shared multi-client workers (`paired_devices_count > 1`)
+        - `--persistent` workers (unless explicitly opted in via `allow_remote_stop=True`)
+        """
+        if self.allow_remote_stop is not None:
+            return bool(self.allow_remote_stop)
+        if ephemeral or self.mode == "ephemeral":
+            return True
+        if self.shutdown_policy == "persistent":
+            return False
+        return paired_devices_count <= 1
+
+    def to_dict(
+        self,
+        *,
+        active_clients_count: int,
+        paired_devices_count: int,
+        ephemeral: bool = False,
+        relay_host_override: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "started_at": self.started_at,
+            "shutdown_policy": self.shutdown_policy,
+            "idle_timeout_secs": self.idle_timeout_secs,
+            "idle_shutdown_at": self.idle_shutdown_at,
+            "max_lifetime_at": self.max_lifetime_at,
+            "network_scope": self.network_scope,
+            "relay_host": (
+                relay_host_override
+                if relay_host_override is not None
+                else self.relay_host
+            ),
+            "active_clients_count": active_clients_count,
+            "remote_stop_allowed": self.is_remote_stop_allowed(
+                paired_devices_count, ephemeral=ephemeral
+            ),
+        }
+
+
 FEATURES = [
     "shared_folders",
     "path_checks",
@@ -122,11 +204,14 @@ FEATURES = [
     "media_frame",
     "track_options_v2",
     "labels_url",
+    "lifecycle",
+    "worker_shutdown",
+    "blob_tokens",
 ]
 
 
 class WorkerInfoMethods:
-    """Registers `worker.info` on a server."""
+    """Registers `worker.info` and `worker.shutdown` on a server."""
 
     def __init__(
         self,
@@ -135,31 +220,89 @@ class WorkerInfoMethods:
         *,
         worker_name: Optional[str] = None,
         ephemeral: bool = False,
+        lifecycle: Optional[WorkerLifecycle] = None,
+        trust_store: Optional[object] = None,
+        get_relay_host: Optional[Callable[[], Optional[str]]] = None,
+        on_shutdown_requested: Optional[Callable[[bool], Awaitable[int]]] = None,
+        get_active_jobs: Optional[Callable[[], Awaitable[List[Any]]]] = None,
     ):
-        """Register the method (hardware is detected on first use).
-
-        Args:
-            server: The `ProtocolV1Server` to register on.
-            queue: The worker's job queue; a held slot means the worker is busy.
-            worker_name: Display name for this worker (default: hostname).
-            ephemeral: True when started with `--ephemeral` (e.g. a SLURM job).
-        """
+        self._server = server
         self._queue = queue
         self._worker_name = worker_name or socket.gethostname()
         self._ephemeral = ephemeral
+        self._lifecycle = lifecycle or WorkerLifecycle(
+            mode="ephemeral" if ephemeral else "foreground"
+        )
+        self._trust_store = trust_store
+        self._get_relay_host = get_relay_host
+        self._on_shutdown_requested = on_shutdown_requested
+        self._get_active_jobs = get_active_jobs
         self._hardware: Optional[Dict[str, Any]] = None
         self._lock = asyncio.Lock()
         server.register("worker.info", self.info)
+        server.register("worker.shutdown", self.shutdown)
+
+    def _paired_count(self) -> int:
+        if self._trust_store is None:
+            return 0
+        try:
+            return len(self._trust_store.list_devices())
+        except Exception:
+            return 0
 
     async def info(self, params: dict, conn: Connection) -> dict:
         """Handle `worker.info`."""
         async with self._lock:
             if self._hardware is None:
                 self._hardware = await asyncio.to_thread(_detect_hardware)
+        relay_host = (
+            self._get_relay_host() if self._get_relay_host is not None else None
+        )
+        lifecycle_dict = self._lifecycle.to_dict(
+            active_clients_count=self._server.active_clients_count,
+            paired_devices_count=self._paired_count(),
+            ephemeral=self._ephemeral,
+            relay_host_override=relay_host,
+        )
         return {
             **self._hardware,
             "busy": self._queue.running > 0,
             "features": list(FEATURES),
             "worker_name": self._worker_name,
             "ephemeral": self._ephemeral,
+            "lifecycle": lifecycle_dict,
         }
+
+    async def shutdown(self, params: dict, conn: Connection) -> dict:
+        """Handle `worker.shutdown` RPC (gated by `remote_stop_allowed`)."""
+        cancel_jobs = params.get("cancel_jobs", False)
+        if not isinstance(cancel_jobs, bool):
+            raise ProtocolError(JOB_SPEC_INVALID, "cancel_jobs must be a boolean")
+
+        if not conn.is_local_admin:
+            allowed = self._lifecycle.is_remote_stop_allowed(
+                self._paired_count(), ephemeral=self._ephemeral
+            )
+            if not allowed:
+                raise ProtocolError(
+                    AUTH_FORBIDDEN,
+                    "Remote shutdown is disabled for this worker. "
+                    "Stop it from the host terminal with 'sleap-connect stop'.",
+                )
+
+            if cancel_jobs and self._get_active_jobs is not None:
+                active = await self._get_active_jobs()
+                for job in active:
+                    owner = getattr(job, "submitted_by", None)
+                    if owner and owner != conn.peer_node_id:
+                        raise ProtocolError(
+                            AUTH_FORBIDDEN,
+                            "Cannot cancel jobs submitted by another paired device.",
+                        )
+
+        if self._on_shutdown_requested is not None:
+            surviving = await self._on_shutdown_requested(cancel_jobs)
+        else:
+            surviving = self._queue.running + self._queue.waiting
+
+        return {"stopping": True, "surviving_jobs": int(surviving)}

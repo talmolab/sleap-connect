@@ -1,27 +1,42 @@
-"""Which paths a submitted job may use (stage 2 of folder access).
+"""Job path jailing and strict training YAML validation (C2, H2, H4).
 
-A paired device's job may only name files inside the worker's shared folders
-or the worker's own `job-runs/` folder (where it keeps trained models), and
-may only write inside them. Checked when the job is submitted, so a job that
-reaches outside is refused before anything is queued.
-
-Not checked: media an `.slp` refers to (videos, image folders). sleap-nn
-follows those wherever they are — the file's author chose them.
+Security invariants:
+- Paired devices' jobs may ONLY read/write inside shared folders or `runs_dir`.
+- Hard-excludes `data_dir` (except `runs_dir`), `trust_store_dir` (even in
+  `--ephemeral`), `url_cache`, and sensitive home dotdirs (`~/.sleap-connect`,
+  `~/.sleap-rtc`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.netrc`,
+  `~/.git-credentials`, `~/.config/gcloud`).
+- Rejects `hydra:`, `defaults:`, `_target_` (and `_convert_`/`_partial_`/
+  `_recursive_`), ANY `${...}` OmegaConf interpolation, and fails closed on
+  `yaml.YAMLError` in `validate_training_yaml()`.
+- Rejects `${...}` interpolation and traversal in `run_name_escapes()`.
+- Checks `trainer_config.resume_ckpt_path` in `config_read_paths()`.
+- Validates every `post_inference` entry's path overrides at `submit()` time.
 """
 
 import os
 import posixpath
 import re
 from pathlib import Path
-from typing import Iterable, List, Optional, Sequence
+from typing import Any, Iterable, List, Optional, Sequence, Tuple, Union
 
 import yaml
 
 from sleap_connect.jobs.spec import TrackJobSpec, TrainJobSpec
-from sleap_connect.protocol_v1.errors import JOB_PATH_NOT_SHARED, ProtocolError
+from sleap_connect.protocol_v1.errors import (
+    JOB_PATH_NOT_SHARED,
+    JOB_SPEC_INVALID,
+    ProtocolError,
+)
+from sleap_connect.protocol_v1.security import sensitive_excluded_paths
+
+_FORBIDDEN_YAML_KEYS = frozenset(
+    {"hydra", "defaults", "_target_", "_convert_", "_partial_", "_recursive_"}
+)
+_INTERPOLATION_RE = re.compile(r"\$\{")
 
 
-def _resolve(path: str) -> Path:
+def _resolve(path: Union[str, Path]) -> Path:
     return Path(os.path.expanduser(str(path))).resolve()
 
 
@@ -39,50 +54,110 @@ def _unquote(name: str) -> str:
 
 
 def run_name_escapes(name: str) -> bool:
-    """Whether a run name would put checkpoints outside the checkpoint folder.
-
-    sleap-nn writes to `<ckpt_dir>/<run_name>`, so `../../elsewhere` or an
-    absolute path would leave it. Subfolders (`a/b`) stay inside and are fine.
-    """
-    # POSIX rules on every OS: on Windows, os.path would turn "/ckpt/x" into
-    # "\\ckpt\\x" and every name would look like it escapes.
-    base = "/ckpt"
-    name = _unquote(name).replace("\\", "/")
-    if re.match(r"^[A-Za-z]:", name):  # a Windows drive path is absolute too
+    """Whether a run name would escape the checkpoint folder or inject Hydra syntax."""
+    if not isinstance(name, str) or not name.strip():
         return True
-    joined = posixpath.normpath(posixpath.join(base, name))
+    if "\x00" in name or "\n" in name or "\r" in name:
+        return True
+    if _INTERPOLATION_RE.search(name):
+        return True
+    base = "/ckpt"
+    unquoted = _unquote(name).replace("\\", "/")
+    if _INTERPOLATION_RE.search(unquoted):
+        return True
+    if re.match(r"^[A-Za-z]:", unquoted):
+        return True
+    joined = posixpath.normpath(posixpath.join(base, unquoted))
     return not joined.startswith(base + "/")
 
 
-class JobPathPolicy:
-    """Checks a job spec's paths against the folders it may use.
+def _walk_yaml_validate(node: Any, path_prefix: str = "") -> None:
+    """Recursively reject Hydra/OmegaConf execution/env-exfil directives."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            key_str = str(k)
+            if key_str in _FORBIDDEN_YAML_KEYS:
+                raise ProtocolError(
+                    JOB_SPEC_INVALID,
+                    f"Forbidden Hydra/OmegaConf key {key_str!r} in training config",
+                )
+            if _INTERPOLATION_RE.search(key_str):
+                raise ProtocolError(
+                    JOB_SPEC_INVALID,
+                    "OmegaConf interpolation (${...}) is not permitted in training config keys",
+                )
+            _walk_yaml_validate(
+                v, f"{path_prefix}.{key_str}" if path_prefix else key_str
+            )
+    elif isinstance(node, list):
+        for idx, item in enumerate(node):
+            _walk_yaml_validate(item, f"{path_prefix}[{idx}]")
+    elif isinstance(node, str):
+        if _INTERPOLATION_RE.search(node):
+            raise ProtocolError(
+                JOB_SPEC_INVALID,
+                f"OmegaConf interpolation (${{...}}) is not permitted in training config ({path_prefix or 'value'})",
+            )
 
-    Args:
-        shared_roots: Returns the shared folders' paths (read live, so a
-            folder added or removed applies to the next submit).
-        runs_dir: The worker's own job-runs folder (always allowed).
-        data_dir: The worker's data dir. Never allowed apart from
-            `runs_dir`, even inside a shared folder (it holds the worker's
-            identity key and paired-device list).
+
+def validate_training_yaml(text: str) -> dict:
+    """Parse and strictly validate a sleap-nn training YAML config.
+
+    Fails closed on `yaml.YAMLError`, non-mapping roots, forbidden Hydra keys
+    (`hydra`, `defaults`, `_target_`, ...), and any `${...}` OmegaConf interpolation.
     """
+    if not isinstance(text, str):
+        raise ProtocolError(JOB_SPEC_INVALID, "Training config must be a YAML string")
+    try:
+        parsed = yaml.safe_load(text)
+    except yaml.YAMLError as e:
+        raise ProtocolError(
+            JOB_SPEC_INVALID, f"Invalid YAML in training config: {e}"
+        ) from None
+    if parsed is None:
+        return {}
+    if not isinstance(parsed, dict):
+        raise ProtocolError(
+            JOB_SPEC_INVALID, "Training config YAML root must be a mapping"
+        )
+    _walk_yaml_validate(parsed)
+    return parsed
 
-    def __init__(self, shared_roots, runs_dir: Path, data_dir: Optional[Path] = None):
+
+class JobPathPolicy:
+    """Checks a job spec's paths against the folders it may use."""
+
+    def __init__(
+        self,
+        shared_roots,
+        runs_dir: Path,
+        data_dir: Optional[Path] = None,
+        extra_excluded_dirs: Sequence[Path] = (),
+    ):
         self._shared_roots = shared_roots
         self._runs_dir = Path(runs_dir).resolve()
         self._data_dir = Path(data_dir).resolve() if data_dir else None
+        self._extra_excluded_dirs = tuple(
+            Path(d).resolve() for d in extra_excluded_dirs
+        )
+
+    def _excluded_dirs(self) -> List[Path]:
+        excluded: List[Path] = list(self._extra_excluded_dirs)
+        if self._data_dir is not None:
+            excluded.append(self._data_dir)
+        excluded.extend(sensitive_excluded_paths())
+        return excluded
 
     def roots(self) -> List[Path]:
         return [_resolve(p) for p in self._shared_roots()] + [self._runs_dir]
 
     def check(self, spec) -> None:
-        """Raise `job.path_not_shared` for the first path outside the allowed folders."""
+        """Raise `job.path_not_shared` or `job.spec_invalid` for disallowed paths/YAML."""
         roots = self.roots()
         if isinstance(spec, TrainJobSpec):
             self._check_train(spec, roots)
         elif isinstance(spec, TrackJobSpec):
             self._check_track(spec, roots)
-
-    # --- per spec type -------------------------------------------------
 
     def _check_train(self, spec: TrainJobSpec, roots: List[Path]) -> None:
         names = [spec.run_name, *(spec.model_types or [])]
@@ -90,7 +165,7 @@ class JobPathPolicy:
             if name and run_name_escapes(name):
                 raise ProtocolError(
                     JOB_PATH_NOT_SHARED,
-                    f'Run name "{name}" would put the model outside its job folder.',
+                    f'Run name "{name}" is invalid or would put the model outside its job folder.',
                     {"field": "run_name", "path": name},
                 )
 
@@ -99,9 +174,6 @@ class JobPathPolicy:
             self._require("output_dir", spec.output_dir, roots, write=True)
 
         reads = [
-            # Checked even for an upload: one that names a file on the worker
-            # is a corrected copy of it (the Connect window re-pointing its
-            # videos), so that file must be shared like any other.
             ("labels_path", spec.labels_path),
             ("val_labels_path", spec.val_labels_path),
             ("resume_ckpt_path", spec.resume_ckpt_path),
@@ -113,12 +185,57 @@ class JobPathPolicy:
 
         overrides_train = bool(spec.labels_path or uploads_labels)
         for text in self._config_texts(spec):
+            # Strict fail-closed YAML validation (C2).
+            validate_training_yaml(text)
             for field, path in config_read_paths(
                 text,
                 overrides_train=overrides_train,
                 overrides_val=bool(spec.val_labels_path),
+                overrides_resume=bool(spec.resume_ckpt_path),
             ):
                 self._require(field, path, roots)
+
+        # Validate post_inference entries at submit() time (H2).
+        if spec.post_inference:
+            for idx, entry in enumerate(spec.post_inference):
+                if not isinstance(entry, dict):
+                    raise ProtocolError(
+                        JOB_SPEC_INVALID,
+                        f"post_inference[{idx}] must be an object",
+                    )
+                for pfield in ("output_path", "output_dir"):
+                    val = entry.get(pfield)
+                    if val is not None:
+                        if not isinstance(val, str) or not val:
+                            raise ProtocolError(
+                                JOB_SPEC_INVALID,
+                                f"post_inference[{idx}].{pfield} must be a string",
+                            )
+                        self._require(
+                            f"post_inference[{idx}].{pfield}", val, roots, write=True
+                        )
+                if entry.get("data_path"):
+                    if not isinstance(entry["data_path"], str):
+                        raise ProtocolError(
+                            JOB_SPEC_INVALID,
+                            f"post_inference[{idx}].data_path must be a string",
+                        )
+                    self._require(
+                        f"post_inference[{idx}].data_path", entry["data_path"], roots
+                    )
+                if entry.get("model_paths"):
+                    if not isinstance(entry["model_paths"], list):
+                        raise ProtocolError(
+                            JOB_SPEC_INVALID,
+                            f"post_inference[{idx}].model_paths must be a list",
+                        )
+                    for mp in entry["model_paths"]:
+                        if not isinstance(mp, str):
+                            raise ProtocolError(
+                                JOB_SPEC_INVALID,
+                                f"post_inference[{idx}].model_paths entries must be strings",
+                            )
+                        self._require(f"post_inference[{idx}].model_paths", mp, roots)
 
     def _check_track(self, spec: TrackJobSpec, roots: List[Path]) -> None:
         self._require("data_path", spec.data_path, roots)
@@ -129,8 +246,6 @@ class JobPathPolicy:
         if spec.output_dir:
             self._require("output_dir", spec.output_dir, roots, write=True)
 
-    # --- helpers --------------------------------------------------------
-
     @staticmethod
     def _config_texts(spec: TrainJobSpec) -> Iterable[str]:
         """Config YAML the job will run with: inline contents, then config files."""
@@ -138,19 +253,18 @@ class JobPathPolicy:
             for old, new in (spec.path_mappings or {}).items():
                 content = content.replace(old, new)
             yield content
-        if spec.config_content:
+        if spec.config_content and not spec.config_contents:
             yield spec.config_content
         for path in spec.config_paths or []:
-            # Already checked to be inside an allowed folder.
             try:
-                yield Path(path).read_text()
+                yield Path(path).read_text(encoding="utf-8")
             except OSError:
-                continue  # A missing file fails the job later, with its own message.
+                continue
 
-    def allows(self, path: str) -> bool:
-        """Whether a job may read or write `path` (no error, just yes/no)."""
+    def allows(self, path: Union[str, Path]) -> bool:
+        """Whether a job/media/blob access may use `path` (yes/no)."""
         try:
-            self._require("path", path, self.roots())
+            self._require("path", str(path), self.roots())
             return True
         except ProtocolError:
             return False
@@ -158,12 +272,26 @@ class JobPathPolicy:
     def _require(
         self, field: str, path: str, roots: List[Path], write: bool = False
     ) -> None:
-        resolved = _resolve(path)
-        in_data_dir = self._data_dir is not None and _inside(resolved, [self._data_dir])
-        if _inside(resolved, [self._runs_dir]) or (
-            _inside(resolved, roots) and not in_data_dir
-        ):
+        try:
+            resolved = _resolve(path)
+        except (OSError, ValueError):
+            raise ProtocolError(
+                JOB_PATH_NOT_SHARED,
+                f"Invalid path for {field}: {path!r}",
+                {"field": field, "path": path},
+            ) from None
+
+        # Check explicit extra exclusions (e.g. url_cache, trust_store_dir)
+        # BEFORE the runs_dir allow check so nothing under url_cache or
+        # trust_store_dir is ever allowed.
+        in_extra_excluded = _inside(resolved, list(self._extra_excluded_dirs))
+        if not in_extra_excluded and _inside(resolved, [self._runs_dir]):
             return
+
+        in_excluded = _inside(resolved, self._excluded_dirs())
+        if _inside(resolved, roots) and not in_excluded:
+            return
+
         shared = [str(r) for r in roots if r != self._runs_dir]
         folder = resolved.parent if resolved.suffix else resolved
         where = ", ".join(shared) if shared else "none"
@@ -185,22 +313,29 @@ def _as_list(value) -> List[str]:
     return [value] if isinstance(value, str) and value else []
 
 
-def config_read_paths(text: str, *, overrides_train: bool, overrides_val: bool):
+def config_read_paths(
+    text: str,
+    *,
+    overrides_train: bool,
+    overrides_val: bool,
+    overrides_resume: bool = False,
+) -> List[Tuple[str, str]]:
     """`(field, path)` for every file a sleap-nn training config reads.
 
-    Labels paths the job overrides on the command line don't count. Configs
-    that don't parse are skipped (sleap-nn will fail them itself).
+    Raises `ProtocolError(JOB_SPEC_INVALID)` on invalid YAML (fail-closed).
     """
-    try:
-        cfg = yaml.safe_load(text) or {}
-    except yaml.YAMLError:
-        return []
-    if not isinstance(cfg, dict):
-        return []
+    cfg = validate_training_yaml(text)
     data = cfg.get("data_config") or {}
     model = cfg.get("model_config") or {}
     trainer = cfg.get("trainer_config") or {}
-    out = []
+    if not isinstance(data, dict):
+        data = {}
+    if not isinstance(model, dict):
+        model = {}
+    if not isinstance(trainer, dict):
+        trainer = {}
+
+    out: List[Tuple[str, str]] = []
     if not overrides_train:
         out += [
             ("train_labels_path", p) for p in _as_list(data.get("train_labels_path"))
@@ -213,6 +348,11 @@ def config_read_paths(text: str, *, overrides_train: bool, overrides_val: bool):
     init_from = model.get("init_from")
     if isinstance(init_from, dict):
         out += [("init_from.path", p) for p in _as_list(init_from.get("path"))]
+    if not overrides_resume:
+        out += [
+            ("trainer_config.resume_ckpt_path", p)
+            for p in _as_list(trainer.get("resume_ckpt_path"))
+        ]
     distillation = trainer.get("distillation")
     if isinstance(distillation, dict):
         out += [

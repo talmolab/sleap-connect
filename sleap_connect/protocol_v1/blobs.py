@@ -20,10 +20,13 @@ import asyncio
 import hashlib
 import json
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Tuple, Union
+
+from sleap_connect.protocol_v1.security import ensure_dir_0700, restrict_file_0600
 
 # Verification-chunk size for item 2.4's iroh range-read path (design doc
 # §7) — independent of hash_file's own 1 MiB read-buffer size below, and of
@@ -65,7 +68,11 @@ class BlobRecord:
 
 
 def _connect(db_path: str) -> sqlite3.Connection:
+    if db_path != ":memory:":
+        ensure_dir_0700(Path(db_path).parent)
     conn = sqlite3.connect(db_path, check_same_thread=False)
+    if db_path != ":memory:":
+        restrict_file_0600(db_path)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=5000")
     conn.executescript(_SCHEMA)
@@ -84,16 +91,9 @@ class BlobIndex:
     """
 
     def __init__(self, db_path: Union[str, Path]):
-        """Open (or create) the blob index database.
-
-        Args:
-            db_path: Path to the SQLite database file. Use ":memory:" for
-                an ephemeral in-process index (tests only — an in-memory
-                index can't be reached from a *different* connection, which
-                defeats the point of `get_sync` being usable from another
-                thread's request handler in production).
-        """
+        """Open (or create) the blob index database."""
         self._db_path = str(db_path)
+        self._lock = threading.Lock()
         self._conn = _connect(self._db_path)
 
     async def register(
@@ -103,19 +103,7 @@ class BlobIndex:
         size: int,
         chunk_hashes: Optional[List[str]] = None,
     ) -> None:
-        """Record (or update) a blob's sha256 -> file mapping.
-
-        Args:
-            sha256: Content hash, hex-encoded.
-            path: Absolute path to the file this hash resolves to.
-            size: The file's size in bytes.
-            chunk_hashes: One sha256 hex digest per `VERIFY_CHUNK_SIZE`
-                chunk (see `compute_chunk_hashes`) — item 2.4. Optional and
-                defaults to empty so existing callers that only ever
-                register `(sha256, path, size)` keep working unchanged;
-                a blob registered without them just can't be verified
-                per-chunk over an iroh range-read stream.
-        """
+        """Record (or update) a blob's sha256 -> file mapping."""
         await asyncio.to_thread(
             self._register_sync, sha256, path, size, chunk_hashes or []
         )
@@ -123,12 +111,13 @@ class BlobIndex:
     def _register_sync(
         self, sha256: str, path: str, size: int, chunk_hashes: List[str]
     ) -> None:
-        self._conn.execute(
-            "INSERT OR REPLACE INTO blobs "
-            "(sha256, path, size, created_at, chunk_hashes) VALUES (?, ?, ?, ?, ?)",
-            (sha256, path, size, time.time(), json.dumps(chunk_hashes)),
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO blobs "
+                "(sha256, path, size, created_at, chunk_hashes) VALUES (?, ?, ?, ?, ?)",
+                (sha256, path, size, time.time(), json.dumps(chunk_hashes)),
+            )
+            self._conn.commit()
 
     async def get(self, sha256: str) -> Optional[BlobRecord]:
         """Look up a blob's file location — for the worker's asyncio code."""
@@ -136,10 +125,11 @@ class BlobIndex:
 
     def get_sync(self, sha256: str) -> Optional[BlobRecord]:
         """Look up a blob's file location — safe to call from any thread."""
-        row = self._conn.execute(
-            "SELECT sha256, path, size, chunk_hashes FROM blobs WHERE sha256 = ?",
-            (sha256,),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT sha256, path, size, chunk_hashes FROM blobs WHERE sha256 = ?",
+                (sha256,),
+            ).fetchone()
         if row is None:
             return None
         return BlobRecord(
@@ -148,7 +138,16 @@ class BlobIndex:
 
     def close(self) -> None:
         """Close the underlying connection."""
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
+
+
+def chunk_hashes_commitment(chunk_hashes: List[str]) -> str:
+    """Compute SHA-256 commitment over an ordered list of chunk digests.
+
+    Matches Wave 1 contract: ``sha256(",".join(chunk_hashes).encode()).hexdigest()``.
+    """
+    return hashlib.sha256(",".join(chunk_hashes).encode("utf-8")).hexdigest()
 
 
 async def hash_file(path: Union[str, Path]) -> Tuple[str, int]:

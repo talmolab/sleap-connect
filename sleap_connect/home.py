@@ -38,6 +38,18 @@ def home_dir() -> Path:
     return Path(override) if override else Path.home() / DIR_NAME
 
 
+def ensure_home_dir() -> Path:
+    """Create `home_dir()` with owner-only `0o700` permissions on POSIX."""
+    p = home_dir()
+    p.mkdir(parents=True, exist_ok=True)
+    if sys.platform != "win32":
+        try:
+            os.chmod(p, 0o700)
+        except OSError:
+            pass
+    return p
+
+
 def legacy_home_dir() -> Path:
     """Where sleap-rtc kept the same things."""
     return Path.home() / LEGACY_DIR_NAME
@@ -86,6 +98,10 @@ def migrate_legacy_home() -> Optional[str]:
     old, new = legacy_home_dir(), Path.home() / DIR_NAME
     os.replace(old, new)
     if sys.platform != "win32":
+        try:
+            os.chmod(new, 0o700)
+        except OSError:
+            pass
         try:
             old.symlink_to(new, target_is_directory=True)
         except OSError:

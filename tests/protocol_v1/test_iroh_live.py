@@ -217,7 +217,7 @@ class TestServeToPairBridge:
             transport = IrohStreamTransport(conn, await conn.open_bi())
             await transport.send(
                 Hello(
-                    proto={"min": 1, "max": 1},
+                    proto={"min": 2, "max": 2},
                     agent={},
                     node_id="ticket-dialer",
                     nonce="n",

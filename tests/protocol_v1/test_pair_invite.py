@@ -1,4 +1,4 @@
-"""Tests for `sleap2` reverse-bootstrap pairing over iroh and loopback."""
+"""Tests for Protocol v2 `sleap2` reverse-bootstrap pairing over iroh and loopback."""
 
 import asyncio
 import json
@@ -9,6 +9,8 @@ import pytest
 
 from sleap_connect.auth.keypair import (
     generate_keypair,
+    invite_accept_payload,
+    invite_offer_payload,
     public_key_from_b64,
     public_key_to_b64,
     sign_nonce,
@@ -43,7 +45,7 @@ async def _spawn_fake_app_listener(
     reject_reason: str | None = None,
     bad_client_sig: bool = False,
 ):
-    """Run a fake sleap-app iroh invite listener on `PAIR_INVITE_ALPN`."""
+    """Run a fake Protocol v2 sleap-app iroh invite listener on `PAIR_INVITE_ALPN`."""
     client_priv, client_pub = generate_keypair()
     client_node_id = public_key_to_b64(client_pub)
 
@@ -60,32 +62,51 @@ async def _spawn_fake_app_listener(
             return
         accepting = await incoming.accept()
         conn = await accepting.connect()
+        captured["remote_node_id"] = _b64url_encode(conn.remote_id().to_bytes())
         bi = await conn.accept_bi()
         send, recv = bi.send(), bi.recv()
         raw = await read_frame(recv)
         offer = json.loads(raw)
         captured["offer"] = offer
 
-        # Verify worker's signature on `{secret}:{app_iroh_id}` just like sleap-app does.
+        # Verify Protocol v2 canonical invite.offer signature covering ALL fields.
+        assert offer.get("v") == 2
         worker_pub = public_key_from_b64(offer["worker_node_id"])
+        iroh_info = offer.get("iroh") or {}
+        offer_payload = invite_offer_payload(
+            secret=expected_secret,
+            app_iroh_id=app_iroh_id,
+            worker_node_id=offer["worker_node_id"],
+            worker_nonce=offer["worker_nonce"],
+            worker_name=offer.get("worker_name"),
+            ephemeral=bool(offer.get("ephemeral", False)),
+            iroh_node_id=iroh_info.get("node_id"),
+            iroh_relay_url=iroh_info.get("relay_url"),
+            iroh_direct_addrs=iroh_info.get("direct_addrs") or [],
+            addrs=offer.get("addrs") or [],
+        )
         captured["worker_sig_valid"] = verify_signature(
-            worker_pub, f"{expected_secret}:{app_iroh_id}", offer["worker_sig"]
+            worker_pub, offer_payload, offer["worker_sig"]
         )
 
         if reject_reason is not None:
             await write_frame(
                 send,
-                json.dumps({"v": 1, "type": "invite.reject", "reason": reject_reason}),
+                json.dumps({"v": 2, "type": "invite.reject", "reason": reject_reason}),
             )
             await send.finish()
-            # Keep connection alive until peer reads the reject frame and closes.
             try:
                 await asyncio.wait_for(read_frame(recv), timeout=2.0)
             except (asyncio.TimeoutError, Exception):
                 pass
             return
 
-        sig_payload = f"{offer['worker_nonce']}:{expected_secret}"
+        sig_payload = invite_accept_payload(
+            secret=expected_secret,
+            worker_nonce=offer["worker_nonce"],
+            worker_node_id=offer["worker_node_id"],
+            client_node_id=client_node_id,
+        )
         client_sig = (
             sign_nonce(client_priv, "wrong-payload")
             if bad_client_sig
@@ -95,7 +116,7 @@ async def _spawn_fake_app_listener(
             send,
             json.dumps(
                 {
-                    "v": 1,
+                    "v": 2,
                     "type": "invite.accept",
                     "client_node_id": client_node_id,
                     "client_sig": client_sig,
@@ -157,7 +178,7 @@ class TestIrohPairInviteHandshake:
                 ephemeral=True,
                 iroh_section={
                     "node_id": identity.node_id,
-                    "relay_url": "https://use1-1.relay.n0.iroh.link./",
+                    "relay_url": "https://us.relay.sleap.ai/",
                     "direct_addrs": [],
                 },
                 iroh_preset=_MINIMAL(),
@@ -174,9 +195,11 @@ class TestIrohPairInviteHandshake:
         assert trust_store.is_trusted(client_node_id) is True
         assert pending.is_pending(secret) is False
         assert captured["worker_sig_valid"] is True
+        assert captured["remote_node_id"] == identity.node_id
+        assert captured["offer"]["v"] == 2
         assert captured["offer"]["worker_name"] == "gpu-node-1 (SLURM 42)"
         assert captured["offer"]["ephemeral"] is True
-        assert captured["ack"] == {"v": 1, "type": "invite.ok"}
+        assert captured["ack"] == {"v": 2, "type": "invite.ok"}
 
     async def test_rejects_bad_client_signature_without_trusting(self, tmp_path):
         secret = _b64url_encode(b"fedcba9876543210")

@@ -13,6 +13,8 @@ AUTH_REQUIRED = "auth.required"
 AUTH_UNTRUSTED = "auth.untrusted"
 AUTH_BAD_SIGNATURE = "auth.bad_signature"
 AUTH_PAIRING_EXPIRED = "auth.pairing_expired"
+AUTH_FORBIDDEN = "auth.forbidden"
+AUTH_RATE_LIMITED = "auth.rate_limited"
 
 # proto.*
 PROTO_MISMATCH = "proto.mismatch"

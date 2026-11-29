@@ -195,7 +195,7 @@ class TestNoticeScript:
             in out
         )
         assert "status: sleap-connect status" in out
-        assert f"sleap-connect serve --stop --data-dir '{tmp_path}'" in out
+        assert f"sleap-connect stop --data-dir '{tmp_path}'" in out
 
     def test_silent_in_non_interactive_shells(self, shell, tmp_path):
         worker = _sleeper("sleap-connect serve")

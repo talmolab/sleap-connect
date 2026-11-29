@@ -1,24 +1,23 @@
-"""WebSocket transport binding for the sleap-connect protocol v1.
+"""WebSocket and iroh QUIC transport server for the sleap-connect protocol v2.
 
-This is the Stage-1 "worker IS the server" transport: the worker runs this
-directly (no signaling server, no rooms) and a client dials it over
-localhost/LAN/Tailscale, per the architecture conclusion in the sleap-app
-planning docs.
-
-**Auth gating lives here; the actual pair.claim/auth.prove logic lives in
-`sleap_connect.protocol_v1.auth`** (item 1.5). This module only enforces that no
-method other than `pair.claim`/`auth.prove` runs on an unauthenticated
-connection, and records what a `hello` handshake needs for `auth.prove` to
-later verify a signature (the nonce *we* sent, and the node_id *the client*
-claimed). Only the client-proves-to-worker direction is implemented — see
-`auth.py`'s module docstring for why the reverse direction is deferred. Do
-not point this at an untrusted network without pairing configured.
+Security invariants:
+- Loopback-only WebSocket binding (`127.0.0.1`, `::1`, or `localhost` only).
+- Strict WS `Origin` validation rejecting untrusted browser origins (CSWSH defense).
+- Pre-auth frame cap (64 KiB until `conn.authenticated`), 10s `hello` timeout,
+  and concurrent connection cap (`max_connections = 64`).
+- Protocol v2 negotiation (`PROTO_MIN = PROTO_MAX = 2`) with domain-separated
+  `hello.proof` (`sleap-connect:v2:worker-hello:<client_nonce>`).
+- Authenticated and continuously authorized iroh blob-range-read streams with
+  4 MiB per-read cap, `asyncio.to_thread` disk reads, and disconnect cleanup.
+- Generic error responses on unhandled `INTERNAL` exceptions.
 """
 
 import asyncio
 import json
 import logging
+import re
 import secrets
+from http import HTTPStatus
 from pathlib import Path
 from typing import (
     Any,
@@ -35,12 +34,14 @@ from typing import (
 import websockets.exceptions
 from websockets.asyncio.server import Server, ServerConnection, serve
 
+from sleap_connect.auth.keypair import is_valid_nonce, worker_hello_payload
 from sleap_connect.protocol_v1.blobs import BlobIndex, VERIFY_CHUNK_SIZE
 from sleap_connect.protocol_v1.envelope import (
     Event,
     EnvelopeError,
     Hello,
-    PROTOCOL_VERSION,
+    PROTO_MAX,
+    PROTO_MIN,
     Req,
     Res,
     parse_envelope,
@@ -52,52 +53,42 @@ from sleap_connect.protocol_v1.errors import (
     PROTO_UNKNOWN_METHOD,
     ProtocolError,
 )
+from sleap_connect.protocol_v1.security import (
+    is_loopback_host,
+    is_ws_origin_allowed,
+    validate_loopback_host,
+)
 
 AGENT_NAME = "sleap-connect-worker"
 
-# `websockets`' own default (1 MiB) is far too small for a real
-# `labels_content` submission (item 3.1's labeled-frames pkg.slp embed) —
-# anything over it gets silently rejected at the transport layer before the
-# app's own WARN/HARD_CAP logic (trainingStore.ts) ever gets a chance to
-# surface a clear error. Sized comfortably above that cap's base64-inflated
-# size (150 MiB raw * 4/3 ≈ 200 MiB) with headroom; if either number changes,
-# change them together.
+# Post-auth max frame size (sized above 150 MiB base64-encoded labels_content).
 DEFAULT_WS_MAX_SIZE = 256 * 1024 * 1024  # 256 MiB
 
-# The only methods an unauthenticated connection may call — everything else
-# gets AUTH_REQUIRED. See protocol spec §3.3.
-_UNAUTHENTICATED_METHODS = frozenset({"pair.claim", "auth.prove"})
+# Pre-auth frame cap (limits memory DoS prior to authentication).
+PRE_AUTH_MAX_FRAME_BYTES = 64 * 1024  # 64 KiB
+
+# Max bytes served per iroh blob range-read request (16 MiB, matching sleap-app).
+MAX_IROH_BLOB_READ_BYTES = 16 * 1024 * 1024
+
+DEFAULT_HELLO_TIMEOUT_SECS = 10.0
+DEFAULT_MAX_CONNECTIONS = 64
+
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+# The only methods an unauthenticated connection may call.
+_UNAUTHENTICATED_METHODS = frozenset({"pair.claim", "auth.prove", "auth.local"})
 
 
 class TransportClosed(Exception):
-    """Raised by a `Transport.recv()` once the peer is gone.
-
-    The one signal every transport normalizes to, whether the underlying
-    close was clean or abrupt — the dispatch logic in this module (used by
-    every transport binding) only ever needs to know "this connection is
-    over now", never the transport-specific reason why.
-    """
+    """Raised by `Transport.recv()` once the peer is gone."""
 
 
 class Transport(Protocol):
-    """What `Connection`/`ProtocolV1Server` need from any transport binding.
-
-    `WsStreamTransport` (below) and `iroh_transport.IrohStreamTransport`
-    (item 2.2) are the two concrete implementations — a WebSocket already
-    frames each `.send()`/`.recv()` call as one discrete message, while
-    iroh's raw QUIC streams don't, so that framing is each adapter's own
-    problem to solve; this module's handshake/dispatch logic is written
-    once against this shape and never touches either transport's native
-    API directly.
-    """
+    """Abstract frame transport shared by WS and iroh bindings."""
 
     async def send(self, data: str) -> None: ...
 
-    async def recv(self) -> str:
-        """Return the next frame, or raise `TransportClosed` once there
-        won't be one.
-        """
-        ...
+    async def recv(self) -> str: ...
 
     async def close(self, code: int = 1000, reason: str = "") -> None: ...
 
@@ -108,42 +99,53 @@ class WsStreamTransport:
     def __init__(self, ws: ServerConnection):
         self._ws = ws
 
+    def set_max_size(self, max_size: int) -> None:
+        """Adjust `websockets` parser max frame/message size after authentication."""
+        proto = getattr(self._ws, "protocol", None)
+        if proto is not None:
+            if hasattr(proto, "max_message_size"):
+                proto.max_message_size = max_size
+            if hasattr(proto, "max_fragment_size"):
+                proto.max_fragment_size = max_size
+
     async def send(self, data: str) -> None:
         await self._ws.send(data)
 
     async def recv(self) -> str:
         try:
-            return await self._ws.recv()
+            msg = await self._ws.recv()
         except websockets.exceptions.ConnectionClosed as e:
             raise TransportClosed() from e
+        if isinstance(msg, bytes):
+            try:
+                return msg.decode("utf-8")
+            except UnicodeDecodeError as e:
+                raise TransportClosed() from e
+        return msg
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
         await self._ws.close(code=code, reason=reason)
 
 
 class Connection:
-    """Per-connection state: the transport, auth status, and event subscriptions."""
+    """Per-connection state: transport, auth status, and event subscriptions."""
 
-    def __init__(self, transport: Transport):
-        """Wrap a transport (a WebSocket or an iroh stream).
-
-        Args:
-            transport: Anything satisfying the `Transport` shape.
-        """
+    def __init__(
+        self,
+        transport: Transport,
+        *,
+        transport_kind: str = "ws",
+        is_loopback: bool = False,
+    ):
         self.transport = transport
+        self.transport_kind = transport_kind
+        self.is_loopback = is_loopback
+        self.is_local_admin: bool = False
         self.subscribed_job_ids: Set[str] = set()
-        # Populated by _do_hello; used by auth.py's auth_prove to verify a
-        # signature against the nonce *we* sent and the node_id *the peer*
-        # claimed in *its* hello.
         self.own_nonce: Optional[str] = None
         self.peer_node_id: Optional[str] = None
         self.peer_agent: Optional[dict] = None
-        # Set True by pair.claim or auth.prove (sleap_connect.protocol_v1.auth).
-        # Until then, only those two methods may be dispatched — see
-        # ProtocolV1Server._dispatch.
         self.authenticated: bool = False
-        # Set when this connection must close once its current reply is
-        # sent: its device was unpaired (removed on the worker, or left).
         self.close_after_reply: bool = False
 
     async def send_event(self, event: Event) -> None:
@@ -159,14 +161,6 @@ class EventBus:
         may_send: Optional[Callable[[Connection], bool]] = None,
         on_refused: Optional[Callable[[Connection], Awaitable[None]]] = None,
     ):
-        """Initialize with no subscribers.
-
-        Args:
-            may_send: Checked before every event pushed to a connection
-                (the server's access check). `None` sends to everyone.
-            on_refused: Called (instead of sending) for a connection
-                `may_send` refuses — the server closes it.
-        """
         self._subscribers: Dict[str, Set[Connection]] = {}
         self._may_send = may_send
         self._on_refused = on_refused
@@ -177,19 +171,13 @@ class EventBus:
         conn.subscribed_job_ids.add(job_id)
 
     def unsubscribe_all(self, conn: Connection) -> None:
-        """Remove a connection from every job it was subscribed to (on disconnect)."""
+        """Remove a connection from every job it was subscribed to."""
         for job_id in conn.subscribed_job_ids:
             self._subscribers.get(job_id, set()).discard(conn)
         conn.subscribed_job_ids.clear()
 
     def drop(self, job_ids: Iterable[str]) -> None:
-        """Forget every subscriber tracked for these job ids.
-
-        For jobs that have just been deleted (`jobs.delete`): there will
-        never be another event to publish for them, so there's nothing to
-        gain from leaving a now-meaningless `job_id` entry (and the
-        connections it references) sitting in `_subscribers`.
-        """
+        """Forget every subscriber tracked for these job ids."""
         for job_id in job_ids:
             conns = self._subscribers.pop(job_id, None)
             if conns:
@@ -208,61 +196,39 @@ class EventBus:
                 await conn.send_event(event)
             except Exception:
                 logging.exception(
-                    f"[protocol_v1] Failed to push event to a subscriber of {job_id}"
+                    "[protocol_v2] Failed to push event to a subscriber of %s", job_id
                 )
+
+
+def _read_file_range(path: str, offset: int, length: int) -> bytes:
+    """Read `[offset, offset + length)` from `path` (runs in a worker thread)."""
+    with open(path, "rb") as f:
+        f.seek(offset)
+        return f.read(length)
 
 
 MethodHandler = Callable[[Dict[str, Any], Connection], Awaitable[dict]]
 
 
 class ProtocolV1Server:
-    """A WebSocket server implementing the sleap-connect protocol v1 envelope.
-
-    Method handlers are registered by dotted name (e.g. ``"jobs.submit"``)
-    and dispatched from incoming `req` frames; replies go back as `res`.
-    `events` is the `EventBus` job-execution code should push through.
-    """
+    """WebSocket + iroh server implementing the sleap-connect protocol v2 envelope."""
 
     def __init__(
         self,
         node_id: str,
-        proto_min: int = PROTOCOL_VERSION,
-        proto_max: int = PROTOCOL_VERSION,
+        proto_min: int = PROTO_MIN,
+        proto_max: int = PROTO_MAX,
         agent_version: str = "0.0.0",
         agent_platform: str = "unknown",
         blob_port: Optional[int] = None,
         blob_index: Optional[BlobIndex] = None,
         sign_nonce: Optional[Callable[[str], str]] = None,
+        *,
+        allow_dev_origin: Optional[bool] = None,
+        hello_timeout: float = DEFAULT_HELLO_TIMEOUT_SECS,
+        max_connections: int = DEFAULT_MAX_CONNECTIONS,
+        path_policy: Optional[object] = None,
     ):
-        """Initialize the server (does not start listening — see `serve`).
-
-        Args:
-            node_id: This worker's persistent identity (base64 public key —
-                or, until pairing/keys land in 1.5, any stable placeholder
-                string uniquely identifying this worker).
-            proto_min: Lowest protocol version this server accepts.
-            proto_max: Highest protocol version this server accepts.
-            agent_version: Reported in `hello.agent.version`.
-            agent_platform: Reported in `hello.agent.platform`.
-            blob_port: Reported in `hello.blob_port` (spec §6.3) if this
-                worker is also running the blob HTTP server. `None` if not
-                (`job.result` blobs won't be fetchable either way).
-            blob_index: Same `BlobIndex` the blob HTTP server serves from —
-                item 2.4's iroh blob-range-read stream looks blobs up here
-                too, over a second BiStream per iroh connection (see
-                `_accept_iroh_blob_streams`). `None` disables that stream
-                (any open attempt gets `not_found`), independent of
-                `blob_port`/the HTTP path.
-            sign_nonce: Symmetric auth — signs an arbitrary nonce string
-                with this worker's long-term identity key, producing
-                `hello.proof` (see `envelope.Hello`). Typically
-                `WorkerIdentity.sign`; injected as a plain callable rather
-                than the whole identity object so this class doesn't need
-                to import/depend on `identity.py`. `None` disables `proof`
-                entirely (e.g. in tests not exercising auth) — the client
-                is expected to treat a missing `proof` the same as an
-                invalid one once this lands on the client side too.
-        """
         self.node_id = node_id
         self.proto_min = proto_min
         self.proto_max = proto_max
@@ -271,21 +237,36 @@ class ProtocolV1Server:
         self.blob_port = blob_port
         self.blob_index = blob_index
         self._sign_nonce = sign_nonce
+        self._allow_dev_origin = allow_dev_origin
+        self._hello_timeout = hello_timeout
+        self._max_connections = max_connections
+        self._path_policy = path_policy
+        self._post_auth_max_size = DEFAULT_WS_MAX_SIZE
         self._access_check: Optional[Callable[[Connection], bool]] = None
         self.events = EventBus(
             may_send=self._still_allowed, on_refused=self._close_unpaired
         )
         self._methods: Dict[str, MethodHandler] = {}
-        self._disconnect_hooks: List[Callable[["Connection"], None]] = []
+        self._active_connections: Set[Connection] = set()
+        self._authenticated_hooks: List[Callable[[Connection], None]] = []
+        self._disconnect_hooks: List[Callable[[Connection], None]] = []
+        self._activity_hooks: List[Callable[[], None]] = []
+
+    @property
+    def active_clients_count(self) -> int:
+        """Number of currently authenticated non-admin client connections."""
+        return sum(
+            1
+            for c in self._active_connections
+            if c.authenticated and not c.is_local_admin
+        )
+
+    def set_path_policy(self, policy: Optional[object]) -> None:
+        """Attach a `JobPathPolicy` checked before serving iroh blob streams."""
+        self._path_policy = policy
 
     def set_access_check(self, check: Callable[[Connection], bool]) -> None:
-        """Re-check an authenticated connection before every request and event.
-
-        `check(conn)` returning False means the connection's device is no
-        longer allowed (e.g. it was unpaired): the request is refused with
-        `auth.untrusted`, or the event isn't sent, and the connection is
-        closed. Called often, so it must be cheap.
-        """
+        """Re-check an authenticated connection before every request, event, or blob read."""
         self._access_check = check
 
     def _still_allowed(self, conn: Connection) -> bool:
@@ -308,51 +289,78 @@ class ProtocolV1Server:
                 "[server] close of an unpaired connection failed", exc_info=True
             )
 
-    def on_disconnect(self, hook: Callable[["Connection"], None]) -> None:
-        """Call `hook(conn)` when a connection closes (after it's done)."""
+    def on_authenticated(self, hook: Callable[[Connection], None]) -> None:
+        """Call `hook(conn)` when a connection completes authentication."""
+        self._authenticated_hooks.append(hook)
+
+    def on_disconnect(self, hook: Callable[[Connection], None]) -> None:
+        """Call `hook(conn)` when a connection closes."""
         self._disconnect_hooks.append(hook)
 
-    def register(self, name: str, handler: MethodHandler) -> None:
-        """Register a method handler.
+    def on_activity(self, hook: Callable[[], None]) -> None:
+        """Call `hook()` whenever authenticated client activity occurs."""
+        self._activity_hooks.append(hook)
 
-        Args:
-            name: Dotted method name, e.g. ``"jobs.submit"``.
-            handler: ``async def handler(params: dict, conn: Connection) -> dict``.
-        """
+    def _record_activity(self) -> None:
+        for hook in self._activity_hooks:
+            try:
+                hook()
+            except Exception:
+                logging.debug("[server] activity hook failed", exc_info=True)
+
+    def notify_authenticated(self, conn: Connection) -> None:
+        """Raise transport frame limit to post-auth ceiling and run auth hooks."""
+        setter = getattr(conn.transport, "set_max_size", None)
+        if callable(setter):
+            setter(self._post_auth_max_size)
+        if not conn.is_local_admin:
+            self._record_activity()
+            for hook in self._authenticated_hooks:
+                try:
+                    hook(conn)
+                except Exception:
+                    logging.exception("[server] authenticated hook failed")
+
+    def register(self, name: str, handler: MethodHandler) -> None:
+        """Register a method handler."""
         self._methods[name] = handler
+
+    def _process_ws_request(self, connection: ServerConnection, request):
+        """Enforce strict Origin allowlist and connection cap before WS upgrade."""
+        origin = request.headers.get("Origin")
+        if not is_ws_origin_allowed(origin, allow_dev_origin=self._allow_dev_origin):
+            logging.warning(
+                "[server] Rejecting WebSocket from disallowed Origin: %r", origin
+            )
+            return connection.respond(
+                HTTPStatus.FORBIDDEN, "WebSocket Origin not allowed\n"
+            )
+        if len(self._active_connections) >= self._max_connections:
+            logging.warning(
+                "[server] Connection cap reached (%d)", self._max_connections
+            )
+            return connection.respond(
+                HTTPStatus.SERVICE_UNAVAILABLE, "Too many concurrent connections\n"
+            )
+        return None
 
     async def serve(
         self, host: str, port: int, max_size: int = DEFAULT_WS_MAX_SIZE
     ) -> Server:
-        """Start listening for WebSocket connections.
-
-        Args:
-            host: Bind address.
-            port: Bind port.
-            max_size: Largest single WS message accepted, in bytes (see
-                `DEFAULT_WS_MAX_SIZE`). `websockets`' own default is 1 MiB —
-                far too small once a real `labels_content` embed (item 3.1)
-                is in play.
-
-        Returns:
-            The running `websockets` `Server` (use as an async context
-            manager, or call `.close()` / `.wait_closed()` on it).
-        """
-        return await serve(self._handle_ws_connection, host, port, max_size=max_size)
+        """Start listening for loopback-only WebSocket connections."""
+        validate_loopback_host(host)
+        self._post_auth_max_size = max_size
+        pre_auth_size = min(max_size, PRE_AUTH_MAX_FRAME_BYTES)
+        return await serve(
+            self._handle_ws_connection,
+            host,
+            port,
+            max_size=pre_auth_size,
+            process_request=self._process_ws_request,
+        )
 
     async def serve_iroh(self, endpoint) -> None:
-        """Accept iroh connections and run each through the same handshake
-        and method dispatch as the WebSocket transport (item 2.2).
-
-        Runs until `endpoint.accept_next()` reports the endpoint has been
-        closed (returns `None`) — call this from a background task, the
-        same way `serve`'s returned WS `Server` runs in the background.
-        Each connection is handled in its own task so one slow or
-        misbehaving client can't stop new connections from being accepted.
-
-        Args:
-            endpoint: A bound, online `iroh.Endpoint`.
-        """
+        """Accept iroh connections and run each through hello and dispatch."""
         while True:
             incoming = await endpoint.accept_next()
             if incoming is None:
@@ -360,76 +368,142 @@ class ProtocolV1Server:
             asyncio.create_task(self._handle_iroh_incoming(incoming))
 
     async def _handle_iroh_incoming(self, incoming) -> None:
-        # Deferred import: only sleap-connect installs that actually use iroh
-        # need the dependency at all (see iroh_transport.py's own docstring).
         from sleap_connect.protocol_v1.iroh_transport import IrohStreamTransport
 
         try:
             accepting = await incoming.accept()
             iroh_conn = await accepting.connect()
         except Exception:
-            logging.exception("[protocol_v1] iroh handshake failed")
+            logging.exception("[protocol_v2] iroh handshake failed")
+            return
+
+        if len(self._active_connections) >= self._max_connections:
+            logging.warning(
+                "[server] Rejecting iroh connection: max connections reached"
+            )
+            try:
+                iroh_conn.close(4008, b"too_many_connections")
+            except Exception:
+                pass
             return
 
         try:
-            # One control stream per connection — protocol v1's envelope
-            # frames all multiplex over this single stream, the same as one
-            # WebSocket connection carries every frame for that connection.
-            bi = await iroh_conn.accept_bi()
+            bi = await asyncio.wait_for(
+                iroh_conn.accept_bi(), timeout=self._hello_timeout
+            )
         except Exception:
-            logging.exception("[protocol_v1] iroh failed to accept its control stream")
+            logging.warning("[protocol_v2] iroh failed to accept control stream")
+            try:
+                iroh_conn.close(4002, b"control_stream_timeout")
+            except Exception:
+                pass
             return
 
-        # Item 2.4: a second, independent accept loop on the SAME connection
-        # for blob-range-read streams — additional BiStreams the client may
-        # open later, separate from the control stream above. Backgrounded
-        # so it runs for the connection's whole lifetime without blocking
-        # (or being blocked by) the control-frame dispatch loop below.
-        asyncio.create_task(self._accept_iroh_blob_streams(iroh_conn))
+        transport = IrohStreamTransport(
+            iroh_conn,
+            bi,
+            max_size=min(self._post_auth_max_size, PRE_AUTH_MAX_FRAME_BYTES),
+        )
+        conn = Connection(transport, transport_kind="iroh", is_loopback=False)
 
-        await self._run_connection(IrohStreamTransport(iroh_conn, bi))
-
-    async def _accept_iroh_blob_streams(self, iroh_conn) -> None:
-        """Loop accepting additional BiStreams a client opens for blob range
-        reads (item 2.4) — separate from the one control stream
-        `_handle_iroh_incoming` already accepted for this same connection.
-        Ends (returns) once the connection itself is closed.
-        """
-        while True:
+        blob_task = asyncio.create_task(self._accept_iroh_blob_streams(iroh_conn, conn))
+        try:
+            await self._run_connection_obj(conn)
+        finally:
+            blob_task.cancel()
             try:
-                bi = await iroh_conn.accept_bi()
-            except Exception:
-                return
-            asyncio.create_task(self._serve_iroh_blob_stream(bi))
+                await blob_task
+            except (asyncio.CancelledError, Exception):
+                pass
 
-    async def _serve_iroh_blob_stream(self, bi) -> None:
-        """Serve one blob-range-read session: an open phase (`{sha256}` ->
-        blob metadata + chunk hashes), then a read loop (`{offset, length}`
-        -> bytes), until the client's `send.finish()` ends the loop.
+    async def _accept_iroh_blob_streams(self, iroh_conn, conn: Connection) -> None:
+        """Accept additional BiStreams on an iroh connection for blob range reads."""
+        stream_tasks: Set[asyncio.Task] = set()
+        try:
+            while True:
+                try:
+                    bi = await iroh_conn.accept_bi()
+                except Exception:
+                    return
+                task = asyncio.create_task(self._serve_iroh_blob_stream(bi, conn))
+                stream_tasks.add(task)
+                task.add_done_callback(stream_tasks.discard)
+        finally:
+            for t in list(stream_tasks):
+                t.cancel()
+            if stream_tasks:
+                await asyncio.gather(*stream_tasks, return_exceptions=True)
 
-        Does zero chunk-alignment or verification itself — it serves
-        whatever literal `offset`/`length` it's asked for. That logic is
-        entirely the client's job (design doc §9); this only needs to agree
-        on the wire shape (design doc §6/§6.1).
-        """
-        # Deferred import for the same reason _handle_iroh_incoming's is:
-        # only iroh-using installs need this, and it avoids a module-level
-        # circular import (iroh_transport.py imports TransportClosed from
-        # this module).
-        from sleap_connect.protocol_v1.iroh_transport import read_frame, write_frame
+    async def _serve_iroh_blob_stream(self, bi, conn: Connection) -> None:
+        """Serve one authenticated blob-range-read stream with strict bounds checks."""
+        from sleap_connect.protocol_v1.iroh_transport import (
+            FrameTooLarge,
+            read_frame,
+            write_frame,
+        )
 
         send, recv = bi.send(), bi.recv()
         try:
-            open_req = await read_frame(recv)
+            if not conn.authenticated or not self._still_allowed(conn):
+                await write_frame(
+                    send, json.dumps({"ok": False, "error": "auth_required"})
+                )
+                return
+
+            try:
+                open_req = await asyncio.wait_for(
+                    read_frame(recv, max_size=PRE_AUTH_MAX_FRAME_BYTES),
+                    timeout=self._hello_timeout,
+                )
+            except (asyncio.TimeoutError, FrameTooLarge):
+                await write_frame(
+                    send, json.dumps({"ok": False, "error": "bad_request"})
+                )
+                return
             if open_req is None:
                 return
 
+            try:
+                parsed_open = json.loads(open_req)
+            except (ValueError, TypeError):
+                await write_frame(
+                    send, json.dumps({"ok": False, "error": "bad_request"})
+                )
+                return
+            if not isinstance(parsed_open, dict):
+                await write_frame(
+                    send, json.dumps({"ok": False, "error": "bad_request"})
+                )
+                return
+
+            sha256 = parsed_open.get("sha256")
+            if not isinstance(sha256, str) or not _SHA256_RE.match(sha256):
+                await write_frame(send, json.dumps({"ok": False, "error": "not_found"}))
+                return
+
+            if not conn.authenticated or not self._still_allowed(conn):
+                await write_frame(
+                    send, json.dumps({"ok": False, "error": "auth_required"})
+                )
+                return
+
             record = (
-                self.blob_index.get_sync(json.loads(open_req)["sha256"])
+                await self.blob_index.get(sha256)
                 if self.blob_index is not None
                 else None
             )
-            if record is None or not Path(record.path).is_file():
+            if record is None:
+                await write_frame(send, json.dumps({"ok": False, "error": "not_found"}))
+                return
+
+            blob_path = Path(record.path)
+            if self._path_policy is not None and not self._path_policy.allows(
+                blob_path
+            ):
+                await write_frame(send, json.dumps({"ok": False, "error": "forbidden"}))
+                return
+
+            if not await asyncio.to_thread(blob_path.is_file):
                 await write_frame(send, json.dumps({"ok": False, "error": "not_found"}))
                 return
 
@@ -445,43 +519,120 @@ class ProtocolV1Server:
                 ),
             )
 
-            with open(record.path, "rb") as f:
-                while True:
-                    req = await read_frame(recv)
-                    if req is None:
-                        return  # client is done reading (send.finish())
-                    r = json.loads(req)
-                    f.seek(r["offset"])
-                    chunk = f.read(r["length"])
+            while True:
+                try:
+                    req = await read_frame(recv, max_size=PRE_AUTH_MAX_FRAME_BYTES)
+                except FrameTooLarge:
                     await write_frame(
-                        send, json.dumps({"ok": True, "size": len(chunk)})
+                        send, json.dumps({"ok": False, "error": "bad_request"})
                     )
-                    await send.write_all(chunk)
+                    return
+                if req is None:
+                    return
+
+                if not conn.authenticated or not self._still_allowed(conn):
+                    await write_frame(
+                        send, json.dumps({"ok": False, "error": "auth_required"})
+                    )
+                    return
+
+                try:
+                    r = json.loads(req)
+                except (ValueError, TypeError):
+                    await write_frame(
+                        send, json.dumps({"ok": False, "error": "bad_request"})
+                    )
+                    return
+                if not isinstance(r, dict):
+                    await write_frame(
+                        send, json.dumps({"ok": False, "error": "bad_request"})
+                    )
+                    return
+
+                offset = r.get("offset")
+                length = r.get("length")
+                if (
+                    not isinstance(offset, int)
+                    or isinstance(offset, bool)
+                    or not isinstance(length, int)
+                    or isinstance(length, bool)
+                    or offset < 0
+                    or length <= 0
+                    or length > MAX_IROH_BLOB_READ_BYTES
+                ):
+                    await write_frame(
+                        send, json.dumps({"ok": False, "error": "invalid_range"})
+                    )
+                    return
+
+                try:
+                    chunk = await asyncio.to_thread(
+                        _read_file_range, record.path, offset, length
+                    )
+                except OSError:
+                    await write_frame(
+                        send, json.dumps({"ok": False, "error": "io_error"})
+                    )
+                    return
+
+                self._record_activity()
+                await write_frame(send, json.dumps({"ok": True, "size": len(chunk)}))
+                await send.write_all(chunk)
+        except Exception:
+            logging.debug(
+                "[server] iroh blob stream terminated with error", exc_info=True
+            )
         finally:
-            await send.finish()
+            try:
+                await send.finish()
+            except Exception:
+                pass
 
     async def _handle_ws_connection(self, ws: ServerConnection) -> None:
-        await self._run_connection(WsStreamTransport(ws))
+        remote_addr = ws.remote_address
+        remote_host = (
+            remote_addr[0] if isinstance(remote_addr, tuple) and remote_addr else ""
+        )
+        is_loopback = is_loopback_host(remote_host)
+        conn = Connection(
+            WsStreamTransport(ws), transport_kind="ws", is_loopback=is_loopback
+        )
+        await self._run_connection_obj(conn)
 
     async def _run_connection(self, transport: Transport) -> None:
-        """Drive one connection through hello + frame dispatch until it closes.
-
-        Transport-agnostic: works identically whether `transport` wraps a
-        WebSocket or an iroh stream — every transport-specific detail (wire
-        framing, how a close is signaled) is that transport's own adapter's
-        job, not this method's.
-        """
+        """Drive one transport through hello + dispatch (used directly in tests)."""
         conn = Connection(transport)
+        await self._run_connection_obj(conn)
+
+    async def _run_connection_obj(self, conn: Connection) -> None:
+        transport = conn.transport
+        self._active_connections.add(conn)
         try:
-            if not await self._do_hello(conn):
+            try:
+                hello_ok = await asyncio.wait_for(
+                    self._do_hello(conn), timeout=self._hello_timeout
+                )
+            except asyncio.TimeoutError:
+                await transport.close(code=4002, reason="hello timeout")
+                return
+            if not hello_ok:
                 return
             while True:
                 try:
                     raw = await transport.recv()
                 except TransportClosed:
                     return
+                if (
+                    not conn.authenticated
+                    and len(raw.encode("utf-8")) > PRE_AUTH_MAX_FRAME_BYTES
+                ):
+                    await transport.close(
+                        code=1009, reason="pre-auth frame exceeds 64 KiB limit"
+                    )
+                    return
                 await self._handle_frame(conn, raw)
         finally:
+            self._active_connections.discard(conn)
             self.events.unsubscribe_all(conn)
             for hook in self._disconnect_hooks:
                 try:
@@ -490,29 +641,14 @@ class ProtocolV1Server:
                     logging.exception("[server] disconnect hook failed")
 
     async def _do_hello(self, conn: Connection) -> bool:
-        """Exchange `hello` frames and check protocol-version compatibility.
-
-        Also records, on `conn`, what `auth.prove` will later need: the
-        node_id the peer claimed (`conn.peer_node_id`) and the nonce *we*
-        sent (`conn.own_nonce`) — `auth.prove` verifies the peer's signature
-        of that nonce against that node_id.
-
-        Symmetric auth: signs the PEER's nonce (`frame.nonce`) with
-        `self._sign_nonce` and includes it as `hello.proof`, so the peer can
-        verify we hold `node_id`'s private key before trusting anything else
-        this connection says — see `envelope.Hello.proof`.
-
-        Args:
-            conn: The connection being established.
-
-        Returns:
-            True if the handshake succeeded and the connection should
-            proceed to normal message handling; False if it was closed.
-        """
+        """Exchange `hello` frames, verify protocol v2 compatibility, and sign `hello.proof`."""
         transport = conn.transport
         try:
             raw = await transport.recv()
         except TransportClosed:
+            return False
+        if len(raw.encode("utf-8")) > PRE_AUTH_MAX_FRAME_BYTES:
+            await transport.close(code=1009, reason="hello frame exceeds 64 KiB limit")
             return False
         try:
             frame = parse_envelope(raw)
@@ -532,13 +668,29 @@ class ProtocolV1Server:
             or client_max < self.proto_min
             or client_min > self.proto_max
         ):
-            await transport.close(code=1002, reason="proto.mismatch")
+            await transport.close(
+                code=1002,
+                reason=(
+                    f"proto.mismatch: worker requires protocol v{self.proto_min} "
+                    f"(client supports v{client_min}..v{client_max}); "
+                    "please upgrade sleap-app and sleap-connect"
+                ),
+            )
+            return False
+
+        if not is_valid_nonce(frame.nonce):
+            await transport.close(code=1002, reason="invalid hello nonce")
             return False
 
         conn.peer_node_id = frame.node_id
         conn.peer_agent = frame.agent
 
         conn.own_nonce = secrets.token_urlsafe(16)
+        proof = (
+            self._sign_nonce(worker_hello_payload(frame.nonce))
+            if self._sign_nonce
+            else None
+        )
         our_hello = Hello(
             proto={"min": self.proto_min, "max": self.proto_max},
             agent={
@@ -549,7 +701,7 @@ class ProtocolV1Server:
             node_id=self.node_id,
             nonce=conn.own_nonce,
             blob_port=self.blob_port,
-            proof=self._sign_nonce(frame.nonce) if self._sign_nonce else None,
+            proof=proof,
         )
         await transport.send(our_hello.to_json())
         return True
@@ -558,16 +710,13 @@ class ProtocolV1Server:
         try:
             frame = parse_envelope(raw)
         except EnvelopeError as e:
-            logging.warning(f"[protocol_v1] Dropping unparsable frame: {e}")
+            logging.warning("[protocol_v2] Dropping unparsable frame: %s", e)
             return
 
         if not isinstance(frame, Req):
-            # `hello` is only valid as the very first frame (handled in
-            # _do_hello); this server doesn't issue its own outgoing `req`s
-            # to the client yet, so an incoming `res`/`event` is unexpected.
             logging.warning(
-                f"[protocol_v1] Unexpected frame type from client: "
-                f"{type(frame).__name__}"
+                "[protocol_v2] Unexpected frame type from client: %s",
+                type(frame).__name__,
             )
             return
 
@@ -594,11 +743,14 @@ class ProtocolV1Server:
                 req.id, PROTO_UNKNOWN_METHOD, f"Unknown method: {req.method}"
             )
 
+        if conn.authenticated and not conn.is_local_admin:
+            self._record_activity()
+
         try:
             result = await handler(req.params, conn)
             return Res.ok(req.id, result)
         except ProtocolError as e:
             return Res.err(req.id, e.code, str(e), e.data)
-        except Exception as e:
-            logging.exception(f"[protocol_v1] Unhandled error in method {req.method}")
-            return Res.err(req.id, INTERNAL, str(e))
+        except Exception:
+            logging.exception("[protocol_v2] Unhandled error in method %s", req.method)
+            return Res.err(req.id, INTERNAL, "Internal server error")

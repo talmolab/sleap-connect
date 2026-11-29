@@ -7,6 +7,61 @@ that can be serialized, validated, and converted to sleap-nn commands.
 from dataclasses import dataclass, asdict, field
 from typing import Any, ClassVar, Dict, Optional, List, Set, Union
 import json
+import math
+
+
+def _check_opt_int(name: str, val: Any, *, min_val: Optional[int] = None) -> None:
+    if val is None:
+        return
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{name} must be an integer, got {type(val).__name__}")
+    if min_val is not None and val < min_val:
+        raise ValueError(f"{name} must be >= {min_val}, got {val}")
+
+
+def _check_opt_float(
+    name: str,
+    val: Any,
+    *,
+    min_val: Optional[float] = None,
+    max_val: Optional[float] = None,
+    exclusive_min: bool = False,
+) -> None:
+    if val is None:
+        return
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} must be a number, got {type(val).__name__}")
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError(f"{name} must be finite, got {val}")
+    if min_val is not None:
+        if exclusive_min and f <= min_val:
+            raise ValueError(f"{name} must be > {min_val}, got {val}")
+        if not exclusive_min and f < min_val:
+            raise ValueError(f"{name} must be >= {min_val}, got {val}")
+    if max_val is not None and f > max_val:
+        raise ValueError(f"{name} must be <= {max_val}, got {val}")
+
+
+def _check_opt_str(name: str, val: Any) -> None:
+    if val is None:
+        return
+    if not isinstance(val, str):
+        raise ValueError(f"{name} must be a string, got {type(val).__name__}")
+    if "\x00" in val:
+        raise ValueError(f"{name} must not contain NUL bytes")
+
+
+def _check_str_list(name: str, val: Any) -> None:
+    if not isinstance(val, list) or not all(
+        isinstance(x, str) and "\x00" not in x for x in val
+    ):
+        raise ValueError(f"{name} must be a list of strings")
+
+
+def _check_bool(name: str, val: Any) -> None:
+    if not isinstance(val, bool):
+        raise ValueError(f"{name} must be a boolean, got {type(val).__name__}")
 
 
 @dataclass
@@ -86,7 +141,34 @@ class TrainJobSpec:
     post_inference: Optional[List[Dict[str, Any]]] = None
 
     def __post_init__(self):
-        """Normalize config_path/config_paths after initialization."""
+        """Normalize config_path/config_paths and runtime-type-check all fields."""
+        _check_opt_str("config_path", self.config_path)
+        _check_str_list("config_paths", self.config_paths)
+        _check_opt_str("config_content", self.config_content)
+        _check_str_list("config_contents", self.config_contents)
+        _check_str_list("model_types", self.model_types)
+        _check_opt_str("labels_path", self.labels_path)
+        _check_opt_str("labels_content", self.labels_content)
+        _check_opt_str("labels_url", self.labels_url)
+        _check_opt_str("val_labels_path", self.val_labels_path)
+        _check_opt_int("max_epochs", self.max_epochs)
+        _check_opt_int("batch_size", self.batch_size)
+        _check_opt_float("learning_rate", self.learning_rate)
+        _check_opt_str("run_name", self.run_name)
+        _check_opt_str("resume_ckpt_path", self.resume_ckpt_path)
+        _check_opt_str("ckpt_dir", self.ckpt_dir)
+        _check_opt_str("output_dir", self.output_dir)
+        _check_opt_str("cache_img_path", self.cache_img_path)
+        if not isinstance(self.path_mappings, dict) or not all(
+            isinstance(k, str) and isinstance(v, str)
+            for k, v in self.path_mappings.items()
+        ):
+            raise ValueError("path_mappings must be a dict of string -> string")
+        if self.post_inference is not None and not isinstance(
+            self.post_inference, list
+        ):
+            raise ValueError("post_inference must be a list of track spec objects")
+
         # If config_path is provided but config_paths is empty, use config_path
         if self.config_path and not self.config_paths:
             self.config_paths = [self.config_path]
@@ -244,12 +326,118 @@ class TrackJobSpec:
     }
 
     def __post_init__(self):
-        """Migrate deprecated only_suggested_frames flag and validate frame_filter."""
+        """Migrate deprecated only_suggested_frames flag and validate field types."""
+        if (
+            not isinstance(self.data_path, str)
+            or not self.data_path
+            or "\x00" in self.data_path
+        ):
+            raise ValueError("data_path must be a non-empty string")
+        _check_str_list("model_paths", self.model_paths)
+        _check_opt_str("output_path", self.output_path)
+        _check_opt_str("output_dir", self.output_dir)
+        _check_opt_int("batch_size", self.batch_size)
+        _check_opt_float("peak_threshold", self.peak_threshold)
+        _check_opt_int("max_instances", self.max_instances, min_val=1)
+        _check_opt_str("integral_refinement", self.integral_refinement)
+        _check_opt_int("integral_patch_size", self.integral_patch_size, min_val=1)
+        _check_opt_str("precision", self.precision)
+        _check_bool("upload_batches", self.upload_batches)
+        _check_bool("flip_test", self.flip_test)
+        _check_bool("rescore", self.rescore)
+        _check_opt_float("bbox_nms_iou", self.bbox_nms_iou, min_val=0.0, max_val=1.0)
+        _check_opt_str("slp_version", self.slp_version)
+        _check_bool("centroid_only", self.centroid_only)
+        _check_opt_str("centroid_output", self.centroid_output)
+        _check_opt_int("n_points", self.n_points, min_val=1)
+        _check_opt_float(
+            "max_edge_length_ratio", self.max_edge_length_ratio, min_val=0.0
+        )
+        _check_opt_float("dist_penalty_weight", self.dist_penalty_weight, min_val=0.0)
+        _check_opt_float("min_line_scores", self.min_line_scores)
+        _check_opt_str("device", self.device)
+        _check_opt_str("runtime", self.runtime)
+        _check_bool("only_suggested_frames", self.only_suggested_frames)
+        _check_bool("exclude_user_labeled", self.exclude_user_labeled)
+        _check_opt_str("frames", self.frames)
+        _check_opt_str("frame_filter", self.frame_filter)
+        _check_opt_int("video_index", self.video_index, min_val=0)
+        _check_opt_str("tracker", self.tracker)
+        _check_opt_str("similarity", self.similarity)
+        _check_opt_str("match", self.match)
+        _check_opt_int("track_window", self.track_window, min_val=1)
+        _check_opt_float("robust", self.robust, min_val=0.0, max_val=1.0)
+        _check_opt_int("max_tracks", self.max_tracks, min_val=1)
+        _check_bool("connect_single_breaks", self.connect_single_breaks)
+        _check_opt_int("min_match_points", self.min_match_points, min_val=0)
+        _check_opt_int("min_new_track_points", self.min_new_track_points, min_val=0)
+        _check_opt_str("scoring_reduction", self.scoring_reduction)
+        _check_opt_int(
+            "tracking_target_instance_count",
+            self.tracking_target_instance_count,
+            min_val=1,
+        )
+        _check_bool("tracking_pre_cull_to_target", self.tracking_pre_cull_to_target)
+        _check_opt_float(
+            "tracking_pre_cull_iou_threshold",
+            self.tracking_pre_cull_iou_threshold,
+            min_val=0.0,
+            max_val=1.0,
+        )
+        _check_opt_int(
+            "tracking_clean_instance_count",
+            self.tracking_clean_instance_count,
+            min_val=1,
+        )
+        _check_opt_float(
+            "tracking_clean_iou_threshold",
+            self.tracking_clean_iou_threshold,
+            min_val=0.0,
+            max_val=1.0,
+        )
+        _check_opt_float(
+            "of_img_scale", self.of_img_scale, min_val=0.0, exclusive_min=True
+        )
+        _check_opt_int("of_window_size", self.of_window_size, min_val=1)
+        _check_opt_int("of_max_levels", self.of_max_levels, min_val=0)
+        _check_bool("use_kalman", self.use_kalman)
+        _check_opt_str("kf_track_features", self.kf_track_features)
+        _check_opt_int("kf_init_frame_count", self.kf_init_frame_count, min_val=1)
+        _check_opt_str("kf_node_indices", self.kf_node_indices)
+        _check_opt_int("kf_reset_gap_size", self.kf_reset_gap_size, min_val=0)
+        _check_bool("filter_overlapping", self.filter_overlapping)
+        _check_opt_str("filter_overlapping_method", self.filter_overlapping_method)
+        _check_opt_float(
+            "filter_overlapping_threshold",
+            self.filter_overlapping_threshold,
+            min_val=0.0,
+            max_val=1.0,
+        )
+        _check_opt_int(
+            "filter_min_visible_nodes", self.filter_min_visible_nodes, min_val=0
+        )
+        _check_opt_float(
+            "filter_min_visible_node_fraction",
+            self.filter_min_visible_node_fraction,
+            min_val=0.0,
+            max_val=1.0,
+        )
+        _check_opt_float(
+            "filter_min_mean_node_score", self.filter_min_mean_node_score, min_val=0.0
+        )
+        _check_opt_float(
+            "filter_min_instance_score", self.filter_min_instance_score, min_val=0.0
+        )
+        _check_opt_float(
+            "filter_min_centroid_distance",
+            self.filter_min_centroid_distance,
+            min_val=0.0,
+        )
+        _check_opt_str("ensure_channels", self.ensure_channels)
+
         # Backward-compat migration: only_suggested_frames=True -> frame_filter="suggested"
-        # Only migrate if frame_filter wasn't explicitly set, so explicit values win.
         if self.only_suggested_frames and self.frame_filter is None:
             self.frame_filter = "suggested"
-        # Validate frame_filter (after migration so the migrated value is checked).
         if self.frame_filter not in self._VALID_FRAME_FILTERS:
             valid = sorted(v for v in self._VALID_FRAME_FILTERS if v is not None)
             raise ValueError(

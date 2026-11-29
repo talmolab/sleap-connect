@@ -304,7 +304,8 @@ class TestStopCancelWithoutWorker:
 @pytest.fixture
 async def live_worker(tmp_path, monkeypatch):
     """A real worker with a long-running fake job command, recorded in a
-    pidfile the way `serve` records itself."""
+    pidfile the way `serve` records itself.
+    """
     monkeypatch.setattr(job_methods_module, "_missing_inputs", lambda spec: [])
     worker = await start_worker_server(host="127.0.0.1", port=0, data_dir=tmp_path)
     worker.job_methods._builder = _FakeCommandBuilder(

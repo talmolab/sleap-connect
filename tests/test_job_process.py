@@ -89,7 +89,8 @@ class TestSpawnDetached:
     ):
         """On Windows a command that ends at once can be gone before its
         start time is read (POSIX keeps a zombie). That must not fail the
-        job: it's recorded, and wait() still reports how it exited."""
+        job: it's recorded, and wait() still reports how it exited.
+        """
         import psutil
 
         from sleap_connect.jobs import process as process_module
@@ -494,7 +495,8 @@ class TestJobOutlivesTheWorkerProcess:
     the job. A job launched through asyncio's subprocess support was killed
     then on Linux (the transport kills a still-running child when it's torn
     down), so every `serve` restart left sleap-nn orphaned and the next worker
-    found the job "lost". The job must outlive the worker."""
+    found the job "lost". The job must outlive the worker.
+    """
 
     def test_job_still_running_after_the_spawning_worker_exits(self, tmp_path):
         import subprocess

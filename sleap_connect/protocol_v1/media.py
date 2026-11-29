@@ -1,21 +1,12 @@
-"""The `media.frame` method: one video frame as a small JPEG.
+"""The `media.frame` method: one video/image frame as a small JPEG.
 
-The app's receptive-field preview (training config dialog) draws one
-labeled frame with the model's receptive field over it. When the labels
-file lives on the worker, so does its video, and the app can't decode it
-itself. It sends `{path, frame_idx}` and gets back that one frame, decoded
-here and re-encoded as a JPEG with its longest side capped (a few hundred
-KB), plus the frame's original size so the client can scale points and the
-receptive-field box drawn on it.
-
-Re-encoding instead of sending the video's own bytes: an MP4 frame usually
-can't be decoded on its own (it needs everything back to the previous
-keyframe, often megabytes), and not every client WebView can decode every
-codec, while every client can show a JPEG.
-
-`path` may also be a single image (one frame of an image-sequence video);
-`frame_idx` is ignored then. Like the video paths inside a job's labels
-file, it isn't confined to the shared folders.
+Security invariants (H5 remediation):
+- Strictly jailed to shared folders + `runs_dir` via `JobPathPolicy` (never
+  `data_dir`, `url_cache`, or sensitive dotdirs).
+- Safe media extension allowlist (explicitly rejects `.m3u8`/`.m3u`/`.pls`
+  playlist files and arbitrary non-media files).
+- Single-image file size cap (`MAX_IMAGE_FILE_BYTES`) and pixel bound to
+  prevent image decompression bombs / OOM.
 """
 
 import asyncio
@@ -24,6 +15,7 @@ from pathlib import Path
 from typing import Optional
 
 from sleap_connect.protocol_v1.errors import (
+    FS_FORBIDDEN,
     FS_NOT_FOUND,
     MEDIA_UNREADABLE,
     ProtocolError,
@@ -31,41 +23,80 @@ from sleap_connect.protocol_v1.errors import (
 from sleap_connect.protocol_v1.server import Connection, ProtocolV1Server
 
 DEFAULT_MAX_SIDE = 2048
-# Upper bound a client may ask for; a full-size 4K frame is still well under
-# the envelope size limit as a JPEG.
 MAX_MAX_SIDE = 4096
 JPEG_QUALITY = 85
 
-IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"}
+# Cap raw image file size read by cv2.imread to prevent OOM.
+MAX_IMAGE_FILE_BYTES = 100 * 1024 * 1024  # 100 MiB
+# Cap single-frame decoded pixel count (e.g., 16k x 16k max).
+MAX_IMAGE_PIXELS = 256_000_000
+
+IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"})
+VIDEO_SUFFIXES = frozenset(
+    {
+        ".mp4",
+        ".avi",
+        ".mov",
+        ".mkv",
+        ".webm",
+        ".m4v",
+        ".mpg",
+        ".mpeg",
+        ".wmv",
+        ".flv",
+        ".gif",
+        ".ogv",
+    }
+)
+ALLOWED_MEDIA_SUFFIXES = IMAGE_SUFFIXES | VIDEO_SUFFIXES
 
 
 def read_frame_jpeg(
-    path: str, frame_idx: int, max_side: int = DEFAULT_MAX_SIDE
+    path: str,
+    frame_idx: int,
+    max_side: int = DEFAULT_MAX_SIDE,
+    *,
+    path_policy: Optional[object] = None,
 ) -> dict:
     """Decode one frame of `path` and return it as a JPEG.
 
-    Args:
-        path: A video file, or a single image file.
-        frame_idx: Zero-based frame index (ignored for an image file).
-        max_side: Longest side of the returned image, in pixels; smaller
-            frames are returned at their own size.
-
-    Returns:
-        `{content_base64, mime, width, height, scaled_width, scaled_height}`:
-        `width`/`height` are the frame's original size, `scaled_*` the
-        JPEG's.
-
     Raises:
-        ProtocolError: `FS_NOT_FOUND` if `path` doesn't exist,
-            `MEDIA_UNREADABLE` if it can't be decoded or has no such frame.
+        ProtocolError: `FS_FORBIDDEN` if outside allowed folders or disallowed
+            extension, `FS_NOT_FOUND` if missing, `MEDIA_UNREADABLE` on decode error.
     """
-    import cv2
+    try:
+        target = Path(path).expanduser().resolve()
+    except (OSError, ValueError):
+        raise ProtocolError(FS_NOT_FOUND, f"Invalid path: {path}") from None
 
-    target = Path(path)
+    if path_policy is not None and not path_policy.allows(str(target)):
+        raise ProtocolError(
+            FS_FORBIDDEN,
+            "Access denied: media path is outside shared folders",
+        )
+
+    suffix = target.suffix.lower()
+    if suffix not in ALLOWED_MEDIA_SUFFIXES:
+        raise ProtocolError(
+            FS_FORBIDDEN,
+            f"Unsupported or disallowed media extension: {suffix or '(none)'}",
+        )
+
     if not target.is_file():
         raise ProtocolError(FS_NOT_FOUND, f"No such file: {path}")
 
-    if target.suffix.lower() in IMAGE_SUFFIXES:
+    import cv2
+
+    if suffix in IMAGE_SUFFIXES:
+        try:
+            size = target.stat().st_size
+        except OSError as e:
+            raise ProtocolError(MEDIA_UNREADABLE, f"Couldn't stat image: {e}") from None
+        if size > MAX_IMAGE_FILE_BYTES:
+            raise ProtocolError(
+                MEDIA_UNREADABLE,
+                f"Image file exceeds maximum allowed size ({MAX_IMAGE_FILE_BYTES} bytes)",
+            )
         frame = cv2.imread(str(target), cv2.IMREAD_COLOR)
         if frame is None:
             raise ProtocolError(MEDIA_UNREADABLE, f"Couldn't read image: {path}")
@@ -73,6 +104,11 @@ def read_frame_jpeg(
         frame = _read_video_frame(cv2, target, frame_idx)
 
     height, width = frame.shape[:2]
+    if width <= 0 or height <= 0 or (width * height) > MAX_IMAGE_PIXELS:
+        raise ProtocolError(
+            MEDIA_UNREADABLE, "Decoded frame dimensions exceed safety limit"
+        )
+
     scale = min(1.0, max_side / max(width, height))
     if scale < 1.0:
         frame = cv2.resize(
@@ -121,12 +157,12 @@ def _read_video_frame(cv2, path: Path, frame_idx: int):
 class MediaMethods:
     """Registers `media.frame` on a server."""
 
-    def __init__(self, server: ProtocolV1Server):
-        """Register the method.
-
-        Args:
-            server: The `ProtocolV1Server` to register on.
-        """
+    def __init__(
+        self,
+        server: ProtocolV1Server,
+        path_policy: Optional[object] = None,
+    ):
+        self._path_policy = path_policy
         server.register("media.frame", self.frame)
 
     async def frame(self, params: dict, conn: Connection) -> dict:
@@ -140,8 +176,13 @@ class MediaMethods:
             raise ProtocolError(
                 MEDIA_UNREADABLE, "frame_idx must be >= 0 and max_side >= 1"
             )
-        # Decoding blocks (and seeking a long video can take a moment).
-        return await asyncio.to_thread(read_frame_jpeg, path, frame_idx, max_side)
+        return await asyncio.to_thread(
+            read_frame_jpeg,
+            path,
+            frame_idx,
+            max_side,
+            path_policy=self._path_policy,
+        )
 
 
 def _int_param(params: dict, name: str, default: int) -> int:
