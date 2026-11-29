@@ -30,9 +30,7 @@ MAX_NONCE_LEN = 128
 def is_valid_nonce(nonce: object) -> bool:
     """Return True if `nonce` is a non-empty ASCII string of at most 128 chars."""
     return (
-        isinstance(nonce, str)
-        and 1 <= len(nonce) <= MAX_NONCE_LEN
-        and nonce.isascii()
+        isinstance(nonce, str) and 1 <= len(nonce) <= MAX_NONCE_LEN and nonce.isascii()
     )
 
 

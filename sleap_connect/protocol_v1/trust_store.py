@@ -159,9 +159,7 @@ class TrustStore:
                 version = conn.execute("PRAGMA data_version").fetchone()[0]
                 key = (int(version), st.st_ino)
                 if key != self._cached_key:
-                    rows = conn.execute(
-                        "SELECT node_id FROM paired_devices"
-                    ).fetchall()
+                    rows = conn.execute("SELECT node_id FROM paired_devices").fetchall()
                     self._cached_ids = {r["node_id"] for r in rows}
                     self._cached_key = key
             except (OSError, sqlite3.Error):

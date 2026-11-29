@@ -161,13 +161,19 @@ def doctor():
         )
 
 
-from sleap_connect.protocol_v1.cli import add_folder as protocol_v1_add_folder  # noqa: E402
+from sleap_connect.protocol_v1.cli import (
+    add_folder as protocol_v1_add_folder,
+)  # noqa: E402
 from sleap_connect.protocol_v1.cli import clients as protocol_v1_clients  # noqa: E402
 from sleap_connect.protocol_v1.cli import folders as protocol_v1_folders  # noqa: E402
 from sleap_connect.protocol_v1.cli import pair as protocol_v1_pair  # noqa: E402
-from sleap_connect.protocol_v1.cli import remove_folder as protocol_v1_remove_folder  # noqa: E402
+from sleap_connect.protocol_v1.cli import (
+    remove_folder as protocol_v1_remove_folder,
+)  # noqa: E402
 from sleap_connect.protocol_v1.cli import serve as protocol_v1_serve  # noqa: E402
-from sleap_connect.protocol_v1.cli import shell_hook_group as protocol_v1_shell_hook  # noqa: E402
+from sleap_connect.protocol_v1.cli import (
+    shell_hook_group as protocol_v1_shell_hook,
+)  # noqa: E402
 from sleap_connect.protocol_v1.cli import status as protocol_v1_status  # noqa: E402
 from sleap_connect.protocol_v1.cli import stop_cmd as protocol_v1_stop  # noqa: E402
 from sleap_connect.protocol_v1.jobs_cli import jobs as protocol_v1_jobs  # noqa: E402

@@ -327,7 +327,11 @@ class TrackJobSpec:
 
     def __post_init__(self):
         """Migrate deprecated only_suggested_frames flag and validate field types."""
-        if not isinstance(self.data_path, str) or not self.data_path or "\x00" in self.data_path:
+        if (
+            not isinstance(self.data_path, str)
+            or not self.data_path
+            or "\x00" in self.data_path
+        ):
             raise ValueError("data_path must be a non-empty string")
         _check_str_list("model_paths", self.model_paths)
         _check_opt_str("output_path", self.output_path)
@@ -346,7 +350,9 @@ class TrackJobSpec:
         _check_bool("centroid_only", self.centroid_only)
         _check_opt_str("centroid_output", self.centroid_output)
         _check_opt_int("n_points", self.n_points, min_val=1)
-        _check_opt_float("max_edge_length_ratio", self.max_edge_length_ratio, min_val=0.0)
+        _check_opt_float(
+            "max_edge_length_ratio", self.max_edge_length_ratio, min_val=0.0
+        )
         _check_opt_float("dist_penalty_weight", self.dist_penalty_weight, min_val=0.0)
         _check_opt_float("min_line_scores", self.min_line_scores)
         _check_opt_str("device", self.device)
@@ -366,12 +372,32 @@ class TrackJobSpec:
         _check_opt_int("min_match_points", self.min_match_points, min_val=0)
         _check_opt_int("min_new_track_points", self.min_new_track_points, min_val=0)
         _check_opt_str("scoring_reduction", self.scoring_reduction)
-        _check_opt_int("tracking_target_instance_count", self.tracking_target_instance_count, min_val=1)
+        _check_opt_int(
+            "tracking_target_instance_count",
+            self.tracking_target_instance_count,
+            min_val=1,
+        )
         _check_bool("tracking_pre_cull_to_target", self.tracking_pre_cull_to_target)
-        _check_opt_float("tracking_pre_cull_iou_threshold", self.tracking_pre_cull_iou_threshold, min_val=0.0, max_val=1.0)
-        _check_opt_int("tracking_clean_instance_count", self.tracking_clean_instance_count, min_val=1)
-        _check_opt_float("tracking_clean_iou_threshold", self.tracking_clean_iou_threshold, min_val=0.0, max_val=1.0)
-        _check_opt_float("of_img_scale", self.of_img_scale, min_val=0.0, exclusive_min=True)
+        _check_opt_float(
+            "tracking_pre_cull_iou_threshold",
+            self.tracking_pre_cull_iou_threshold,
+            min_val=0.0,
+            max_val=1.0,
+        )
+        _check_opt_int(
+            "tracking_clean_instance_count",
+            self.tracking_clean_instance_count,
+            min_val=1,
+        )
+        _check_opt_float(
+            "tracking_clean_iou_threshold",
+            self.tracking_clean_iou_threshold,
+            min_val=0.0,
+            max_val=1.0,
+        )
+        _check_opt_float(
+            "of_img_scale", self.of_img_scale, min_val=0.0, exclusive_min=True
+        )
         _check_opt_int("of_window_size", self.of_window_size, min_val=1)
         _check_opt_int("of_max_levels", self.of_max_levels, min_val=0)
         _check_bool("use_kalman", self.use_kalman)
@@ -381,12 +407,32 @@ class TrackJobSpec:
         _check_opt_int("kf_reset_gap_size", self.kf_reset_gap_size, min_val=0)
         _check_bool("filter_overlapping", self.filter_overlapping)
         _check_opt_str("filter_overlapping_method", self.filter_overlapping_method)
-        _check_opt_float("filter_overlapping_threshold", self.filter_overlapping_threshold, min_val=0.0, max_val=1.0)
-        _check_opt_int("filter_min_visible_nodes", self.filter_min_visible_nodes, min_val=0)
-        _check_opt_float("filter_min_visible_node_fraction", self.filter_min_visible_node_fraction, min_val=0.0, max_val=1.0)
-        _check_opt_float("filter_min_mean_node_score", self.filter_min_mean_node_score, min_val=0.0)
-        _check_opt_float("filter_min_instance_score", self.filter_min_instance_score, min_val=0.0)
-        _check_opt_float("filter_min_centroid_distance", self.filter_min_centroid_distance, min_val=0.0)
+        _check_opt_float(
+            "filter_overlapping_threshold",
+            self.filter_overlapping_threshold,
+            min_val=0.0,
+            max_val=1.0,
+        )
+        _check_opt_int(
+            "filter_min_visible_nodes", self.filter_min_visible_nodes, min_val=0
+        )
+        _check_opt_float(
+            "filter_min_visible_node_fraction",
+            self.filter_min_visible_node_fraction,
+            min_val=0.0,
+            max_val=1.0,
+        )
+        _check_opt_float(
+            "filter_min_mean_node_score", self.filter_min_mean_node_score, min_val=0.0
+        )
+        _check_opt_float(
+            "filter_min_instance_score", self.filter_min_instance_score, min_val=0.0
+        )
+        _check_opt_float(
+            "filter_min_centroid_distance",
+            self.filter_min_centroid_distance,
+            min_val=0.0,
+        )
         _check_opt_str("ensure_channels", self.ensure_channels)
 
         # Backward-compat migration: only_suggested_frames=True -> frame_filter="suggested"

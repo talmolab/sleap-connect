@@ -62,9 +62,7 @@ DEFAULT_ALLOWED_LABELS_DOMAINS: tuple[str, ...] = (
 )
 
 # Headers allowed to survive cross-origin redirects (strict allowlist).
-_CROSS_ORIGIN_SAFE_HEADERS = frozenset(
-    {"accept", "if-none-match", "if-modified-since"}
-)
+_CROSS_ORIGIN_SAFE_HEADERS = frozenset({"accept", "if-none-match", "if-modified-since"})
 # Headers considered non-sensitive for cache sharing (anything else disables shared cache).
 _CACHE_SAFE_HEADERS = frozenset({"accept", "if-none-match", "if-modified-since"})
 
@@ -330,7 +328,9 @@ def _write_meta(meta_path: Path, meta: Dict[str, object]) -> None:
     atomic_write_secret(meta_path, json.dumps(meta, indent=2), mode=0o600)
 
 
-def _evict_cache_lru(cache_dir: Path, quota_bytes: int, preserve: Optional[Path] = None) -> None:
+def _evict_cache_lru(
+    cache_dir: Path, quota_bytes: int, preserve: Optional[Path] = None
+) -> None:
     """Evict oldest cached `.slp` files until `cache_dir` is within `quota_bytes`."""
     if quota_bytes <= 0 or not cache_dir.is_dir():
         return
@@ -439,16 +439,13 @@ async def fetch_labels_url(
             if isinstance(existing_meta.get("content_length"), int)
             else None
         )
-        cache_valid = (
-            cached_size > 0
-            and (cached_expected_size is None or cached_expected_size == cached_size)
+        cache_valid = cached_size > 0 and (
+            cached_expected_size is None or cached_expected_size == cached_size
         )
 
     owns_session = session is None
     if session is None:
-        resolver = _GlobalOnlyResolver(
-            allow_unsafe_localhost=_allow_unsafe_localhost
-        )
+        resolver = _GlobalOnlyResolver(allow_unsafe_localhost=_allow_unsafe_localhost)
         connector = aiohttp.TCPConnector(
             resolver=resolver,
             use_dns_cache=False,

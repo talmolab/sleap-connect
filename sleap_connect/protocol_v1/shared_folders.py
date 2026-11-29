@@ -213,8 +213,7 @@ class SharedFolderFileManager(FileManager):
     def mounts(self) -> list:  # type: ignore[override]
         """All active shared folders (persisted + session-only), read live."""
         return [
-            MountConfig(path=f.path, label=f.label)
-            for f in self.all_shared_folders()
+            MountConfig(path=f.path, label=f.label) for f in self.all_shared_folders()
         ]
 
     @mounts.setter

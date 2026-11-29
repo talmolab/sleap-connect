@@ -452,9 +452,7 @@ def _windows_job_processes(pid: int) -> list:
     return wrapper.children(recursive=True) or [wrapper]
 
 
-async def _escalate_to_sigkill(
-    pid: int, started_at: Optional[float] = None
-) -> None:
+async def _escalate_to_sigkill(pid: int, started_at: Optional[float] = None) -> None:
     await asyncio.sleep(_CANCEL_GRACE_SECS)
     try:
         if started_at is not None:

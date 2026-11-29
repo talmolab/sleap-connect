@@ -172,9 +172,14 @@ class TestSnapshotOutputDir:
         assert train_output_root(spec) == tmp_path.resolve()
 
     def test_snapshot_predictions_are_named_after_the_project(self):
-        assert predictions_path(
-            "/w/job-runs/j/labels.slp", NOW, output_dir="/s/out", name="mice"
-        ) == Path("/s/out/predictions/mice.261028_103000.predictions.slp")
+        assert (
+            predictions_path(
+                "/w/job-runs/j/labels.slp", NOW, output_dir="/s/out", name="mice"
+            )
+            == Path("/s/out").resolve()
+            / "predictions"
+            / "mice.261028_103000.predictions.slp"
+        )
 
 
 class TestRepointedCopy:

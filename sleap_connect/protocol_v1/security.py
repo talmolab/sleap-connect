@@ -42,9 +42,7 @@ DEFAULT_RELAYS: Tuple[str, ...] = (
 )
 
 # Default shared relay access token (overridable via `--relay-token` / env).
-DEFAULT_RELAY_TOKEN = (
-    "slp-relay-v1-a01c7dd95d5605c8e5e7c1e628e97337b106e824db61978b"
-)
+DEFAULT_RELAY_TOKEN = "slp-relay-v1-a01c7dd95d5605c8e5e7c1e628e97337b106e824db61978b"
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -289,7 +287,9 @@ def atomic_write_secret(
     ensure_dir_0700(target.parent)
     data = content.encode("utf-8") if isinstance(content, str) else content
 
-    tmp_path = target.parent / f".{target.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    tmp_path = (
+        target.parent / f".{target.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    )
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
     if hasattr(os, "O_BINARY"):
         flags |= os.O_BINARY

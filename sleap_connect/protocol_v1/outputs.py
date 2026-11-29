@@ -132,7 +132,9 @@ def predictions_path(
     if output_dir:
         out_root = Path(output_dir).expanduser().resolve()
         safe_fallback = sanitize_basename(data.name, fallback="predictions")
-        stem = sanitize_basename(name, fallback=safe_fallback) if name else safe_fallback
+        stem = (
+            sanitize_basename(name, fallback=safe_fallback) if name else safe_fallback
+        )
         pred_dir = out_root / "predictions"
         candidate = (pred_dir / f"{stem}.{timestamp(now)}.predictions.slp").resolve()
         try:

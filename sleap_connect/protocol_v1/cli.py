@@ -276,9 +276,7 @@ def _format_access_line(
     return f"Remote via {rhost} (E2E encrypted · paired devices only)"
 
 
-def _format_scope_short(
-    network_scope: str, relay_host: Optional[str] = None
-) -> str:
+def _format_scope_short(network_scope: str, relay_host: Optional[str] = None) -> str:
     if network_scope == "local":
         return "this machine only"
     if network_scope == "lan":
@@ -890,9 +888,7 @@ def serve(
                 _print_worker_status(data_dir_path, running, show_footer=False)
                 click.echo("")
                 click.echo(f"  Stop it:                  {prefix} stop{arg}")
-                click.echo(
-                    f"  Restart with new flags:   {prefix} serve --replace{arg}"
-                )
+                click.echo(f"  Restart with new flags:   {prefix} serve --replace{arg}")
                 click.echo(f"  Get a pairing code:       {prefix} pair{arg}")
                 return
 
@@ -935,9 +931,7 @@ def serve(
 
     if is_background and ready_file is None:
         sleap_nn_result = _start_sleap_nn_check()
-        share_args = [
-            f"{p}:{lbl}" if lbl else str(p) for p, lbl in session_specs
-        ]
+        share_args = [f"{p}:{lbl}" if lbl else str(p) for p, lbl in session_specs]
         child_argv = daemon.serve_argv(
             host=effective_host,
             port=port,
@@ -948,9 +942,7 @@ def serve(
             serve_folder=serve_folder_path,
             local_only=effective_local_only,
             network_scope=network_scope,
-            worker_name=(
-                effective_worker_name if (worker_name or ephemeral) else None
-            ),
+            worker_name=(effective_worker_name if (worker_name or ephemeral) else None),
             ephemeral=ephemeral,
             base_data_dir=trust_store_dir_path if ephemeral else None,
             session_folders=share_args,
@@ -1058,9 +1050,7 @@ def serve(
     # Immediate, clean Ctrl-C exit (no blocking sleep, always emits trailing newline).
     if interrupted and ready_file is None:
         live_jobs = (
-            _active_running_jobs_sync(data_dir_path)
-            if not cleanup_runtime_dir
-            else []
+            _active_running_jobs_sync(data_dir_path) if not cleanup_runtime_dir else []
         )
         if live_jobs:
             prefix = _cli_prefix()
@@ -1425,9 +1415,7 @@ def _print_sharing_rows(
     if not entries:
         click.echo(
             f"  {'Sharing:':<{label_width}} "
-            + click.style(
-                "None (paired devices cannot browse files)", fg="yellow"
-            )
+            + click.style("None (paired devices cannot browse files)", fg="yellow")
         )
         return
     click.echo(f"  {'Sharing:':<{label_width}} {entries[0]}")
@@ -1482,7 +1470,9 @@ def _daemonize(
     name_val = f"{display_name} ({fp})" if fp else display_name
     if ephemeral:
         name_val += " (ephemeral)"
-    effective_scope = info.get("network_scope") or details.get("network_scope") or network_scope
+    effective_scope = (
+        info.get("network_scope") or details.get("network_scope") or network_scope
+    )
     effective_port = details.get("port")
     effective_host = details.get("host") or DEFAULT_HOST
     rhost = details.get("relay_host")
@@ -1687,11 +1677,15 @@ async def _lifecycle_watchdog(
             and now_wall >= lifecycle.max_lifetime_at
         ):
             if is_foreground:
-                click.echo(f"[{time.strftime('%H:%M')}] Max lifetime reached; shutting down.")
+                click.echo(
+                    f"[{time.strftime('%H:%M')}] Max lifetime reached; shutting down."
+                )
             worker.shutdown_event.set()
             return
 
-        active_jobs = worker.job_methods.queue.running + worker.job_methods.queue.waiting
+        active_jobs = (
+            worker.job_methods.queue.running + worker.job_methods.queue.waiting
+        )
         active_clients = worker.server.active_clients_count
         if active_jobs > 0:
             saw_job = True
@@ -1831,7 +1825,9 @@ async def _serve_async(
         relay_urls=relay_urls or None,
         relay_token=relay_token,
         enable_metrics=enable_metrics,
-        iroh_online_timeout=IROH_ONLINE_TIMEOUT_SECS if network_scope == "remote" else None,
+        iroh_online_timeout=(
+            IROH_ONLINE_TIMEOUT_SECS if network_scope == "remote" else None
+        ),
         worker_name=worker_name,
         ephemeral=ephemeral,
         trust_store_dir=trust_store_dir,
@@ -1844,6 +1840,7 @@ async def _serve_async(
 
     # Live foreground connection activity stream.
     if is_foreground:
+
         def _on_auth(conn) -> None:
             agent = conn.peer_agent or {}
             name = agent.get("device_name") or (conn.peer_node_id or "")[:12]
@@ -2052,18 +2049,12 @@ def pair(addrs: tuple, ttl: int, data_dir: str, as_json: bool):
         click.echo(json.dumps(ticket.to_dict(), indent=2))
         click.echo("")
         if iroh_section is not None:
-            click.echo(
-                "This ticket includes iroh dial info from the running worker."
-            )
+            click.echo("This ticket includes iroh dial info from the running worker.")
             click.echo("")
-        click.echo(
-            textwrap.dedent(
-                f"""\
+        click.echo(textwrap.dedent(f"""\
                 Give this to the new client — it's single-use and expires in
                 {ttl} seconds.
-                """
-            )
-        )
+                """))
         return
 
     click.echo(click.style("Pairing code", bold=True))
@@ -2303,7 +2294,7 @@ def clients_remove(
         matches = _match_devices(devices, target)
         if not matches:
             raise click.ClickException(
-                f'No paired device matches "{target}". See \'sleap-connect clients\'.'
+                f"No paired device matches \"{target}\". See 'sleap-connect clients'."
             )
         if len(matches) > 1:
             listing = "\n".join(f"  {_describe(d)}" for d in matches)
@@ -2379,7 +2370,9 @@ def _doctor_running_line(data_dir: Path) -> str:
     port, blob_port = _local_ports(details)
     address = f"ws://{_url_host(details)}:{port}"
     scope = details.get("network_scope") or (
-        "local" if details.get("local_only") else ("remote" if details.get("iroh") else "local")
+        "local"
+        if details.get("local_only")
+        else ("remote" if details.get("iroh") else "local")
     )
     if scope == "local":
         return f"yes, {address} and blob port {blob_port}, local only (iroh off)"
@@ -2459,9 +2452,7 @@ def _print_worker_status(
     port = details.get("port")
     host = details.get("host") or DEFAULT_HOST
     rhost = details.get("relay_host")
-    click.echo(
-        f"  {'Access:':<{lw}} {_format_access_line(scope, port, rhost, host)}"
-    )
+    click.echo(f"  {'Access:':<{lw}} {_format_access_line(scope, port, rhost, host)}")
 
     policy = details.get("shutdown_policy")
     if policy:
@@ -2501,14 +2492,20 @@ def _print_worker_status(
 
 @click.command(name="status")
 @_DATA_DIR_OPTION
-@click.option("--force-stale", is_flag=True, help="Prune stale remote-host NFS pidfiles.")
+@click.option(
+    "--force-stale", is_flag=True, help="Prune stale remote-host NFS pidfiles."
+)
 def status(data_dir: Optional[str], force_stale: bool):
     """Show whether the worker is running, and what it's doing."""
     prefix = _cli_prefix()
     if data_dir is not None:
         path = _data_dir(data_dir)
         _print_running_banner(exclude_data_dir=path, force_stale=force_stale)
-        found = [(path, r)] if (r := daemon.read_running(path, force_stale=force_stale)) else []
+        found = (
+            [(path, r)]
+            if (r := daemon.read_running(path, force_stale=force_stale))
+            else []
+        )
     else:
         found = daemon.list_running(force_stale=force_stale)
         default = DEFAULT_DATA_DIR.expanduser()
@@ -2640,7 +2637,7 @@ def remove_folder(folder: str, data_dir: Optional[str]):
     removed = open_shared_folders(_data_dir(data_dir)).remove(folder)
     if removed is None:
         raise click.ClickException(
-            f'No shared folder matches "{folder}". See \'sleap-connect folders\'.'
+            f"No shared folder matches \"{folder}\". See 'sleap-connect folders'."
         )
     click.echo(f'Stopped sharing "{removed.label}" ({removed.path}).')
 

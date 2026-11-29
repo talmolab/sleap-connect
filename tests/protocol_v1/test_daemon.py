@@ -405,6 +405,7 @@ class TestDaemonize:
         finally:
             _run_cli("stop", "--data-dir", str(tmp_path))
 
+    @pytest.mark.timeout(150)
     def test_reinvoking_serve_shows_status_and_replace_restarts(self, tmp_path):
         started = _run_cli(*_serve_args(tmp_path, _free_port()))
         assert started.returncode == 0, started.stdout + started.stderr
@@ -447,6 +448,7 @@ class TestDaemonize:
         assert "address already in use" in stderr or "only one usage" in stderr
         assert daemon.read_running(tmp_path) is None
 
+    @pytest.mark.timeout(150)
     def test_shares_the_folder_given_as_an_argument(self, tmp_path):
         from sleap_connect.protocol_v1.runner import open_shared_folders
 

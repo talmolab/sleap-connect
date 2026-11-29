@@ -127,11 +127,7 @@ class AuthMethods:
         Accepted ONLY over loopback WebSocket — never over iroh or non-loopback.
         """
         self._rate_limiter.check()
-        if (
-            conn.transport_kind != "ws"
-            or not conn.is_loopback
-            or not self._admin_token
-        ):
+        if conn.transport_kind != "ws" or not conn.is_loopback or not self._admin_token:
             self._rate_limiter.record_failure()
             raise ProtocolError(
                 AUTH_UNTRUSTED,

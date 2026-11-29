@@ -259,7 +259,9 @@ class JobMethods:
     async def submit(self, params: dict, conn: Connection) -> dict:
         """Handle `jobs.submit` — validate the spec, YAML, URL, and paths, then queue."""
         if "spec" not in params or not isinstance(params["spec"], dict):
-            raise ProtocolError(JOB_SPEC_INVALID, "jobs.submit requires a 'spec' object")
+            raise ProtocolError(
+                JOB_SPEC_INVALID, "jobs.submit requires a 'spec' object"
+            )
         try:
             spec = parse_job_spec(json.dumps(params["spec"]))
         except Exception as e:
@@ -301,7 +303,8 @@ class JobMethods:
                             {
                                 **entry,
                                 "type": "track",
-                                "data_path": entry.get("data_path") or "placeholder.slp",
+                                "data_path": entry.get("data_path")
+                                or "placeholder.slp",
                                 "model_paths": entry.get("model_paths") or [],
                             }
                         )
@@ -1207,9 +1210,7 @@ class JobMethods:
                 return {}
             sha256, size = await hash_file(output_path)
             chunk_hashes = await compute_chunk_hashes(output_path)
-            await self.blob_index.register(
-                sha256, str(output_path), size, chunk_hashes
-            )
+            await self.blob_index.register(sha256, str(output_path), size, chunk_hashes)
             return {
                 "predictions": {
                     "sha256": sha256,

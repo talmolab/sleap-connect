@@ -329,12 +329,16 @@ class ProtocolV1Server:
         """Enforce strict Origin allowlist and connection cap before WS upgrade."""
         origin = request.headers.get("Origin")
         if not is_ws_origin_allowed(origin, allow_dev_origin=self._allow_dev_origin):
-            logging.warning("[server] Rejecting WebSocket from disallowed Origin: %r", origin)
+            logging.warning(
+                "[server] Rejecting WebSocket from disallowed Origin: %r", origin
+            )
             return connection.respond(
                 HTTPStatus.FORBIDDEN, "WebSocket Origin not allowed\n"
             )
         if len(self._active_connections) >= self._max_connections:
-            logging.warning("[server] Connection cap reached (%d)", self._max_connections)
+            logging.warning(
+                "[server] Connection cap reached (%d)", self._max_connections
+            )
             return connection.respond(
                 HTTPStatus.SERVICE_UNAVAILABLE, "Too many concurrent connections\n"
             )
@@ -374,7 +378,9 @@ class ProtocolV1Server:
             return
 
         if len(self._active_connections) >= self._max_connections:
-            logging.warning("[server] Rejecting iroh connection: max connections reached")
+            logging.warning(
+                "[server] Rejecting iroh connection: max connections reached"
+            )
             try:
                 iroh_conn.close(4008, b"too_many_connections")
             except Exception:
@@ -394,13 +400,13 @@ class ProtocolV1Server:
             return
 
         transport = IrohStreamTransport(
-            iroh_conn, bi, max_size=min(self._post_auth_max_size, PRE_AUTH_MAX_FRAME_BYTES)
+            iroh_conn,
+            bi,
+            max_size=min(self._post_auth_max_size, PRE_AUTH_MAX_FRAME_BYTES),
         )
         conn = Connection(transport, transport_kind="iroh", is_loopback=False)
 
-        blob_task = asyncio.create_task(
-            self._accept_iroh_blob_streams(iroh_conn, conn)
-        )
+        blob_task = asyncio.create_task(self._accept_iroh_blob_streams(iroh_conn, conn))
         try:
             await self._run_connection_obj(conn)
         finally:
@@ -472,9 +478,7 @@ class ProtocolV1Server:
 
             sha256 = parsed_open.get("sha256")
             if not isinstance(sha256, str) or not _SHA256_RE.match(sha256):
-                await write_frame(
-                    send, json.dumps({"ok": False, "error": "not_found"})
-                )
+                await write_frame(send, json.dumps({"ok": False, "error": "not_found"}))
                 return
 
             if not conn.authenticated or not self._still_allowed(conn):
@@ -489,24 +493,18 @@ class ProtocolV1Server:
                 else None
             )
             if record is None:
-                await write_frame(
-                    send, json.dumps({"ok": False, "error": "not_found"})
-                )
+                await write_frame(send, json.dumps({"ok": False, "error": "not_found"}))
                 return
 
             blob_path = Path(record.path)
             if self._path_policy is not None and not self._path_policy.allows(
                 blob_path
             ):
-                await write_frame(
-                    send, json.dumps({"ok": False, "error": "forbidden"})
-                )
+                await write_frame(send, json.dumps({"ok": False, "error": "forbidden"}))
                 return
 
             if not await asyncio.to_thread(blob_path.is_file):
-                await write_frame(
-                    send, json.dumps({"ok": False, "error": "not_found"})
-                )
+                await write_frame(send, json.dumps({"ok": False, "error": "not_found"}))
                 return
 
             await write_frame(
@@ -581,7 +579,9 @@ class ProtocolV1Server:
                 await write_frame(send, json.dumps({"ok": True, "size": len(chunk)}))
                 await send.write_all(chunk)
         except Exception:
-            logging.debug("[server] iroh blob stream terminated with error", exc_info=True)
+            logging.debug(
+                "[server] iroh blob stream terminated with error", exc_info=True
+            )
         finally:
             try:
                 await send.finish()
@@ -590,7 +590,9 @@ class ProtocolV1Server:
 
     async def _handle_ws_connection(self, ws: ServerConnection) -> None:
         remote_addr = ws.remote_address
-        remote_host = remote_addr[0] if isinstance(remote_addr, tuple) and remote_addr else ""
+        remote_host = (
+            remote_addr[0] if isinstance(remote_addr, tuple) and remote_addr else ""
+        )
         is_loopback = is_loopback_host(remote_host)
         conn = Connection(
             WsStreamTransport(ws), transport_kind="ws", is_loopback=is_loopback

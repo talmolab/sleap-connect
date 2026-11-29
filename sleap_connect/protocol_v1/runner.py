@@ -411,9 +411,7 @@ async def start_worker_server(
 
         async def _get_active_jobs():
             return [
-                r
-                for r in await store.list_jobs()
-                if r.state not in TERMINAL_STATES
+                r for r in await store.list_jobs() if r.state not in TERMINAL_STATES
             ]
 
         async def _on_shutdown_requested(cancel_jobs: bool) -> int:
@@ -477,7 +475,9 @@ async def start_worker_server(
             now = _time.time()
             if inv.expires_at < now:
                 raise ProtocolError(JOB_SPEC_INVALID, "Invite code has expired")
-            inv = dc_replace(inv, expires_at=min(inv.expires_at, now + MAX_TICKET_TTL_SECS))
+            inv = dc_replace(
+                inv, expires_at=min(inv.expires_at, now + MAX_TICKET_TTL_SECS)
+            )
 
             addrs_param = params.get("addrs") or []
             if not isinstance(addrs_param, list) or not all(
@@ -510,9 +510,7 @@ async def start_worker_server(
                     pending_pairings=pending_pairings,
                     worker_name=wname or worker_name,
                     ephemeral=ephemeral,
-                    iroh_section=snapshot_iroh_section(
-                        iroh_endpoint, identity.node_id
-                    ),
+                    iroh_section=snapshot_iroh_section(iroh_endpoint, identity.node_id),
                     addrs=addrs_param,
                     iroh_endpoint=iroh_endpoint,
                     app_direct_addrs=direct_param or (),

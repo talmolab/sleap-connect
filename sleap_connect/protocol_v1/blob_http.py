@@ -78,9 +78,7 @@ def _make_handler(
             if origin is not None:
                 self.send_header("Access-Control-Allow-Origin", origin)
                 self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
-                self.send_header(
-                    "Access-Control-Allow-Headers", "Authorization, Range"
-                )
+                self.send_header("Access-Control-Allow-Headers", "Authorization, Range")
                 self.send_header("Access-Control-Max-Age", "600")
                 self.send_header("Vary", "Origin")
             self.send_header("Content-Length", "0")

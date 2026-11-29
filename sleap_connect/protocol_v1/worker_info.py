@@ -184,9 +184,11 @@ class WorkerLifecycle:
             "idle_shutdown_at": self.idle_shutdown_at,
             "max_lifetime_at": self.max_lifetime_at,
             "network_scope": self.network_scope,
-            "relay_host": relay_host_override
-            if relay_host_override is not None
-            else self.relay_host,
+            "relay_host": (
+                relay_host_override
+                if relay_host_override is not None
+                else self.relay_host
+            ),
             "active_clients_count": active_clients_count,
             "remote_stop_allowed": self.is_remote_stop_allowed(
                 paired_devices_count, ephemeral=ephemeral
@@ -275,9 +277,7 @@ class WorkerInfoMethods:
         """Handle `worker.shutdown` RPC (gated by `remote_stop_allowed`)."""
         cancel_jobs = params.get("cancel_jobs", False)
         if not isinstance(cancel_jobs, bool):
-            raise ProtocolError(
-                JOB_SPEC_INVALID, "cancel_jobs must be a boolean"
-            )
+            raise ProtocolError(JOB_SPEC_INVALID, "cancel_jobs must be a boolean")
 
         if not conn.is_local_admin:
             allowed = self._lifecycle.is_remote_stop_allowed(

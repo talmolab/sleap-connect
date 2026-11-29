@@ -161,6 +161,9 @@ class TestIsTrustedCached:
         store = TrustStore(path)
         store.add_trusted("a")
         assert store.is_trusted_cached("a") is True
+        # Windows refuses to unlink a file held open by SQLite's cache connection;
+        # close() drops the handle while leaving _cached_ids populated.
+        store.close()
         path.unlink()
         assert store.is_trusted_cached("a") is False
 

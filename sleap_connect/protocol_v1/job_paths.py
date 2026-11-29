@@ -86,7 +86,9 @@ def _walk_yaml_validate(node: Any, path_prefix: str = "") -> None:
                     JOB_SPEC_INVALID,
                     "OmegaConf interpolation (${...}) is not permitted in training config keys",
                 )
-            _walk_yaml_validate(v, f"{path_prefix}.{key_str}" if path_prefix else key_str)
+            _walk_yaml_validate(
+                v, f"{path_prefix}.{key_str}" if path_prefix else key_str
+            )
     elif isinstance(node, list):
         for idx, item in enumerate(node):
             _walk_yaml_validate(item, f"{path_prefix}[{idx}]")
