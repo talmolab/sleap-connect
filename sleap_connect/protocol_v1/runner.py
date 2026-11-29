@@ -436,6 +436,99 @@ async def start_worker_server(
             get_active_jobs=_get_active_jobs,
         )
 
+        async def _admin_claim_invite(params: dict, conn) -> dict:
+            """Loopback-admin-only RPC to claim a `sleap2` invite via this daemon's live iroh endpoint."""
+            from dataclasses import replace as dc_replace
+            import time as _time
+
+            from sleap_connect.protocol_v1.errors import (
+                AUTH_FORBIDDEN,
+                JOB_SPEC_INVALID,
+                ProtocolError,
+            )
+            from sleap_connect.protocol_v1.pair_code import (
+                PairCodeError,
+                decode_pair_invite,
+            )
+            from sleap_connect.protocol_v1.pair_invite import (
+                DEFAULT_INVITE_TIMEOUT_SECS,
+                PairInviteError,
+                claim_invite_over_iroh,
+            )
+            from sleap_connect.protocol_v1.pairing import MAX_TICKET_TTL_SECS
+
+            if not getattr(conn, "is_local_admin", False):
+                raise ProtocolError(
+                    AUTH_FORBIDDEN,
+                    "admin.claim_invite is only available via local admin authentication",
+                )
+            if iroh_endpoint is None:
+                raise ProtocolError(
+                    AUTH_FORBIDDEN,
+                    "Worker is running in local-only mode (iroh is disabled).",
+                )
+            code = params.get("code")
+            if not isinstance(code, str) or not code:
+                raise ProtocolError(JOB_SPEC_INVALID, "Missing invite 'code'")
+            try:
+                inv = decode_pair_invite(code)
+            except PairCodeError as e:
+                raise ProtocolError(JOB_SPEC_INVALID, str(e)) from None
+            now = _time.time()
+            if inv.expires_at < now:
+                raise ProtocolError(JOB_SPEC_INVALID, "Invite code has expired")
+            inv = dc_replace(inv, expires_at=min(inv.expires_at, now + MAX_TICKET_TTL_SECS))
+
+            addrs_param = params.get("addrs") or []
+            if not isinstance(addrs_param, list) or not all(
+                isinstance(a, str) for a in addrs_param
+            ):
+                raise ProtocolError(JOB_SPEC_INVALID, "addrs must be a list of strings")
+            direct_param = params.get("app_direct_addrs")
+            if direct_param is not None and (
+                not isinstance(direct_param, list)
+                or not all(isinstance(a, str) for a in direct_param)
+            ):
+                raise ProtocolError(
+                    JOB_SPEC_INVALID, "app_direct_addrs must be a list of strings"
+                )
+            wname = params.get("worker_name")
+            if wname is not None and not isinstance(wname, str):
+                raise ProtocolError(JOB_SPEC_INVALID, "worker_name must be a string")
+            timeout_val = params.get("timeout", DEFAULT_INVITE_TIMEOUT_SECS)
+            if isinstance(timeout_val, bool) or not isinstance(
+                timeout_val, (int, float)
+            ):
+                raise ProtocolError(JOB_SPEC_INVALID, "timeout must be a number")
+            timeout_clamped = max(1.0, min(float(timeout_val), 120.0))
+
+            try:
+                paired = await claim_invite_over_iroh(
+                    inv,
+                    identity,
+                    trust_store,
+                    pending_pairings=pending_pairings,
+                    worker_name=wname or worker_name,
+                    ephemeral=ephemeral,
+                    iroh_section=snapshot_iroh_section(
+                        iroh_endpoint, identity.node_id
+                    ),
+                    addrs=addrs_param,
+                    iroh_endpoint=iroh_endpoint,
+                    app_direct_addrs=direct_param,
+                    relay_token=relay_token,
+                    timeout=timeout_clamped,
+                )
+            except PairInviteError as e:
+                raise ProtocolError("auth.pairing_failed", str(e)) from None
+            return {
+                "node_id": paired.node_id,
+                "device_name": paired.device_name,
+                "platform": paired.platform,
+            }
+
+        server.register("admin.claim_invite", _admin_claim_invite)
+
         ws_server = await server.serve(host, port)
 
     except BaseException:

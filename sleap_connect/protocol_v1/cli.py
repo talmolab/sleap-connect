@@ -1195,26 +1195,60 @@ async def _complete_pair_invite_async(
     if invite.has_iroh and not local_only:
         identity = WorkerIdentity(identity_path(data_dir))
         trust_store = open_trust_store(trust_store_dir)
-        iroh_section = (
-            snapshot_iroh_section(iroh_endpoint, identity.node_id)
-            if iroh_endpoint is not None
-            else read_iroh_live(iroh_live_path(data_dir), identity.node_id)
-        )
         addrs = list(_local_only_addrs(data_dir))
         click.echo("Connecting to SLEAP to complete pairing...")
         try:
-            client = await claim_invite_over_iroh(
-                invite,
-                identity,
-                trust_store,
-                pending_pairings=pending,
-                worker_name=worker_name,
-                ephemeral=ephemeral,
-                iroh_section=iroh_section,
-                addrs=addrs,
-                iroh_endpoint=iroh_endpoint,
-                relay_token=relay_token,
-            )
+            if iroh_endpoint is None and daemon.read_running(data_dir) is not None:
+                # Route through the running daemon's live iroh endpoint over
+                # loopback `auth.local` so we never open a duplicate EndpointId
+                # on the relay and `conn.remote_id() == worker_node_id` holds.
+                from sleap_connect.protocol_v1.jobs_cli import _call_worker
+                from sleap_connect.protocol_v1.pair_code import encode_pair_invite
+                from sleap_connect.protocol_v1.pair_invite import PairedClient
+
+                replies = await _call_worker(
+                    data_dir,
+                    [
+                        (
+                            "admin.claim_invite",
+                            {
+                                "code": encode_pair_invite(invite),
+                                "addrs": addrs,
+                                "worker_name": worker_name,
+                            },
+                        )
+                    ],
+                    timeout=65.0,
+                )
+                reply = replies[0]
+                if reply.error:
+                    raise PairInviteError(
+                        reply.error.get("msg") or "Daemon failed to claim invite"
+                    )
+                res = reply.result or {}
+                client = PairedClient(
+                    node_id=str(res.get("node_id") or ""),
+                    device_name=res.get("device_name"),
+                    platform=res.get("platform"),
+                )
+            else:
+                iroh_section = (
+                    snapshot_iroh_section(iroh_endpoint, identity.node_id)
+                    if iroh_endpoint is not None
+                    else read_iroh_live(iroh_live_path(data_dir), identity.node_id)
+                )
+                client = await claim_invite_over_iroh(
+                    invite,
+                    identity,
+                    trust_store,
+                    pending_pairings=pending,
+                    worker_name=worker_name,
+                    ephemeral=ephemeral,
+                    iroh_section=iroh_section,
+                    addrs=addrs,
+                    iroh_endpoint=iroh_endpoint,
+                    relay_token=relay_token,
+                )
             label = f'"{client.device_name}"' if client.device_name else "SLEAP"
             click.echo("")
             click.echo(
@@ -1225,7 +1259,7 @@ async def _complete_pair_invite_async(
                 )
             )
             return True
-        except PairInviteError as e:
+        except (PairInviteError, click.ClickException) as e:
             # Clean up pending secret on iroh failure if not waiting on local WS (H3).
             if not invite.has_local_ws:
                 pending.remove(invite.secret)

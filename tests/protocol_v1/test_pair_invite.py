@@ -62,6 +62,7 @@ async def _spawn_fake_app_listener(
             return
         accepting = await incoming.accept()
         conn = await accepting.connect()
+        captured["remote_node_id"] = _b64url_encode(conn.remote_id().to_bytes())
         bi = await conn.accept_bi()
         send, recv = bi.send(), bi.recv()
         raw = await read_frame(recv)
@@ -194,6 +195,7 @@ class TestIrohPairInviteHandshake:
         assert trust_store.is_trusted(client_node_id) is True
         assert pending.is_pending(secret) is False
         assert captured["worker_sig_valid"] is True
+        assert captured["remote_node_id"] == identity.node_id
         assert captured["offer"]["v"] == 2
         assert captured["offer"]["worker_name"] == "gpu-node-1 (SLURM 42)"
         assert captured["offer"]["ephemeral"] is True

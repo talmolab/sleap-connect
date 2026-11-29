@@ -1200,3 +1200,80 @@ class TestA3LifecycleAndShutdown:
             daemon.spawn_daemon(["serve"], tmp_path, ready_timeout=0.1)
         assert "SLEAP_CONNECT_PAIR" not in captured_env
         assert "terminate" in killed
+
+    async def test_admin_claim_invite_uses_live_endpoint_and_blocks_non_admin(
+        self, tmp_path
+    ):
+        """`admin.claim_invite` requires loopback `auth.local` and dials over the daemon's own live iroh endpoint."""
+        from sleap_connect.protocol_v1.pair_code import _b64url_encode
+        from sleap_connect.protocol_v1.runner import admin_token_path
+        from .test_pair_invite import _spawn_fake_app_listener
+
+        assert MAX_IROH_BLOB_READ_BYTES == 16 * 1024 * 1024
+
+        worker = await start_worker_server(
+            host="127.0.0.1",
+            port=0,
+            data_dir=tmp_path,
+            network_scope="lan",
+            iroh_preset=iroh.preset_minimal(),
+        )
+        secret = _b64url_encode(b"fedcba9876543210")
+        app_ep, app_id, direct_addrs, client_node_id, captured, task = (
+            await _spawn_fake_app_listener(secret)
+        )
+        try:
+            ws_port = worker.ws_server.sockets[0].getsockname()[1]
+            invite_code = encode_pair_invite(
+                PairInvite(
+                    secret=secret,
+                    expires_at=time.time() + 600,
+                    app_iroh_id=app_id,
+                    relay_url=None,
+                    ws_port=None,
+                )
+            )
+
+            # 1. Normal paired client MUST be refused (`AUTH_FORBIDDEN`).
+            priv, peer_id = _gen_client()
+            worker.trust_store.add_trusted(peer_id)
+            ws_user, hello_u = await _ws_hello(ws_port, peer_id)
+            sig = sign_nonce(priv, client_auth_payload(hello_u.nonce))
+            assert (await _ws_call(ws_user, 1, "auth.prove", {"sig": sig})).result == {}
+            denied = await _ws_call(
+                ws_user,
+                2,
+                "admin.claim_invite",
+                {"code": invite_code, "app_direct_addrs": direct_addrs},
+            )
+            assert denied.error is not None
+            assert denied.error["code"] == AUTH_FORBIDDEN
+            await ws_user.close()
+
+            # 2. Loopback local admin (`auth.local`) succeeds using daemon's live iroh endpoint.
+            token = admin_token_path(tmp_path).read_text(encoding="utf-8").strip()
+            ws_adm, _hello_a = await _ws_hello(ws_port, worker.identity.node_id)
+            assert (await _ws_call(ws_adm, 1, "auth.local", {"token": token})).result == {}
+            ok = await _ws_call(
+                ws_adm,
+                2,
+                "admin.claim_invite",
+                {
+                    "code": invite_code,
+                    "app_direct_addrs": direct_addrs,
+                    "worker_name": "gpu-daemon",
+                    "timeout": 10.0,
+                },
+            )
+            await asyncio.wait_for(task, timeout=5.0)
+            await ws_adm.close()
+
+            assert ok.error is None
+            assert ok.result["node_id"] == client_node_id
+            assert worker.trust_store.is_trusted(client_node_id) is True
+            # Peer QUIC identity matches worker_node_id byte-for-byte!
+            assert captured["remote_node_id"] == worker.identity.node_id
+            assert captured["worker_sig_valid"] is True
+        finally:
+            await app_ep.close()
+            await worker.close()

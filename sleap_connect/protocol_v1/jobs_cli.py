@@ -631,7 +631,12 @@ def _worker_address(data_dir: Path) -> str:
     return f"ws://{host}:{details.get('port') or DEFAULT_PORT}"
 
 
-async def _call_worker(data_dir: Path, calls: List[Tuple[str, dict]]) -> list:
+async def _call_worker(
+    data_dir: Path,
+    calls: List[Tuple[str, dict]],
+    *,
+    timeout: float = WORKER_TIMEOUT_SECS,
+) -> list:
     """Make each (method, params) call on the running worker, in order, over
     one loopback connection authenticated with the worker's `0o600` admin token.
     """
@@ -729,10 +734,10 @@ async def _call_worker(data_dir: Path, calls: List[Tuple[str, dict]]) -> list:
             await ws.close()
 
     try:
-        return await asyncio.wait_for(run(), WORKER_TIMEOUT_SECS)
+        return await asyncio.wait_for(run(), timeout)
     except asyncio.TimeoutError:
         raise click.ClickException(
-            f"The worker at {address} didn't answer within {WORKER_TIMEOUT_SECS:.0f}s."
+            f"The worker at {address} didn't answer within {timeout:.0f}s."
         ) from None
 
 

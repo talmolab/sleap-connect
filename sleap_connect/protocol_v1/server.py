@@ -67,8 +67,8 @@ DEFAULT_WS_MAX_SIZE = 256 * 1024 * 1024  # 256 MiB
 # Pre-auth frame cap (limits memory DoS prior to authentication).
 PRE_AUTH_MAX_FRAME_BYTES = 64 * 1024  # 64 KiB
 
-# Max bytes served per iroh blob range-read request (4 MiB).
-MAX_IROH_BLOB_READ_BYTES = 4 * 1024 * 1024
+# Max bytes served per iroh blob range-read request (16 MiB, matching sleap-app).
+MAX_IROH_BLOB_READ_BYTES = 16 * 1024 * 1024
 
 DEFAULT_HELLO_TIMEOUT_SECS = 10.0
 DEFAULT_MAX_CONNECTIONS = 64

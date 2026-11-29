@@ -152,7 +152,11 @@ async def claim_invite_over_iroh(
                 relay_mode = iroh.RelayMode.disabled()
 
             ep = await iroh.Endpoint.bind(
-                iroh.EndpointOptions(preset=preset, relay_mode=relay_mode)
+                iroh.EndpointOptions(
+                    preset=preset,
+                    secret_key=identity.iroh_secret_key_bytes,
+                    relay_mode=relay_mode,
+                )
             )
             if validated_relay_url and not app_direct_addrs:
                 try:
