@@ -2,11 +2,9 @@
 
 Reads (`jobs`, `jobs queue`, `jobs show`, `jobs logs`) go straight to the
 job store (`jobs.sqlite`) and the per-job log files under --data-dir, so
-they work whether or not the worker is running. `jobs stop` and `jobs
-cancel` need the running worker (it owns the job processes and the queue):
-they connect to it as a local client, authenticating with the worker's
-own identity key, which the worker trusts without pairing (see
-`AuthMethods._is_self`).
+they work whether or not the worker is running. `jobs stop` and `jobs cancel` need the running worker (it owns the job processes
+and the queue): they connect to it over loopback and authenticate with the
+per-boot `0o600` local admin token via `auth.local`.
 """
 
 import asyncio
@@ -635,16 +633,42 @@ def _worker_address(data_dir: Path) -> str:
 
 async def _call_worker(data_dir: Path, calls: List[Tuple[str, dict]]) -> list:
     """Make each (method, params) call on the running worker, in order, over
-    one connection. Returns each call's `Res`.
+    one loopback connection authenticated with the worker's `0o600` admin token.
     """
     import websockets
 
-    from sleap_connect.protocol_v1.envelope import Hello, Req, Res, parse_envelope
+    from sleap_connect.auth.keypair import (
+        public_key_from_b64,
+        verify_signature,
+        worker_hello_payload,
+    )
+    from sleap_connect.protocol_v1.envelope import (
+        Hello,
+        PROTO_MAX,
+        PROTO_MIN,
+        Req,
+        Res,
+        parse_envelope,
+    )
     from sleap_connect.protocol_v1.identity import WorkerIdentity
-    from sleap_connect.protocol_v1.runner import worker_version
+    from sleap_connect.protocol_v1.runner import admin_token_path, worker_version
 
-    identity = WorkerIdentity(identity_path(data_dir))
     address = _worker_address(data_dir)
+    identity = WorkerIdentity(identity_path(data_dir))
+    token_file = admin_token_path(data_dir)
+    try:
+        admin_token = token_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        raise click.ClickException(
+            f"Couldn't read local admin token at {token_file}. "
+            "Restart the worker with 'sleap-connect stop' and 'sleap-connect serve'."
+        ) from None
+    if not admin_token:
+        raise click.ClickException(
+            f"Local admin token at {token_file} is empty. "
+            "Restart the worker with 'sleap-connect stop' and 'sleap-connect serve'."
+        )
+
     next_id = 0
 
     async def call(ws, method: str, params: dict) -> Res:
@@ -664,16 +688,17 @@ async def _call_worker(data_dir: Path, calls: List[Tuple[str, dict]]) -> list:
                 f"Couldn't reach the worker at {address}: {e}"
             ) from None
         try:
+            client_nonce = secrets.token_urlsafe(16)
             await ws.send(
                 Hello(
-                    proto={"min": 1, "max": 1},
+                    proto={"min": PROTO_MIN, "max": PROTO_MAX},
                     agent={
                         "name": "sleap-connect-cli",
                         "version": worker_version(),
                         "platform": sys.platform,
                     },
                     node_id=identity.node_id,
-                    nonce=secrets.token_urlsafe(16),
+                    nonce=client_nonce,
                 ).to_json()
             )
             server_hello = parse_envelope(await ws.recv())
@@ -683,14 +708,20 @@ async def _call_worker(data_dir: Path, calls: List[Tuple[str, dict]]) -> list:
                 raise click.ClickException(
                     f"{address} is a different worker than the one in {data_dir}."
                 )
-            proved = await call(
-                ws, "auth.prove", {"sig": identity.sign(server_hello.nonce)}
-            )
+            if not server_hello.proof or not verify_signature(
+                public_key_from_b64(identity.node_id),
+                worker_hello_payload(client_nonce),
+                server_hello.proof,
+            ):
+                raise click.ClickException(
+                    f"{address} failed worker identity verification."
+                )
+            proved = await call(ws, "auth.local", {"token": admin_token})
             if proved.error:
                 raise click.ClickException(
                     "The worker refused this command "
                     f"({proved.error.get('msg')}). If it's an older version, "
-                    "restart it: 'sleap-connect serve --stop', then "
+                    "restart it: 'sleap-connect stop', then "
                     "'sleap-connect serve'."
                 )
             return [await call(ws, method, params) for method, params in calls]

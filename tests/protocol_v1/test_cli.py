@@ -71,8 +71,7 @@ class TestPairCommand:
         result = CliRunner().invoke(pair, ["--data-dir", str(tmp_path)])
 
         text = " ".join(result.output.split())
-        assert "started with --no-iroh" in text
-        assert "--addr ws://" in text
+        assert "--lan" in text and "--remote" in text
 
     def test_prints_a_one_line_pairing_code_by_default(self, tmp_path):
         runner = CliRunner()
@@ -224,7 +223,7 @@ class TestStatusCommand:
         assert "1 (lab-imac)" in result.output
         assert "0 running, 1 queued" in result.output
         assert "serve.log" in result.output
-        assert "serve --stop --data-dir " in result.output
+        assert "stop --data-dir " in result.output
         assert str(tmp_path) in result.output
 
     def test_finds_workers_through_the_registry(self, tmp_path):
@@ -355,7 +354,8 @@ class TestClientsRemove:
 
 class TestLocalOnly:
     """`serve --local-only`: nothing listens on the network, and `pair`,
-    `status` and `doctor` say so (talmolab/sleap-connect#122, item 5)."""
+    `status` and `doctor` say so (talmolab/sleap-connect#122, item 5).
+    """
 
     def _running_local_only(self, tmp_path, **details):
         from sleap_connect.protocol_v1 import daemon
@@ -374,23 +374,41 @@ class TestLocalOnly:
             },
         )
 
-    # The bind address and iroh setting each combination of options gives.
-    def test_resolve_binding(self):
+    def test_resolve_network_scope(self):
         import click
         import pytest
 
-        from sleap_connect.protocol_v1.cli import _resolve_binding
+        from sleap_connect.protocol_v1.cli import _resolve_network_scope
 
-        assert _resolve_binding(None, None, False) == ("0.0.0.0", True)
-        assert _resolve_binding("10.0.0.5", False, False) == ("10.0.0.5", False)
-        assert _resolve_binding(None, None, True) == ("127.0.0.1", False)
-        assert _resolve_binding(None, False, True) == ("127.0.0.1", False)
-        assert _resolve_binding("::1", None, True) == ("::1", False)
-        assert _resolve_binding("localhost", None, True) == ("localhost", False)
-        with pytest.raises(click.UsageError, match="--host 0.0.0.0"):
-            _resolve_binding("0.0.0.0", None, True)
+        # Default: local-only on 127.0.0.1
+        assert _resolve_network_scope(
+            host=None, local_only=False, lan=False, remote=False, iroh=None
+        ) == ("127.0.0.1", "local")
+        assert _resolve_network_scope(
+            host=None, local_only=True, lan=False, remote=False, iroh=None
+        ) == ("127.0.0.1", "local")
+        assert _resolve_network_scope(
+            host="::1", local_only=True, lan=False, remote=False, iroh=None
+        ) == ("::1", "local")
+        assert _resolve_network_scope(
+            host="localhost", local_only=False, lan=True, remote=False, iroh=None
+        ) == ("localhost", "lan")
+        assert _resolve_network_scope(
+            host=None, local_only=False, lan=False, remote=True, iroh=None
+        ) == ("127.0.0.1", "remote")
+        # Non-loopback host is ALWAYS refused (H6).
+        with pytest.raises(click.UsageError, match="loopback"):
+            _resolve_network_scope(
+                host="0.0.0.0", local_only=False, lan=False, remote=False, iroh=None
+            )
         with pytest.raises(click.UsageError, match="turns iroh off"):
-            _resolve_binding(None, True, True)
+            _resolve_network_scope(
+                host=None, local_only=True, lan=False, remote=False, iroh=True
+            )
+        with pytest.raises(click.UsageError, match="at most one"):
+            _resolve_network_scope(
+                host=None, local_only=True, lan=True, remote=False, iroh=None
+            )
 
     # The pairing code must point at the loopback address a tunnel forwards.
     def test_pair_code_carries_the_loopback_address(self, tmp_path):
@@ -443,8 +461,8 @@ class TestLocalOnly:
             daemon.release_pidfile(tmp_path)
 
         assert result.exit_code == 0, result.output
-        assert "ws://127.0.0.1:9700 (this machine only: --local-only)" in result.output
-        assert "iroh" not in result.output
+        assert "ws://127.0.0.1:9700 (local only" in result.output
+        assert "iroh off" in result.output
 
     # `doctor` reports who can reach the running worker.
     def test_doctor_says_this_machine_only(self, tmp_path, capsys):
@@ -458,16 +476,21 @@ class TestLocalOnly:
 
         out = " ".join(capsys.readouterr().out.split())
         assert (
-            "Running: yes, ws://127.0.0.1:9700 and blob port 9800, this machine "
-            "only (--local-only; iroh off)"
+            "Running: yes, ws://127.0.0.1:9700 and blob port 9800, local only (iroh off)"
         ) in out
 
-    # Without --local-only, doctor says the worker is on the network.
+    # Remote iroh worker reports its relay scope cleanly.
     def test_doctor_reports_a_network_worker(self, tmp_path, capsys):
         from sleap_connect.protocol_v1 import daemon
 
         daemon.acquire_pidfile(
-            tmp_path, {"host": "0.0.0.0", "port": 9631, "iroh": True}
+            tmp_path,
+            {
+                "host": "127.0.0.1",
+                "port": 9631,
+                "iroh": True,
+                "network_scope": "remote",
+            },
         )
         try:
             print_doctor_section(data_dir=tmp_path)
@@ -476,7 +499,7 @@ class TestLocalOnly:
 
         out = capsys.readouterr().out
         assert (
-            "Running: yes, ws://0.0.0.0:9631, reachable over your network and iroh"
+            "Running: yes, ws://127.0.0.1:9631, remote via iroh (relay: relay.sleap.ai)"
             in out
         )
 

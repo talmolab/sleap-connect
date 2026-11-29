@@ -179,7 +179,8 @@ class TestSnapshotOutputDir:
 
 class TestRepointedCopy:
     """An upload that names its original file on the worker (the Connect
-    window re-pointing videos) keeps outputs next to that file."""
+    window re-pointing videos) keeps outputs next to that file.
+    """
 
     def test_uses_the_original_files_folder(self, tmp_path):
         spec = Train(labels_content="AAAA")

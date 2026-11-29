@@ -1,30 +1,12 @@
-"""File transfer and storage management for worker nodes.
+"""Filesystem browsing and path resolution for worker nodes."""
 
-This module handles file transfer via RTC data channels, file compression,
-and filesystem browsing for sleap-connect workers.
-"""
-
-import asyncio
 import base64
 import fnmatch
-import hashlib
 import logging
 import os
-import shutil
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
-
-from aiortc import RTCDataChannel
-
-from sleap_connect.protocol import (
-    MSG_FILE_UPLOAD_CACHE_HIT,
-    MSG_FILE_UPLOAD_COMPLETE,
-    MSG_FILE_UPLOAD_ERROR,
-    MSG_FILE_UPLOAD_PROGRESS,
-    MSG_FILE_UPLOAD_READY,
-    MSG_SEPARATOR,
-)
+from typing import List, Optional
 
 # Import sleap_io for SLP file operations (lazy import to avoid startup cost)
 try:
@@ -39,16 +21,9 @@ except ImportError:
 
 
 class FileManager:
-    """Manages file transfer, compression, and filesystem browsing for worker nodes.
-
-    This class handles file transfer via RTC data channels, compression of
-    training results, and browsing of configured mount points.
+    """Manages filesystem browsing and path resolution for worker nodes.
 
     Attributes:
-        chunk_size: Size of chunks for file transfer (default 32KB).
-        zipped_file: Path to most recently created zip file.
-        save_dir: Local directory for saving files.
-        output_dir: Output directory for job results.
         mounts: List of MountConfig objects for filesystem browsing.
         working_dir: Worker's current working directory.
     """
@@ -73,288 +48,13 @@ class FileManager:
         """Initialize file manager.
 
         Args:
-            chunk_size: Size of chunks for file transfer (default 32KB).
+            chunk_size: Retained for backward-compatible signature.
             mounts: List of MountConfig objects for filesystem browsing.
             working_dir: Worker's current working directory.
         """
         self.chunk_size = chunk_size
-        self.save_dir = "."
-        self.zipped_file = ""
-        self.output_dir = ""
         self.mounts: list = mounts or []
         self.working_dir: str = working_dir
-
-        # Client-to-worker upload state
-        # Maps sha256 hex → absolute path for files received this session.
-        self._upload_cache: Dict[str, str] = {}
-        # Holds state for an in-progress upload (one at a time).
-        self._upload_session: Optional[dict] = None
-
-    async def send_file(
-        self, channel: RTCDataChannel, file_path: str, output_dir: str = ""
-    ):
-        """Send a file to client via RTC data channel.
-
-        Args:
-            channel: RTC data channel for sending file.
-            file_path: Path to file to send.
-            output_dir: Output directory hint for client (where to save file).
-        """
-        if channel.readyState != "open":
-            logging.error(f"Data channel not open: {channel.readyState}")
-            return
-
-        file_name = os.path.basename(file_path)
-        file_size = os.path.getsize(file_path)
-
-        # Send file metadata
-        output_hint = output_dir or self.output_dir
-        channel.send(f"FILE_META::{file_name}:{file_size}:{output_hint}")
-        logging.info(f"Sending file: {file_name} ({file_size} bytes)")
-
-        # Send file in chunks
-        with open(file_path, "rb") as file:
-            bytes_sent = 0
-            while chunk := file.read(self.chunk_size):
-                # Flow control: wait if buffer is too full
-                while (
-                    channel.bufferedAmount is not None
-                    and channel.bufferedAmount > 16 * 1024 * 1024
-                ):
-                    await asyncio.sleep(0.1)
-
-                channel.send(chunk)
-                bytes_sent += len(chunk)
-
-        # Signal end of file
-        channel.send("END_OF_FILE")
-        logging.info("File sent successfully")
-
-    async def zip_results(self, file_name: str, dir_path: Optional[str] = None):
-        """Zip directory contents into archive.
-
-        Args:
-            file_name: Name of the zip file to create (without .zip extension).
-            dir_path: Path to directory to zip.
-
-        Returns:
-            Path to created zip file, or None if failed.
-        """
-        logging.info("Zipping results...")
-        if not dir_path or not Path(dir_path).exists():
-            logging.error(f"Directory does not exist: {dir_path}")
-            return None
-
-        try:
-            shutil.make_archive(file_name, "zip", dir_path)
-            self.zipped_file = f"{file_name}.zip"
-            logging.info(f"Results zipped to {self.zipped_file}")
-            return self.zipped_file
-        except Exception as e:
-            logging.error(f"Error zipping results: {e}")
-            return None
-
-    async def unzip_results(self, file_path: str):
-        """Unzip archive to save directory.
-
-        Args:
-            file_path: Path to zip file to extract.
-
-        Returns:
-            Path to extracted directory, or None if failed.
-        """
-        logging.info("Unzipping results...")
-        if not Path(file_path).exists():
-            logging.error(f"File does not exist: {file_path}")
-            return None
-
-        try:
-            shutil.unpack_archive(file_path, self.save_dir)
-            logging.info(f"Results unzipped from {file_path} to {self.save_dir}")
-
-            # Calculate unzipped directory path
-            original_name = Path(file_path).stem  # Remove .zip extension
-            unzipped_dir = f"{self.save_dir}/{original_name}"
-            logging.info(f"Unzipped contents to {unzipped_dir}")
-            return unzipped_dir
-        except Exception as e:
-            logging.error(f"Error unzipping results: {e}")
-            return None
-
-    # =========================================================================
-    # Client-to-Worker Upload Methods
-    # =========================================================================
-
-    def check_upload_cache(self, sha256: str, filename: str) -> Optional[str]:
-        """Check whether a previously-uploaded file is still on disk.
-
-        Args:
-            sha256: SHA-256 hex digest of the file to look up.
-            filename: Filename (unused; reserved for future logging/hints).
-
-        Returns:
-            Absolute path string if a matching cached file exists on disk,
-            or None if no cache entry exists or the cached file was deleted.
-        """
-        cached = self._upload_cache.get(sha256)
-        if cached and Path(cached).exists():
-            return cached
-        # Remove stale entry so subsequent uploads repopulate it.
-        if sha256 in self._upload_cache:
-            del self._upload_cache[sha256]
-        return None
-
-    async def start_upload_session(
-        self,
-        channel: RTCDataChannel,
-        filename: str,
-        total_bytes: int,
-        dest_dir: str,
-        create_subdir: str,
-    ) -> None:
-        """Validate destination, open write handle, and signal readiness.
-
-        Sends FILE_UPLOAD_READY on success or FILE_UPLOAD_ERROR on failure.
-
-        Args:
-            channel: RTC data channel to send responses on.
-            filename: Base filename of the incoming file.
-            total_bytes: Expected total file size in bytes.
-            dest_dir: Absolute destination directory path on the worker.
-            create_subdir: "1" to create a sleap_connect_downloads/ subfolder,
-                "0" to write directly into dest_dir.
-        """
-        dest_path = Path(dest_dir)
-
-        # Security: destination must resolve within a configured mount.
-        if not self._is_path_allowed(dest_path):
-            channel.send(
-                f"{MSG_FILE_UPLOAD_ERROR}{MSG_SEPARATOR}"
-                "Destination outside configured mounts"
-            )
-            return
-
-        if create_subdir == "1":
-            dest_path = dest_path / "sleap_connect_downloads"
-            try:
-                dest_path.mkdir(parents=True, exist_ok=True)
-            except OSError as e:
-                channel.send(
-                    f"{MSG_FILE_UPLOAD_ERROR}{MSG_SEPARATOR}"
-                    f"Cannot create sleap_connect_downloads/: {e}"
-                )
-                return
-
-        file_path = dest_path / filename
-
-        try:
-            file_handle = open(file_path, "wb")  # noqa: WPS515
-        except OSError as e:
-            channel.send(
-                f"{MSG_FILE_UPLOAD_ERROR}{MSG_SEPARATOR}Cannot open file for writing: {e}"
-            )
-            return
-
-        self._upload_session = {
-            "filename": filename,
-            "total_bytes": total_bytes,
-            "file_path": file_path,
-            "file_handle": file_handle,
-            "bytes_received": 0,
-            "channel": channel,
-            "last_progress_time": 0.0,
-            "sha256_ctx": hashlib.sha256(),
-        }
-
-        channel.send(MSG_FILE_UPLOAD_READY)
-        logging.info(
-            f"Upload session started: {filename} ({total_bytes} bytes) → {file_path}"
-        )
-
-    def receive_upload_chunk(self, chunk: bytes) -> None:
-        """Append an incoming binary chunk to the active upload session.
-
-        Sends FILE_UPLOAD_PROGRESS at most every 500 ms.
-        Sends FILE_UPLOAD_ERROR and cleans up on I/O failure.
-
-        Args:
-            chunk: Raw bytes received from the client.
-        """
-        if self._upload_session is None:
-            logging.warning(
-                "Received upload chunk with no active upload session; ignoring."
-            )
-            return
-
-        session = self._upload_session
-        try:
-            session["file_handle"].write(chunk)
-            session["sha256_ctx"].update(chunk)
-            session["bytes_received"] += len(chunk)
-        except OSError as e:
-            logging.error(f"Upload write error: {e}")
-            session["file_handle"].close()
-            try:
-                session["file_path"].unlink(missing_ok=True)
-            except OSError:
-                pass
-            session["channel"].send(
-                f"{MSG_FILE_UPLOAD_ERROR}{MSG_SEPARATOR}Write error: {e}"
-            )
-            self._upload_session = None
-            return
-
-        # Progress at most every 500 ms.
-        now = time.time()
-        if now - session["last_progress_time"] >= 0.5:
-            session["channel"].send(
-                f"{MSG_FILE_UPLOAD_PROGRESS}{MSG_SEPARATOR}"
-                f"{session['bytes_received']}{MSG_SEPARATOR}{session['total_bytes']}"
-            )
-            session["last_progress_time"] = now
-
-    async def finish_upload_session(self, channel: RTCDataChannel) -> None:
-        """Finalise the active upload: close file, verify size, update cache.
-
-        Sends FILE_UPLOAD_COMPLETE::{absolute_path} on success or
-        FILE_UPLOAD_ERROR::{reason} on failure.
-
-        Args:
-            channel: RTC data channel to send the result on.
-        """
-        if self._upload_session is None:
-            logging.warning(
-                "Received FILE_UPLOAD_END with no active session; ignoring."
-            )
-            return
-
-        session = self._upload_session
-        self._upload_session = None
-
-        try:
-            session["file_handle"].close()
-        except OSError as e:
-            channel.send(
-                f"{MSG_FILE_UPLOAD_ERROR}{MSG_SEPARATOR}Failed to close file: {e}"
-            )
-            return
-
-        # Verify written size matches declared total.
-        actual_size = session["file_path"].stat().st_size
-        if actual_size != session["total_bytes"]:
-            channel.send(
-                f"{MSG_FILE_UPLOAD_ERROR}{MSG_SEPARATOR}"
-                f"Size mismatch: expected {session['total_bytes']}, got {actual_size}"
-            )
-            session["file_path"].unlink(missing_ok=True)
-            return
-
-        # Cache by content hash so future uploads of the same file are instant.
-        sha256 = session["sha256_ctx"].hexdigest()
-        self._upload_cache[sha256] = str(session["file_path"])
-
-        channel.send(f"{MSG_FILE_UPLOAD_COMPLETE}{MSG_SEPARATOR}{session['file_path']}")
-        logging.info(f"Upload complete: {session['file_path']} (sha256={sha256[:12]}…)")
 
     # =========================================================================
     # Filesystem Browser Methods
@@ -622,6 +322,8 @@ class FileManager:
                 return
 
             try:
+                if not self._is_path_allowed(entry):
+                    continue
                 if entry.is_file():
                     match_result = self._match_filename(pattern, entry.name)
                     if match_result["matches"]:
@@ -758,7 +460,7 @@ class FileManager:
             }
 
         try:
-            all_entries = list(resolved_path.iterdir())
+            raw_entries = list(resolved_path.iterdir())
         except PermissionError:
             return {
                 "path": path,
@@ -769,12 +471,24 @@ class FileManager:
                 "error_code": "ACCESS_DENIED",
             }
 
+        # Filter out entries whose resolved target escapes allowed mounts
+        # (e.g. symlinks pointing outside shared folders or into excluded dirs).
+        all_entries = []
+        for entry in raw_entries:
+            try:
+                if self._is_path_allowed(entry):
+                    all_entries.append(entry)
+            except (PermissionError, OSError, ValueError):
+                continue
+
         # Sort: directories first, then alphabetically
         all_entries.sort(key=lambda e: (not e.is_dir(), e.name.lower()))
 
         total_count = len(all_entries)
 
         # Apply offset and limit
+        if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+            offset = 0
         paginated = all_entries[offset : offset + self.MAX_RESULTS]
 
         entries = []
@@ -911,10 +625,19 @@ class FileManager:
                 "error_code": "PATH_NOT_FOUND",
             }
 
-        if offset < 0:
+        if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
             return {
                 "path": path,
-                "error": "offset must be non-negative",
+                "error": "offset must be a non-negative integer",
+                "error_code": "INVALID_RANGE",
+            }
+
+        if length is not None and (
+            not isinstance(length, int) or isinstance(length, bool) or length <= 0
+        ):
+            return {
+                "path": path,
+                "error": "length must be a positive integer",
                 "error_code": "INVALID_RANGE",
             }
 

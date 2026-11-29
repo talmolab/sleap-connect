@@ -1,0 +1,1202 @@
+"""Comprehensive Wave 1 security & lifecycle regression tests (C1-C3, H1-H6, M1-M5, A3)."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import stat
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from types import SimpleNamespace
+
+import iroh
+import pytest
+import websockets
+
+from sleap_connect.auth.keypair import (
+    client_auth_payload,
+    generate_keypair,
+    pair_claim_payload,
+    public_key_to_b64,
+    sign_nonce,
+    worker_hello_payload,
+)
+from sleap_connect.config import load_policy
+from sleap_connect.jobs.process import scrub_job_env
+from sleap_connect.jobs.queue import JobQueue
+from sleap_connect.jobs.spec import TrackJobSpec, TrainJobSpec
+from sleap_connect.jobs.store import JobStore
+from sleap_connect.protocol_v1 import daemon
+from sleap_connect.protocol_v1.auth import AuthMethods
+from sleap_connect.protocol_v1.blob_http import (
+    make_blob_http_server,
+    run_blob_http_server_in_thread,
+)
+from sleap_connect.protocol_v1.blobs import (
+    BlobIndex,
+    chunk_hashes_commitment,
+    compute_chunk_hashes,
+    hash_file,
+)
+from sleap_connect.protocol_v1.envelope import Hello, Req, parse_envelope
+from sleap_connect.protocol_v1.errors import (
+    AUTH_FORBIDDEN,
+    JOB_SPEC_INVALID,
+    ProtocolError,
+)
+from sleap_connect.protocol_v1.identity import WorkerIdentity
+from sleap_connect.protocol_v1.iroh_transport import (
+    ALPN,
+    IrohStreamTransport,
+    read_frame,
+    write_frame,
+)
+from sleap_connect.protocol_v1.job_methods import JobMethods
+from sleap_connect.protocol_v1.job_paths import (
+    JobPathPolicy,
+    config_read_paths,
+    run_name_escapes,
+    validate_training_yaml,
+)
+from sleap_connect.protocol_v1.labels_fetch import (
+    _GlobalOnlyResolver,
+    fetch_labels_url,
+    redact_labels_url,
+    validate_labels_url,
+)
+from sleap_connect.protocol_v1.media import MediaMethods
+from sleap_connect.protocol_v1.metrics import make_ipc_addresses, validate_wandb_url
+from sleap_connect.protocol_v1.outputs import make_blob_ref, predictions_path
+from sleap_connect.protocol_v1.pair_code import (
+    RELAY_TABLE,
+    PairCodeError,
+    PairInvite,
+    decode_pair_code,
+    decode_pair_invite,
+    encode_pair_code,
+    encode_pair_invite,
+)
+from sleap_connect.protocol_v1.pairing import (
+    MAX_TICKET_TTL_SECS,
+    PairingTicket,
+    PendingPairings,
+)
+from sleap_connect.protocol_v1.runner import start_worker_server
+from sleap_connect.protocol_v1.security import (
+    DEFAULT_RELAY_TOKEN,
+    DEFAULT_RELAYS,
+    BlobTokenManager,
+    resolve_relay_config,
+)
+from sleap_connect.protocol_v1.server import (
+    MAX_IROH_BLOB_READ_BYTES,
+    ProtocolV1Server,
+)
+from sleap_connect.protocol_v1.shared_folders import (
+    SharedFolderFileManager,
+    SharedFolders,
+)
+from sleap_connect.protocol_v1.trust_store import TrustStore
+from sleap_connect.protocol_v1.worker_info import WorkerInfoMethods, WorkerLifecycle
+
+
+def _gen_client():
+    priv, pub = generate_keypair()
+    return priv, public_key_to_b64(pub)
+
+
+async def _ws_hello(port, node_id, nonce="client-nonce", extra_headers=None):
+    kwargs = {"additional_headers": extra_headers} if extra_headers else {}
+    ws = await websockets.connect(f"ws://127.0.0.1:{port}", **kwargs)
+    await ws.send(
+        Hello(
+            proto={"min": 2, "max": 2},
+            agent={"name": "test", "version": "0", "platform": "test"},
+            node_id=node_id,
+            nonce=nonce,
+        ).to_json()
+    )
+    return ws, parse_envelope(await ws.recv())
+
+
+async def _ws_call(ws, req_id, method, params=None):
+    await ws.send(Req(id=req_id, method=method, params=params or {}).to_json())
+    return parse_envelope(await ws.recv())
+
+
+# ---------------------------------------------------------------------------
+# C1: Reflection / Signing-Oracle, CSWSH Origin, Local Admin Token, Frame Caps
+# ---------------------------------------------------------------------------
+
+
+class TestC1AuthAndTransportHardening:
+    async def test_two_connection_reflection_signing_oracle_attack_fails(self, tmp_path):
+        """Attacker opens two WS connections claiming the worker's own node_id
+        and tries to feed conn B's `hello.proof` into conn A's `auth.prove`.
+        """
+        identity = WorkerIdentity(tmp_path / "identity.json")
+        trust = TrustStore(tmp_path / "devices.sqlite")
+        pending = PendingPairings()
+        srv = ProtocolV1Server(node_id=identity.node_id, sign_nonce=identity.sign)
+        AuthMethods(srv, identity, trust, pending, admin_token="secret-local-tok")
+        ws_server = await srv.serve("127.0.0.1", 0)
+        port = ws_server.sockets[0].getsockname()[1]
+        try:
+            ws_a, hello_a = await _ws_hello(port, identity.node_id, nonce="nonce-a")
+            # Feed conn A's worker_nonce as conn B's client_nonce to obtain oracle sig.
+            ws_b, hello_b = await _ws_hello(
+                port, identity.node_id, nonce=hello_a.nonce
+            )
+            assert hello_b.proof is not None
+
+            # Attempt to replay hello_b.proof as auth.prove on conn A -> MUST FAIL!
+            res = await _ws_call(ws_a, 1, "auth.prove", {"sig": hello_b.proof})
+            assert res.error is not None
+            assert res.error["code"] in ("auth.untrusted", "auth.bad_signature")
+
+            # Even if worker node_id were somehow trusted, cross-domain proof MUST FAIL!
+            trust.add_trusted(identity.node_id)
+            res2 = await _ws_call(ws_a, 2, "auth.prove", {"sig": hello_b.proof})
+            assert res2.error is not None
+            assert res2.error["code"] == "auth.bad_signature"
+
+            await ws_a.close()
+            await ws_b.close()
+        finally:
+            ws_server.close()
+            await ws_server.wait_closed()
+
+    async def test_cross_domain_signature_replay_fails(self, tmp_path):
+        identity = WorkerIdentity(tmp_path / "identity.json")
+        trust = TrustStore(tmp_path / "devices.sqlite")
+        pending = PendingPairings()
+        srv = ProtocolV1Server(node_id=identity.node_id, sign_nonce=identity.sign)
+        AuthMethods(srv, identity, trust, pending)
+        ws_server = await srv.serve("127.0.0.1", 0)
+        port = ws_server.sockets[0].getsockname()[1]
+        try:
+            priv, node_id = _gen_client()
+            trust.add_trusted(node_id)
+            ws, server_hello = await _ws_hello(port, node_id)
+
+            # Raw un-prefixed nonce rejected
+            raw_sig = sign_nonce(priv, server_hello.nonce)
+            r1 = await _ws_call(ws, 1, "auth.prove", {"sig": raw_sig})
+            assert r1.error["code"] == "auth.bad_signature"
+
+            # worker-hello domain sig rejected for client-auth
+            wrong_dom = sign_nonce(priv, worker_hello_payload(server_hello.nonce))
+            r2 = await _ws_call(ws, 2, "auth.prove", {"sig": wrong_dom})
+            assert r2.error["code"] == "auth.bad_signature"
+
+            # Correct client-auth domain sig accepted
+            good = sign_nonce(priv, client_auth_payload(server_hello.nonce))
+            r3 = await _ws_call(ws, 3, "auth.prove", {"sig": good})
+            assert r3.result == {}
+            await ws.close()
+        finally:
+            ws_server.close()
+            await ws_server.wait_closed()
+
+    async def test_ws_origin_cswsh_protection(self, tmp_path):
+        identity = WorkerIdentity(tmp_path / "identity.json")
+        srv = ProtocolV1Server(
+            node_id=identity.node_id, sign_nonce=identity.sign, allow_dev_origin=False
+        )
+        ws_server = await srv.serve("127.0.0.1", 0)
+        port = ws_server.sockets[0].getsockname()[1]
+        try:
+            # Evil origin rejected with HTTP 403
+            with pytest.raises(websockets.exceptions.InvalidStatus) as exc:
+                await websockets.connect(
+                    f"ws://127.0.0.1:{port}",
+                    additional_headers={"Origin": "https://evil.example"},
+                )
+            assert exc.value.response.status_code == 403
+
+            # Dev localhost origin rejected unless allow_dev_origin=True
+            with pytest.raises(websockets.exceptions.InvalidStatus) as exc2:
+                await websockets.connect(
+                    f"ws://127.0.0.1:{port}",
+                    additional_headers={"Origin": "http://localhost:5173"},
+                )
+            assert exc2.value.response.status_code == 403
+
+            # Allowlisted origins accepted
+            for ok_origin in (
+                "https://app.sleap.ai",
+                "tauri://localhost",
+                "http://tauri.localhost",
+            ):
+                ws = await websockets.connect(
+                    f"ws://127.0.0.1:{port}",
+                    additional_headers={"Origin": ok_origin},
+                )
+                await ws.close()
+        finally:
+            ws_server.close()
+            await ws_server.wait_closed()
+
+        # With allow_dev_origin=True, localhost dev origin is accepted
+        srv_dev = ProtocolV1Server(
+            node_id=identity.node_id, sign_nonce=identity.sign, allow_dev_origin=True
+        )
+        ws_dev = await srv_dev.serve("127.0.0.1", 0)
+        dev_port = ws_dev.sockets[0].getsockname()[1]
+        try:
+            ws = await websockets.connect(
+                f"ws://127.0.0.1:{dev_port}",
+                additional_headers={"Origin": "http://localhost:5173"},
+            )
+            await ws.close()
+        finally:
+            ws_dev.close()
+            await ws_dev.wait_closed()
+
+    async def test_auth_local_rejected_over_iroh(self, tmp_path):
+        identity = WorkerIdentity(tmp_path / "identity.json")
+        trust = TrustStore(tmp_path / "devices.sqlite")
+        pending = PendingPairings()
+        srv = ProtocolV1Server(node_id=identity.node_id, sign_nonce=identity.sign)
+        AuthMethods(srv, identity, trust, pending, admin_token="local-admin-secret")
+
+        ep = await iroh.Endpoint.bind(
+            iroh.EndpointOptions(preset=iroh.preset_minimal(), alpns=[ALPN])
+        )
+        for _ in range(100):
+            if ep.addr().direct_addresses():
+                break
+            await asyncio.sleep(0.02)
+        serve_task = asyncio.create_task(srv.serve_iroh(ep))
+        client_ep = await iroh.Endpoint.bind(
+            iroh.EndpointOptions(preset=iroh.preset_minimal())
+        )
+        try:
+            conn = await client_ep.connect(ep.addr(), ALPN)
+            transport = IrohStreamTransport(conn, await conn.open_bi())
+            await transport.send(
+                Hello(
+                    proto={"min": 2, "max": 2},
+                    agent={},
+                    node_id=identity.node_id,
+                    nonce="n",
+                ).to_json()
+            )
+            _ = parse_envelope(await transport.recv())
+            await transport.send(
+                Req(
+                    id=1,
+                    method="auth.local",
+                    params={"token": "local-admin-secret"},
+                ).to_json()
+            )
+            res = parse_envelope(await transport.recv())
+            assert res.error is not None
+            assert res.error["code"] in (AUTH_FORBIDDEN, "auth.untrusted")
+        finally:
+            await client_ep.close()
+            await ep.close()
+            serve_task.cancel()
+
+    async def test_pair_claim_validates_key_and_sig_before_consuming_secret(
+        self, tmp_path
+    ):
+        identity = WorkerIdentity(tmp_path / "identity.json")
+        trust = TrustStore(tmp_path / "devices.sqlite")
+        pending = PendingPairings()
+        srv = ProtocolV1Server(node_id=identity.node_id, sign_nonce=identity.sign)
+        AuthMethods(srv, identity, trust, pending)
+        ws_server = await srv.serve("127.0.0.1", 0)
+        port = ws_server.sockets[0].getsockname()[1]
+        try:
+            ticket = pending.create(identity.node_id, [])
+            priv, node_id = _gen_client()
+            ws, server_hello = await _ws_hello(port, node_id)
+
+            # 1. Malformed node_id MUST NOT consume secret!
+            bad_key = await _ws_call(
+                ws,
+                1,
+                "pair.claim",
+                {"secret": ticket.secret, "node_id": "not-a-valid-ed25519-key", "sig": "x"},
+            )
+            assert bad_key.error is not None
+            assert pending.is_pending(ticket.secret) is True
+
+            # 2. Missing or bad sig MUST NOT consume secret!
+            bad_sig = await _ws_call(
+                ws,
+                2,
+                "pair.claim",
+                {"secret": ticket.secret, "node_id": node_id, "sig": "AAAA"},
+            )
+            assert bad_sig.error["code"] == "auth.bad_signature"
+            assert pending.is_pending(ticket.secret) is True
+
+            # 3. Legitimate client with valid PoP sig still claims the untouched ticket!
+            good_sig = sign_nonce(
+                priv, pair_claim_payload(server_hello.nonce, ticket.secret)
+            )
+            ok = await _ws_call(
+                ws,
+                3,
+                "pair.claim",
+                {"secret": ticket.secret, "node_id": node_id, "sig": good_sig},
+            )
+            assert ok.result == {}
+            assert pending.is_pending(ticket.secret) is False
+            await ws.close()
+        finally:
+            ws_server.close()
+            await ws_server.wait_closed()
+
+    async def test_pre_auth_ws_frame_cap_and_hello_timeout(self, tmp_path):
+        identity = WorkerIdentity(tmp_path / "identity.json")
+        srv = ProtocolV1Server(node_id=identity.node_id, hello_timeout=0.3)
+        ws_server = await srv.serve("127.0.0.1", 0)
+        port = ws_server.sockets[0].getsockname()[1]
+        try:
+            # Frame > 64 KiB before auth closes connection
+            ws1 = await websockets.connect(f"ws://127.0.0.1:{port}")
+            with pytest.raises(websockets.exceptions.ConnectionClosed):
+                await ws1.send("x" * (128 * 1024))
+                await ws1.recv()
+
+            # Idle socket that never sends Hello is closed after hello_timeout
+            ws2 = await websockets.connect(f"ws://127.0.0.1:{port}")
+            with pytest.raises(websockets.exceptions.ConnectionClosed):
+                await asyncio.wait_for(ws2.recv(), timeout=2.0)
+        finally:
+            ws_server.close()
+            await ws_server.wait_closed()
+
+
+# ---------------------------------------------------------------------------
+# C2: Hydra/YAML RCE, OmegaConf Interpolation, Spec Type Checks, Env Scrub
+# ---------------------------------------------------------------------------
+
+
+class TestC2HydraYamlAndEnvHardening:
+    @pytest.mark.parametrize(
+        "evil_yaml",
+        [
+            "hydra:\n  run:\n    dir: /tmp\n",
+            "defaults:\n  - /etc/passwd\n",
+            "model_config:\n  _target_: os.system\n  cmd: id\n",
+            "data_config:\n  train_labels_path: ${oc.env:AWS_SECRET_ACCESS_KEY}\n",
+            "trainer_config:\n  nested:\n    - item: ${eval:1+1}\n",
+            "{invalid: [yaml",
+        ],
+    )
+    def test_validate_training_yaml_rejects_dangerous_or_invalid_yaml(self, evil_yaml):
+        with pytest.raises(ProtocolError) as exc:
+            validate_training_yaml(evil_yaml)
+        assert exc.value.code == JOB_SPEC_INVALID
+
+    def test_run_name_escapes_rejects_interpolation_and_traversal(self):
+        assert run_name_escapes("${oc.env:HOME}") is True
+        assert run_name_escapes("../escape") is True
+        assert run_name_escapes("/etc/cron") is True
+        assert run_name_escapes("safe_run-01.v2") is False
+
+    def test_config_read_paths_catches_resume_ckpt_path(self):
+        yaml_text = (
+            "trainer_config:\n"
+            "  resume_ckpt_path: /etc/shadow\n"
+            "data_config:\n"
+            "  train_labels_path: /data/a.slp\n"
+        )
+        paths = [
+            p
+            for _field, p in config_read_paths(
+                yaml_text, overrides_train=False, overrides_val=False
+            )
+        ]
+        assert "/etc/shadow" in paths
+        assert "/data/a.slp" in paths
+
+    def test_spec_runtime_type_checking(self):
+        with pytest.raises(ValueError):
+            TrainJobSpec(config_path="/a.yaml", max_epochs="10")  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            TrainJobSpec(config_path="/a.yaml", max_epochs=True)  # bool is int subclass!
+        with pytest.raises(ValueError):
+            TrainJobSpec(config_path="/a.yaml", learning_rate=float("nan"))
+        with pytest.raises(ValueError):
+            TrainJobSpec(config_path="/a.yaml", learning_rate=float("inf"))
+        with pytest.raises(ValueError):
+            TrackJobSpec(data_path="/a.slp\x00evil")
+
+    def test_scrub_job_env_strips_secrets_and_preserves_cuda_slurm(self):
+        dirty = {
+            "PATH": "/usr/bin",
+            "HOME": "/home/user",
+            "CUDA_VISIBLE_DEVICES": "0,1",
+            "SLURM_JOB_ID": "42",
+            "VIRTUAL_ENV": "/opt/venv",
+            "AWS_SECRET_ACCESS_KEY": "super-secret",
+            "HF_TOKEN": "hf_secret",
+            "WANDB_API_KEY": "wandb_secret",
+            "SLEAP_CONNECT_PAIR": "sleap2secret",
+            "GITHUB_TOKEN": "ghp_secret",
+        }
+        clean = scrub_job_env(dirty)
+        assert clean["PATH"] == "/usr/bin"
+        assert clean["CUDA_VISIBLE_DEVICES"] == "0,1"
+        assert clean["SLURM_JOB_ID"] == "42"
+        assert clean["VIRTUAL_ENV"] == "/opt/venv"
+        for secret_key in (
+            "AWS_SECRET_ACCESS_KEY",
+            "HF_TOKEN",
+            "WANDB_API_KEY",
+            "SLEAP_CONNECT_PAIR",
+            "GITHUB_TOKEN",
+        ):
+            assert secret_key not in clean
+
+
+# ---------------------------------------------------------------------------
+# C3: Iroh Blob Stream Revocation, Range Bounds & Chunk Commitment
+# ---------------------------------------------------------------------------
+
+
+class TestC3IrohBlobStreamHardening:
+    async def test_revocation_mid_stream_and_invalid_ranges(self, tmp_path):
+        identity = WorkerIdentity(tmp_path / "identity.json")
+        trust = TrustStore(tmp_path / "devices.sqlite")
+        pending = PendingPairings()
+        blob_index = BlobIndex(tmp_path / "blobs.sqlite")
+        srv = ProtocolV1Server(
+            node_id=identity.node_id, sign_nonce=identity.sign, blob_index=blob_index
+        )
+        AuthMethods(srv, identity, trust, pending)
+
+        f = tmp_path / "data.bin"
+        f.write_bytes(b"0123456789abcdef" * 10)
+        sha256, size = await hash_file(f)
+        chunks = await compute_chunk_hashes(f)
+        await blob_index.register(sha256, str(f), size, chunks)
+
+        ref = make_blob_ref(sha256, size, "data.bin", chunks)
+        assert ref["chunk_hashes_sha256"] == chunk_hashes_commitment(chunks)
+        assert ref["chunk_hashes_sha256"] == hashlib.sha256(
+            ",".join(chunks).encode("utf-8")
+        ).hexdigest()
+
+        ep = await iroh.Endpoint.bind(
+            iroh.EndpointOptions(preset=iroh.preset_minimal(), alpns=[ALPN])
+        )
+        for _ in range(100):
+            if ep.addr().direct_addresses():
+                break
+            await asyncio.sleep(0.02)
+        serve_task = asyncio.create_task(srv.serve_iroh(ep))
+        client_ep = await iroh.Endpoint.bind(
+            iroh.EndpointOptions(preset=iroh.preset_minimal())
+        )
+        try:
+            conn = await client_ep.connect(ep.addr(), ALPN)
+            priv, client_node_id = _gen_client()
+            control = IrohStreamTransport(conn, await conn.open_bi())
+            await control.send(
+                Hello(
+                    proto={"min": 2, "max": 2},
+                    agent={},
+                    node_id=client_node_id,
+                    nonce="n",
+                ).to_json()
+            )
+            server_hello = parse_envelope(await control.recv())
+            ticket = pending.create(identity.node_id, [])
+            sig = sign_nonce(
+                priv, pair_claim_payload(server_hello.nonce, ticket.secret)
+            )
+            await control.send(
+                Req(
+                    id=1,
+                    method="pair.claim",
+                    params={
+                        "secret": ticket.secret,
+                        "node_id": client_node_id,
+                        "sig": sig,
+                    },
+                ).to_json()
+            )
+            assert parse_envelope(await control.recv()).result == {}
+
+            async def _open_blob():
+                bi = await conn.open_bi()
+                s, r = bi.send(), bi.recv()
+                await write_frame(s, json.dumps({"sha256": sha256}))
+                opened = json.loads(await read_frame(r))
+                assert opened["ok"] is True
+                return s, r
+
+            # Negative offset, length <= 0, and length > 4 MiB each return invalid_range
+            for bad_req in (
+                {"offset": -1, "length": 10},
+                {"offset": 0, "length": 0},
+                {"offset": 0, "length": MAX_IROH_BLOB_READ_BYTES + 1},
+            ):
+                bs, br = await _open_blob()
+                await write_frame(bs, json.dumps(bad_req))
+                assert json.loads(await read_frame(br))["error"] == "invalid_range"
+
+            # Valid read succeeds before revocation, then revoking trust mid-stream
+            # immediately denies the next read!
+            send, recv = await _open_blob()
+            await write_frame(send, json.dumps({"offset": 0, "length": 4}))
+            hdr = json.loads(await read_frame(recv))
+            assert hdr == {"ok": True, "size": 4}
+            assert await recv.read_exact(4) == b"0123"
+
+            trust.remove([client_node_id])
+            await write_frame(send, json.dumps({"offset": 4, "length": 4}))
+            revoked = json.loads(await read_frame(recv))
+            assert revoked == {"ok": False, "error": "auth_required"}
+        finally:
+            await client_ep.close()
+            await ep.close()
+            serve_task.cancel()
+
+
+# ---------------------------------------------------------------------------
+# H1: labels_fetch SSRF, DNS pinning, Domain Allowlist, Max Bytes
+# ---------------------------------------------------------------------------
+
+
+class TestH1LabelsFetchSSRF:
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://slp.sh/a/labels.slp",
+            "https://127.0.0.1/labels.slp",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.1/labels.slp",
+            "https://192.168.1.1/labels.slp",
+            "https://[::1]/labels.slp",
+            "https://[::ffff:127.0.0.1]/labels.slp",
+            "https://evil.example.org/labels.slp",
+        ],
+    )
+    def test_rejects_ssrf_and_non_allowlisted_urls(self, url):
+        with pytest.raises(ProtocolError) as exc:
+            validate_labels_url(url)
+        assert exc.value.code == JOB_SPEC_INVALID
+
+    def test_accepts_default_and_extended_allowlist(self, monkeypatch):
+        for ok in (
+            "https://slp.sh/abc/labels.slp",
+            "https://data.slp.sh/abc/labels.slp",
+            "https://staging.slp.sh/abc/labels.slp",
+            "https://staging-data.slp.sh/abc/labels.slp",
+            "https://bucket.r2.cloudflarestorage.com/obj.slp",
+        ):
+            validate_labels_url(ok)
+
+        validate_labels_url(
+            "https://data.mylab.edu/exp/labels.slp",
+            allowed_domains=["*.mylab.edu"],
+        )
+        monkeypatch.setenv("SLEAP_CONNECT_ALLOW_LABELS_DOMAINS", "files.mylab.edu")
+        validate_labels_url("https://files.mylab.edu/exp/labels.slp")
+
+    async def test_dns_pinning_resolver_blocks_private_dns_rebinding(self, monkeypatch):
+        import socket
+
+        resolver = _GlobalOnlyResolver()
+        loop = asyncio.get_running_loop()
+
+        async def _fake_getaddrinfo(host, port, **kwargs):
+            return [
+                (
+                    socket.AF_INET,
+                    socket.SOCK_STREAM,
+                    socket.IPPROTO_TCP,
+                    "",
+                    ("169.254.169.254", port),
+                )
+            ]
+
+        monkeypatch.setattr(loop, "getaddrinfo", _fake_getaddrinfo)
+        with pytest.raises(ProtocolError) as exc:
+            await resolver.resolve("slp.sh", 443)
+        assert exc.value.code == JOB_SPEC_INVALID
+
+    async def test_enforces_max_bytes_and_cleans_part(self, tmp_path):
+        from aiohttp import web
+
+        async def _handle_big(req):
+            return web.Response(body=b"A" * 2048)
+
+        app = web.Application()
+        app.router.add_get("/big.slp", _handle_big)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        try:
+            with pytest.raises(RuntimeError, match="exceeds maximum"):
+                await fetch_labels_url(
+                    f"http://127.0.0.1:{port}/big.slp",
+                    tmp_path / "url_cache",
+                    job_id="j1",
+                    max_bytes=512,
+                    _allow_unsafe_localhost=True,
+                )
+            assert list((tmp_path / "url_cache").glob("*.part")) == []
+        finally:
+            await runner.cleanup()
+
+    def test_redact_labels_url_strips_query_and_userinfo(self):
+        assert (
+            redact_labels_url(
+                "https://u:p@data.slp.sh/x/labels.slp?X-Amz-Signature=deadbeef#frag"
+            )
+            == "https://data.slp.sh/x/labels.slp"
+        )
+
+
+# ---------------------------------------------------------------------------
+# H2, H3, H4, H5: Paths, Symlinks, Dotdirs, Media, Pair Codes
+# ---------------------------------------------------------------------------
+
+
+class TestH2H3H4H5PathsMediaAndPairing:
+    def test_predictions_path_sanitizes_project_name_traversal(self, tmp_path):
+        out_dir = tmp_path / "out"
+        p = predictions_path(
+            str(tmp_path / "labels.slp"),
+            output_dir=str(out_dir),
+            name="../../etc/cron.d/pwn",
+        )
+        assert p.resolve().is_relative_to(out_dir.resolve())
+        assert ".." not in p.name
+
+    def test_post_inference_escaping_output_path_rejected_by_policy(self, tmp_path):
+        shared = tmp_path / "shared"
+        outside = tmp_path / "outside"
+        shared.mkdir()
+        outside.mkdir()
+        policy = JobPathPolicy(lambda: [str(shared)], tmp_path / "runs")
+        spec = TrainJobSpec(
+            config_content="data_config: {}\n",
+            labels_path=str(shared / "a.slp"),
+            post_inference=[{"output_path": str(outside / "evil.slp")}],
+        )
+        with pytest.raises(ProtocolError) as exc:
+            policy.check(spec)
+        assert exc.value.code == "job.path_not_shared"
+
+    def test_sensitive_dotdirs_and_trust_store_dir_hard_excluded(self, tmp_path):
+        home = Path.home().resolve()
+        trust_dir = tmp_path / "shared" / "custom_trust"
+        shared = tmp_path / "shared"
+        trust_dir.mkdir(parents=True)
+
+        store = SharedFolders(tmp_path / "shared.json")
+        store.add(home)
+        store.add(shared)
+        fm = SharedFolderFileManager(
+            store, tmp_path / "data", extra_excluded_dirs=[trust_dir]
+        )
+        policy = JobPathPolicy(
+            lambda: [str(home), str(shared)],
+            tmp_path / "runs",
+            data_dir=tmp_path / "data",
+            extra_excluded_dirs=[trust_dir],
+        )
+
+        for secret_path in (
+            home / ".ssh" / "id_rsa",
+            home / ".aws" / "credentials",
+            home / ".gnupg" / "secring.gpg",
+            home / ".kube" / "config",
+            home / ".netrc",
+            home / ".git-credentials",
+            home / ".config" / "gcloud" / "credentials.db",
+            home / ".sleap-connect" / "identity.json",
+            home / ".sleap-rtc" / "identity.json",
+            trust_dir / "devices.sqlite",
+        ):
+            assert not fm._is_path_allowed(secret_path), f"FM allowed {secret_path}"
+            assert not policy.allows(str(secret_path)), f"Policy allowed {secret_path}"
+
+    async def test_media_frame_jailing_and_extension_allowlist(self, tmp_path):
+        shared = tmp_path / "shared"
+        outside = tmp_path / "outside"
+        url_cache = tmp_path / "data" / "url_cache"
+        shared.mkdir()
+        outside.mkdir()
+        url_cache.mkdir(parents=True)
+
+        (outside / "v.mp4").write_bytes(b"fake")
+        (url_cache / "c.slp").write_bytes(b"fake")
+        (shared / "playlist.m3u8").write_text("#EXTM3U\n")
+
+        policy = JobPathPolicy(
+            lambda: [str(shared)],
+            tmp_path / "data" / "job-runs",
+            data_dir=tmp_path / "data",
+            extra_excluded_dirs=[url_cache],
+        )
+        srv = ProtocolV1Server(node_id="w")
+        media = MediaMethods(srv, path_policy=policy)
+
+        with pytest.raises(ProtocolError) as exc1:
+            await media.frame({"path": str(outside / "v.mp4")}, conn=None)
+        assert exc1.value.code == "fs.forbidden"
+
+        with pytest.raises(ProtocolError) as exc2:
+            await media.frame({"path": str(url_cache / "c.slp")}, conn=None)
+        assert exc2.value.code == "fs.forbidden"
+
+        with pytest.raises(ProtocolError) as exc3:
+            await media.frame({"path": str(shared / "playlist.m3u8")}, conn=None)
+        assert exc3.value.code == "fs.forbidden"
+
+    def test_fs_read_rejects_nonpositive_length_and_list_filters_escaping_symlinks(
+        self, tmp_path
+    ):
+        shared = tmp_path / "shared"
+        outside = tmp_path / "outside"
+        shared.mkdir()
+        outside.mkdir()
+        secret = outside / "secret.txt"
+        secret.write_text("top-secret")
+        safe = shared / "ok.txt"
+        safe.write_text("hello")
+        if sys.platform != "win32":
+            (shared / "escape_link").symlink_to(secret)
+
+        store = SharedFolders(tmp_path / "shared.json")
+        store.add(shared)
+        fm = SharedFolderFileManager(store, tmp_path / "data")
+
+        assert fm.read_file(str(safe), offset=0, length=0)["error_code"] == "INVALID_RANGE"
+        assert fm.read_file(str(safe), offset=0, length=-1)["error_code"] == "INVALID_RANGE"
+
+        if sys.platform != "win32":
+            entries = fm.list_directory(str(shared))["entries"]
+            names = {e["name"] for e in entries}
+            assert "ok.txt" in names
+            assert "escape_link" not in names
+            st = fm.stat_path(str(shared / "escape_link"))
+            assert st["error_code"] == "PATH_NOT_ALLOWED"
+            assert "secret.txt" not in json.dumps(st)
+
+    def test_pair_code_lightsail_relays_and_https_only_custom_relay(self):
+        assert RELAY_TABLE[4] == "https://us.relay.sleap.ai/"
+        assert RELAY_TABLE[5] == "https://eu.relay.sleap.ai/"
+        _, pub = generate_keypair()
+        nid = public_key_to_b64(pub)
+
+        for idx in (4, 5):
+            t = PairingTicket(
+                node_id=nid,
+                secret="ZGVmZ2hpamtsbW5vcHFycw",
+                expires_at=int(time.time()) + 300,
+                addrs=[],
+                iroh={"node_id": nid, "relay_url": RELAY_TABLE[idx], "direct_addrs": []},
+            )
+            decoded = decode_pair_code(encode_pair_code(t))
+            assert decoded.iroh["relay_url"] == RELAY_TABLE[idx]
+
+            inv = PairInvite(
+                secret="ZGVmZ2hpamtsbW5vcHFycw",
+                expires_at=int(time.time()) + 600,
+                app_iroh_id=nid,
+                relay_url=RELAY_TABLE[idx],
+                ws_port=None,
+            )
+            dec_inv = decode_pair_invite(encode_pair_invite(inv))
+            assert dec_inv.relay_url == RELAY_TABLE[idx]
+
+        # Non-HTTPS custom relay URL MUST be rejected
+        with pytest.raises(PairCodeError):
+            encode_pair_invite(
+                PairInvite(
+                    secret="ZGVmZ2hpamtsbW5vcHFycw",
+                    expires_at=int(time.time()) + 600,
+                    app_iroh_id=nid,
+                    relay_url="http://evil.example/",
+                )
+            )
+
+    def test_pending_pairings_ttl_cap_no_rewrite_on_miss_and_rate_limit(self, tmp_path):
+        pfile = tmp_path / "pairing_tickets.json"
+        p = PendingPairings(path=pfile, max_failed_claims=5, claim_window_secs=60.0)
+        now = time.time()
+        p.register("s1", now + 999_999)
+        data = json.loads(pfile.read_text())
+        assert data["pending"]["s1"] <= now + MAX_TICKET_TTL_SECS + 2
+
+        mtime_before = pfile.stat().st_mtime_ns
+        assert p.claim("unknown-secret-1") is False
+        assert pfile.stat().st_mtime_ns == mtime_before
+
+        for i in range(4):
+            assert p.claim(f"unknown-{i}") is False
+        # 6th attempt hits rate limit even for valid secret!
+        assert p.claim("s1") is False
+        assert p.is_pending("s1") is True
+        assert p.remove("s1") is True
+        assert p.is_pending("s1") is False
+
+
+# ---------------------------------------------------------------------------
+# H6 & M1-M5: Loopback-only, Blob HTTP Auth/CORS/Range, Perms, Policy, ZMQ
+# ---------------------------------------------------------------------------
+
+
+class TestH6AndMediumHardening:
+    async def test_non_loopback_hosts_always_rejected(self, tmp_path):
+        srv = ProtocolV1Server(node_id="w")
+        with pytest.raises(ValueError, match="loopback"):
+            await srv.serve("0.0.0.0", 0)
+        with pytest.raises(ValueError, match="loopback"):
+            make_blob_http_server(BlobIndex(tmp_path / "b.sqlite"), "0.0.0.0", 0)
+        with pytest.raises(ValueError, match="loopback"):
+            await start_worker_server(host="0.0.0.0", port=0, data_dir=tmp_path)
+
+    async def test_blob_http_revocation_cors_preflight_and_rfc7233_clamp(
+        self, tmp_path
+    ):
+        index = BlobIndex(tmp_path / "blobs.sqlite")
+        trust = TrustStore(tmp_path / "devices.sqlite")
+        trust.add_trusted("peer-a")
+        tokens = BlobTokenManager()
+
+        f = tmp_path / "x.bin"
+        f.write_bytes(b"0123456789")
+        sha256, size = await hash_file(f)
+        await index.register(sha256, str(f), size)
+
+        server = make_blob_http_server(
+            index, "127.0.0.1", 0, token_manager=tokens, trust_store=trust
+        )
+        run_blob_http_server_in_thread(server)
+        port = server.server_address[1]
+        base = f"http://127.0.0.1:{port}/blobs/{sha256}"
+        try:
+            tok, _ = tokens.mint(sha256, "peer-a")
+
+            # OPTIONS preflight for allowed Origin
+            opt_req = urllib.request.Request(
+                base, method="OPTIONS", headers={"Origin": "https://app.sleap.ai"}
+            )
+            with urllib.request.urlopen(opt_req, timeout=5) as resp:
+                assert resp.status == 204
+                assert resp.headers["Access-Control-Allow-Origin"] == "https://app.sleap.ai"
+                assert "Authorization" in resp.headers["Access-Control-Allow-Headers"]
+
+            # Disallowed Origin is rejected outright with HTTP 403
+            bad_cors = urllib.request.Request(
+                base,
+                headers={
+                    "Authorization": f"Bearer {tok}",
+                    "Origin": "https://evil.example",
+                },
+            )
+            with pytest.raises(urllib.error.HTTPError) as cors_exc:
+                urllib.request.urlopen(bad_cors, timeout=5)
+            assert cors_exc.value.code == 403
+
+            # RFC 7233 range end > size-1 clamps to size-1 (206)
+            clamp_req = urllib.request.Request(
+                base,
+                headers={"Authorization": f"Bearer {tok}", "Range": "bytes=5-99999"},
+            )
+            with urllib.request.urlopen(clamp_req, timeout=5) as resp:
+                assert resp.status == 206
+                assert resp.headers["Content-Range"] == "bytes 5-9/10"
+                assert resp.read() == b"56789"
+
+            # Revoking peer immediately rejects token with 401
+            trust.remove(["peer-a"])
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                urllib.request.urlopen(
+                    urllib.request.Request(
+                        base, headers={"Authorization": f"Bearer {tok}"}
+                    ),
+                    timeout=5,
+                )
+            assert exc.value.code == 401
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_blob_index_thread_safety(self, tmp_path):
+        idx = BlobIndex(tmp_path / "blobs.sqlite")
+        errors = []
+
+        def worker(i: int):
+            try:
+                sha = f"{i:064x}"
+                idx._register_sync(sha, str(tmp_path / f"f{i}"), 10, [])
+                assert idx.get_sync(sha) is not None
+            except Exception as e:
+                errors.append(e)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(16)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert errors == []
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
+    async def test_secret_files_and_dirs_have_0700_0600_permissions(self, tmp_path):
+        data_dir = tmp_path / "state"
+        worker = await start_worker_server(
+            host="127.0.0.1", port=0, data_dir=data_dir
+        )
+        try:
+            assert stat.S_IMODE(data_dir.stat().st_mode) == 0o700
+            for name in ("identity.json", "admin.token", "jobs.sqlite", "blobs.sqlite"):
+                p = data_dir / name
+                assert p.exists(), name
+                assert stat.S_IMODE(p.stat().st_mode) == 0o600, name
+        finally:
+            await worker.close()
+
+    def test_wandb_url_validation_and_ipc_addresses(self, tmp_path):
+        assert validate_wandb_url("https://wandb.ai/team/proj/runs/abc") == (
+            "https://wandb.ai/team/proj/runs/abc"
+        )
+        assert validate_wandb_url("https://lab.wandb.ai/team/proj/runs/1") == (
+            "https://lab.wandb.ai/team/proj/runs/1"
+        )
+        for bad in (
+            "javascript:alert(1)",
+            "http://wandb.ai/team/proj",
+            "https://evil-wandb.ai/team/proj",
+            "https://wandb.ai.evil.com/team/proj",
+            "file:///etc/passwd",
+        ):
+            assert validate_wandb_url(bad) is None
+
+        if sys.platform != "win32":
+            pub, ctl = make_ipc_addresses(tmp_path, "job_1")
+            assert pub.startswith("ipc://") and ctl.startswith("ipc://")
+            assert stat.S_IMODE((tmp_path / "zmq").stat().st_mode) == 0o700
+
+    def test_relay_policy_and_env_overrides(self, tmp_path, monkeypatch):
+        # Default Lightsail relays + auth token
+        urls, tok, disabled = resolve_relay_config()
+        assert urls == list(DEFAULT_RELAYS)
+        assert tok == DEFAULT_RELAY_TOKEN
+        assert disabled is False
+
+        # Env kill-switch
+        monkeypatch.setenv("SLEAP_CONNECT_DISABLE_RELAY", "1")
+        urls2, tok2, disabled2 = resolve_relay_config()
+        assert disabled2 is True and urls2 == [] and tok2 is None
+        monkeypatch.delenv("SLEAP_CONNECT_DISABLE_RELAY")
+
+        # policy.toml file
+        pfile = tmp_path / "policy.toml"
+        pfile.write_text(
+            'disable_relay = true\nallow_labels_domains = ["internal.edu"]\n'
+        )
+        pol = load_policy(pfile)
+        assert pol.disable_relay is True
+        assert pol.allow_labels_domains == ["internal.edu"]
+
+    async def test_labels_content_stripped_from_jobs_sqlite(self, tmp_path):
+        import base64
+
+        store = JobStore(tmp_path / "jobs.sqlite")
+        await store.connect()
+        try:
+            srv = ProtocolV1Server(node_id="w")
+            jm = JobMethods(
+                srv,
+                store,
+                JobQueue(max_concurrent=1),
+                tmp_path / "logs",
+                command_builder=SimpleNamespace(
+                    build_command=lambda spec, zmq_ports=None: [
+                        sys.executable,
+                        "-c",
+                        "pass",
+                    ]
+                ),
+            )
+            payload_b64 = base64.b64encode(b"BIG-SLP-PAYLOAD-BYTES").decode("ascii")
+            res = await jm.submit(
+                {
+                    "spec": {
+                        "type": "train",
+                        "config_contents": ["data_config: {}\n"],
+                        "labels_content": payload_b64,
+                    }
+                },
+                conn=SimpleNamespace(peer_node_id="peer-1"),
+            )
+            await jm.wait_for_job(res["job_id"], timeout=10)
+            rec = await store.get_job(res["job_id"])
+            assert rec is not None
+            assert rec.spec.labels_content is None
+            assert "BIG-SLP-PAYLOAD-BYTES" not in json.dumps(rec.spec.to_dict())
+        finally:
+            await store.close()
+
+
+# ---------------------------------------------------------------------------
+# A3: Lifecycle Schema, Gated worker.shutdown RPC, NFS Heartbeat & Orphan Kill
+# ---------------------------------------------------------------------------
+
+
+class TestA3LifecycleAndShutdown:
+    async def test_worker_info_lifecycle_schema_and_gated_shutdown(self, tmp_path):
+        trust = TrustStore(tmp_path / "devices.sqlite")
+        trust.add_trusted("client-1")
+
+        srv = ProtocolV1Server(node_id="w")
+        shutdown_calls = []
+
+        async def _on_shutdown(cancel_jobs: bool) -> int:
+            shutdown_calls.append(cancel_jobs)
+            return 0 if cancel_jobs else 1
+
+        active_jobs = [SimpleNamespace(job_id="j1", submitted_by="client-2")]
+
+        lc = WorkerLifecycle(
+            mode="background",
+            shutdown_policy="until_jobs_done",
+            idle_timeout_secs=1800.0,
+            network_scope="remote",
+            relay_host="us.relay.sleap.ai",
+        )
+        wi = WorkerInfoMethods(
+            srv,
+            JobQueue(max_concurrent=1),
+            worker_name="gpu-box",
+            lifecycle=lc,
+            trust_store=trust,
+            on_shutdown_requested=_on_shutdown,
+            get_active_jobs=lambda: asyncio.sleep(0, result=active_jobs),
+        )
+        wi._hardware = {
+            "gpu_model": "CPU",
+            "gpu_memory_mb": 0,
+            "gpu_count": 0,
+            "cuda_version": "N/A",
+            "sleap_nn_version": "0.1",
+        }
+
+        c1 = SimpleNamespace(peer_node_id="client-1", is_local_admin=False)
+        info = await wi.info({}, c1)
+        lifecycle = info["lifecycle"]
+        assert set(lifecycle.keys()) == {
+            "mode",
+            "started_at",
+            "shutdown_policy",
+            "idle_timeout_secs",
+            "idle_shutdown_at",
+            "max_lifetime_at",
+            "network_scope",
+            "relay_host",
+            "active_clients_count",
+            "remote_stop_allowed",
+        }
+        assert lifecycle["remote_stop_allowed"] is True
+
+        # Cannot cancel another peer's active job!
+        with pytest.raises(ProtocolError) as exc:
+            await wi.shutdown({"cancel_jobs": True}, c1)
+        assert exc.value.code == AUTH_FORBIDDEN
+
+        # Non-canceling shutdown succeeds for single-client finite-TTL worker
+        res = await wi.shutdown({"cancel_jobs": False}, c1)
+        assert res == {"stopping": True, "surviving_jobs": 1}
+
+        # Multi-client worker (2 paired devices) denies remote shutdown!
+        trust.add_trusted("client-2")
+        assert (await wi.info({}, c1))["lifecycle"]["remote_stop_allowed"] is False
+        with pytest.raises(ProtocolError) as exc2:
+            await wi.shutdown({"cancel_jobs": False}, c1)
+        assert exc2.value.code == AUTH_FORBIDDEN
+
+        # Persistent worker denies remote shutdown even with 1 client
+        trust.remove(["client-2"])
+        lc.shutdown_policy = "persistent"
+        assert (await wi.info({}, c1))["lifecycle"]["remote_stop_allowed"] is False
+        with pytest.raises(ProtocolError) as exc3:
+            await wi.shutdown({"cancel_jobs": False}, c1)
+        assert exc3.value.code == AUTH_FORBIDDEN
+
+        # Local admin (auth.local) is ALWAYS allowed, including cancel_jobs=True
+        local_admin = SimpleNamespace(peer_node_id="__local_admin__", is_local_admin=True)
+        res_admin = await wi.shutdown({"cancel_jobs": True}, local_admin)
+        assert res_admin == {"stopping": True, "surviving_jobs": 0}
+
+    def test_nfs_stale_heartbeat_and_force_stale(self, tmp_path):
+        old_ts = time.time() - daemon.STALE_HEARTBEAT_SECS - 60
+        daemon.pid_path(tmp_path).write_text(
+            json.dumps(
+                {
+                    "pid": 999999,
+                    "started_at": old_ts,
+                    "hostname": "dead-slurm-node",
+                    "last_heartbeat": old_ts,
+                }
+            )
+        )
+        # Stale heartbeat auto-prunes even for a different hostname!
+        assert daemon.read_running(tmp_path) is None
+        assert not daemon.pid_path(tmp_path).exists()
+
+        # Fresh remote heartbeat is protected UNLESS force_stale=True
+        daemon.pid_path(tmp_path).write_text(
+            json.dumps(
+                {
+                    "pid": 999999,
+                    "started_at": time.time(),
+                    "hostname": "live-slurm-node",
+                    "last_heartbeat": time.time(),
+                }
+            )
+        )
+        assert daemon.read_running(tmp_path) is not None
+        assert daemon.read_running(tmp_path, force_stale=True) is None
+
+    def test_spawn_daemon_kills_orphan_on_ready_timeout_and_strips_pair_env(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("SLEAP_CONNECT_PAIR", "sleap2secretshouldbestripped")
+        captured_env = {}
+        killed = []
+
+        class _HangingProc:
+            pid = 42424
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                killed.append("terminate")
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                killed.append("kill")
+
+        def _fake_popen(cmd, **kwargs):
+            captured_env.update(kwargs.get("env") or {})
+            return _HangingProc()
+
+        monkeypatch.setattr(daemon.subprocess, "Popen", _fake_popen)
+        with pytest.raises(daemon.DaemonStartError, match="was stopped"):
+            daemon.spawn_daemon(["serve"], tmp_path, ready_timeout=0.1)
+        assert "SLEAP_CONNECT_PAIR" not in captured_env
+        assert "terminate" in killed

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 import json
 from pathlib import Path
 from typing import Dict, List
@@ -14,12 +15,14 @@ from sleap_connect.jobs.queue import JobQueue
 from sleap_connect.jobs.spec import TrainJobSpec
 from sleap_connect.jobs.store import JobStore
 from sleap_connect.protocol_v1.errors import JOB_SPEC_INVALID, ProtocolError
+from sleap_connect.protocol_v1 import job_methods as job_methods_module
 from sleap_connect.protocol_v1.job_methods import JobMethods, _spec_summary
 from sleap_connect.protocol_v1.job_paths import JobPathPolicy
 from sleap_connect.protocol_v1.labels_fetch import (
     LabelsDownloadCanceled,
     URL_CACHE_DIR_NAME,
     fetch_labels_url,
+    redact_labels_url,
     sanitize_url_for_log,
     validate_labels_url,
 )
@@ -46,13 +49,27 @@ def test_validate_labels_url_and_sanitization():
     validate_labels_url(
         "http://127.0.0.1:8787/abc/labels.slp",
         {"Authorization": "Bearer slp_ds_123"},
+        _allow_unsafe_localhost=True,
     )
     assert (
         sanitize_url_for_log("https://slp.sh/zxQpuC/labels.slp?token=secret#v=1")
         == "slp.sh/zxQpuC/labels.slp"
     )
+    assert (
+        redact_labels_url("https://user:pass@slp.sh/zxQpuC/labels.slp?token=secret#v=1")
+        == "https://slp.sh/zxQpuC/labels.slp"
+    )
 
-    for bad in ("", "file:///etc/passwd", "ftp://example.com/a.slp", "/local/a.slp"):
+    for bad in (
+        "",
+        "file:///etc/passwd",
+        "ftp://example.com/a.slp",
+        "/local/a.slp",
+        "http://slp.sh/zxQpuC/labels.slp",
+        "http://127.0.0.1:8787/abc/labels.slp",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://evil.example.com/labels.slp",
+    ):
         with pytest.raises(ProtocolError) as exc:
             validate_labels_url(bad)
         assert exc.value.code == JOB_SPEC_INVALID
@@ -116,15 +133,15 @@ async def test_fetch_labels_url_streams_caches_and_revalidates(tmp_path: Path):
             logs.append(msg)
 
         url = f"{base}/zxQpuC/labels.slp"
+        # Public (unauthenticated) downloads populate and revalidate the shared cache.
         p1 = await fetch_labels_url(
             url,
             tmp_path / URL_CACHE_DIR_NAME,
             job_id="job-1",
-            headers={"Authorization": "Bearer tok-123"},
             on_progress=log_cb,
+            _allow_unsafe_localhost=True,
         )
         assert p1.read_bytes() == payload
-        assert calls[0]["Authorization"] == "Bearer tok-123"
         assert any("Downloading labels" in m for m in logs)
 
         logs.clear()
@@ -132,12 +149,27 @@ async def test_fetch_labels_url_streams_caches_and_revalidates(tmp_path: Path):
             url,
             tmp_path / URL_CACHE_DIR_NAME,
             job_id="job-2",
-            headers={"Authorization": "Bearer tok-123"},
             on_progress=log_cb,
+            _allow_unsafe_localhost=True,
         )
         assert p2 == p1
         assert calls[1].get("If-None-Match") == '"v1"'
         assert any("Using cached labels" in m for m in logs)
+
+        # Authenticated downloads MUST NOT reuse or populate the shared cache.
+        priv_dest = tmp_path / "runs" / "job-auth" / "labels.slp"
+        p3 = await fetch_labels_url(
+            url,
+            tmp_path / URL_CACHE_DIR_NAME,
+            job_id="job-auth",
+            headers={"Authorization": "Bearer tok-123"},
+            private_dest=priv_dest,
+            _allow_unsafe_localhost=True,
+        )
+        assert p3 == priv_dest
+        assert p3.read_bytes() == payload
+        assert calls[2]["Authorization"] == "Bearer tok-123"
+        assert "If-None-Match" not in calls[2]
     finally:
         await runner.cleanup()
 
@@ -169,10 +201,16 @@ async def test_fetch_labels_url_strips_auth_on_cross_origin_redirect(tmp_path: P
             f"{s_base}/priv/labels.slp",
             tmp_path / URL_CACHE_DIR_NAME,
             job_id="job-redir",
-            headers={"Authorization": "Bearer secret-token"},
+            headers={
+                "Authorization": "Bearer secret-token",
+                "X-Custom-Secret": "do-not-leak",
+                "Accept": "*/*",
+            },
+            _allow_unsafe_localhost=True,
         )
         assert dest.read_bytes() == payload
         assert "Authorization" not in target_headers[0]
+        assert "X-Custom-Secret" not in target_headers[0]
     finally:
         await s_runner.cleanup()
         await t_runner.cleanup()
@@ -209,6 +247,7 @@ async def test_fetch_labels_url_honors_cancel_and_cleans_part(tmp_path: Path):
                 tmp_path / URL_CACHE_DIR_NAME,
                 job_id="job-cancel",
                 is_canceled=is_canceled,
+                _allow_unsafe_localhost=True,
             )
         assert list((tmp_path / URL_CACHE_DIR_NAME).glob("*.part")) == []
     finally:
@@ -230,6 +269,17 @@ async def test_job_methods_strips_headers_from_sqlite_and_materializes_url(
 
     app.router.add_get("/abc/labels.slp", handle_file)
     runner, base = await _start_http_app(app)
+
+    monkeypatch.setattr(
+        job_methods_module,
+        "validate_labels_url",
+        partial(validate_labels_url, _allow_unsafe_localhost=True),
+    )
+    monkeypatch.setattr(
+        job_methods_module,
+        "fetch_labels_url",
+        partial(fetch_labels_url, _allow_unsafe_localhost=True),
+    )
 
     store = JobStore(tmp_path / "jobs.db")
     await store.connect()
@@ -261,7 +311,6 @@ async def test_job_methods_strips_headers_from_sqlite_and_materializes_url(
             check_paths=True,
         )
 
-        # Mock spawn_detached to finish immediately with exit 0.
         class _FakeProc:
             pid = 99999
             returncode = 0
@@ -284,7 +333,7 @@ async def test_job_methods_strips_headers_from_sqlite_and_materializes_url(
                     "type": "train",
                     "config_contents": ["data_config: {}\n"],
                     "model_types": ["single_instance"],
-                    "labels_url": f"{base}/abc/labels.slp",
+                    "labels_url": f"{base}/abc/labels.slp?sig=redact-me",
                     "labels_url_headers": {"Authorization": "Bearer top-secret"},
                     "output_dir": str(shared_dir / "sleap-runs" / "proj"),
                 }
@@ -294,22 +343,25 @@ async def test_job_methods_strips_headers_from_sqlite_and_materializes_url(
         job_id = resp["job_id"]
         await jm.wait_for_job(job_id, timeout=10)
 
-        # Auth header was sent over HTTP, never persisted to SQLite.
+        # Auth header was sent over HTTP, never persisted to SQLite; query redacted.
         assert seen_auth == ["Bearer top-secret"]
         rec = await store.get_job(job_id)
         assert rec is not None
         assert rec.state == "completed"
         assert rec.spec.labels_url_headers is None
         assert "top-secret" not in json.dumps(rec.spec.to_dict())
+        assert "redact-me" not in json.dumps(rec.spec.to_dict())
         assert builder.seen_specs[0].labels_path is not None
         cached = Path(builder.seen_specs[0].labels_path)
         assert cached.is_file()
         assert cached.read_bytes() == payload
         assert rec.result is not None
         assert rec.result["labels_path"] == str(cached)
-        # Verify the cached labels_path is allowed by JobPathPolicy for follow-up track jobs!
+        # Materialized file is inside runs_dir (allowed for follow-up track jobs),
+        # while url_cache itself lives outside runs_dir and is excluded!
         assert jm.path_policy is not None
         assert jm.path_policy.allows(str(cached))
+        assert not jm.path_policy.allows(str(jm.url_cache_dir / "other.slp"))
     finally:
         await store.close()
         await runner.cleanup()

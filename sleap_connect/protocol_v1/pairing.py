@@ -1,47 +1,77 @@
-"""Pairing-ticket generation and validation.
-
-A pairing ticket is a short-lived, one-time secret that lets a new client
-establish trust with this worker on first contact (protocol spec §3.2).
-
-By default, pending tickets live in memory only — fine when the same
-process both mints and validates them (e.g. in tests, or a single-process
-embedding). When a `path` is given, pending secrets are additionally
-persisted to a small JSON file: this is what lets a *separate* CLI
-invocation (``sleap-connect pair``) mint a ticket that an already-running
-``sleap-connect serve`` process — a different OS process entirely — will
-recognize, by having both point at the same file. Secrets are still
-short-lived (5 min default) and single-use either way; persisting them
-doesn't change that, it just makes them visible across processes.
+"""Pairing-ticket generation and validation (hardened with file locking,
+constant-time comparison, atomic `0o600` writes, and rate limiting).
 """
 
+import hmac
 import json
 import os
 import secrets
-import stat
+import sys
 import time
+from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Union
+from typing import Deque, Dict, Iterator, List, Optional, Union
+
+from sleap_connect.protocol_v1.security import (
+    atomic_write_secret,
+    ensure_dir_0700,
+    restrict_file_0600,
+)
 
 # 5 minutes, per protocol spec §3.2.
 DEFAULT_TICKET_TTL_SECS = 300
+# Hard ceiling on caller-supplied `expires_at` (matches sleap-app's 3600s invite TTL).
+MAX_TICKET_TTL_SECS = 3600
+# Rate limit on failed claims per sliding window.
+DEFAULT_MAX_FAILED_CLAIMS = 20
+DEFAULT_CLAIM_WINDOW_SECS = 60.0
+
+
+@contextmanager
+def _file_lock(path: Optional[Path]) -> Iterator[None]:
+    """Acquire an advisory inter-process exclusive lock adjacent to `path`."""
+    if path is None:
+        yield
+        return
+    ensure_dir_0700(path.parent)
+    lock_path = path.with_name(path.name + ".lock")
+    flags = os.O_CREAT | os.O_RDWR
+    fd = os.open(str(lock_path), flags, 0o600)
+    restrict_file_0600(lock_path)
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                os.lseek(fd, 0, os.SEEK_SET)
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+    finally:
+        os.close(fd)
 
 
 @dataclass
 class PairingTicket:
-    """A one-time pairing ticket, as printed/QR-coded for a new client.
-
-    Attributes:
-        node_id: This worker's public identity.
-        addrs: Direct address(es) the client can dial (e.g. ``ws://host:port``).
-        secret: One-time secret proving possession of this ticket.
-        expires_at: Unix timestamp after which `secret` is no longer valid.
-        iroh: Optional iroh dial info (``node_id``, ``relay_url``,
-            ``direct_addrs`` — see `iroh_live.build_iroh_section`) for a
-            client that can't reach `addrs` directly. Omitted from the
-            serialized ticket entirely when ``None``, so tickets from a
-            worker not serving iroh are unchanged.
-    """
+    """A one-time pairing ticket, as printed/QR-coded for a new client."""
 
     node_id: str
     addrs: List[str]
@@ -63,57 +93,38 @@ class PairingTicket:
 
 
 class PendingPairings:
-    """Tracks outstanding, not-yet-claimed pairing secrets.
-
-    In-memory only unless `path` is given (see module docstring).
-    """
+    """Tracks outstanding, not-yet-claimed pairing secrets."""
 
     def __init__(
         self,
         ttl_secs: float = DEFAULT_TICKET_TTL_SECS,
         path: Optional[Union[str, Path]] = None,
+        *,
+        max_failed_claims: int = DEFAULT_MAX_FAILED_CLAIMS,
+        claim_window_secs: float = DEFAULT_CLAIM_WINDOW_SECS,
     ):
-        """Initialize with no pending tickets (or load them from `path`).
-
-        Args:
-            ttl_secs: How long a generated ticket's secret remains valid.
-            path: If given, persist pending secrets here so a separate
-                process can mint/claim tickets against the same set.
-        """
         self._ttl_secs = ttl_secs
         self._path = Path(path) if path is not None else None
         self._secrets: Dict[str, float] = self._load() if self._path else {}
+        self._max_failed_claims = max_failed_claims
+        self._claim_window_secs = claim_window_secs
+        self._failed_claims: Deque[float] = deque()
 
     def create(
         self, node_id: str, addrs: List[str], iroh: Optional[dict] = None
     ) -> PairingTicket:
-        """Generate a new one-time pairing ticket.
+        """Generate a new one-time pairing ticket."""
+        with _file_lock(self._path):
+            if self._path is not None:
+                self._secrets = self._load()
 
-        Args:
-            node_id: This worker's public identity, to embed in the ticket.
-            addrs: Direct address(es) the client should dial.
-            iroh: Optional iroh dial info to embed in the ticket.
+            secret = secrets.token_urlsafe(16)
+            expires_at = time.time() + self._ttl_secs
+            self._secrets[secret] = expires_at
+            self._prune_expired()
 
-        Returns:
-            The new `PairingTicket`.
-        """
-        if self._path is not None:
-            self._secrets = self._load()  # pick up secrets from other processes
-
-        # 16 random bytes (128-bit), stored as the URL-safe base64 string of
-        # those exact bytes — `token_urlsafe(16)` does precisely that (it's
-        # `base64.urlsafe_b64encode(token_bytes(16))` with padding
-        # stripped), which matters because the one-line pairing code format
-        # (protocol_v1.pair_code) embeds this secret as 16 raw bytes and
-        # must reconstruct the identical string on decode for `claim` to
-        # recognize it.
-        secret = secrets.token_urlsafe(16)
-        expires_at = time.time() + self._ttl_secs
-        self._secrets[secret] = expires_at
-        self._prune_expired()
-
-        if self._path is not None:
-            self._save()
+            if self._path is not None:
+                self._save()
 
         return PairingTicket(
             node_id=node_id,
@@ -123,82 +134,144 @@ class PendingPairings:
             iroh=iroh,
         )
 
-    def register(self, secret: str, expires_at: float) -> None:
+    def register(
+        self,
+        secret: str,
+        expires_at: float,
+        *,
+        max_ttl_secs: float = MAX_TICKET_TTL_SECS,
+    ) -> float:
         """Register an externally generated one-time secret (e.g. a `sleap2` invite).
 
-        Persists atomically to `path` when configured so an already-running
-        worker picks it up live via `claim`.
+        Caps `expires_at` to `now + max_ttl_secs` so an untrusted invite cannot
+        plant a multi-year persistent backdoor secret. Returns the effective
+        `expires_at` timestamp.
         """
-        if self._path is not None:
-            self._secrets = self._load()
-        self._secrets[secret] = float(expires_at)
-        self._prune_expired()
-        if self._path is not None:
-            self._save()
+        now = time.time()
+        capped_exp = min(float(expires_at), now + float(max_ttl_secs))
+        with _file_lock(self._path):
+            if self._path is not None:
+                self._secrets = self._load()
+            self._secrets[secret] = capped_exp
+            self._prune_expired()
+            if self._path is not None:
+                self._save()
+        return capped_exp
+
+    def remove(self, secret: str) -> bool:
+        """Explicitly remove a pending secret (e.g. when an iroh invite fails)."""
+        with _file_lock(self._path):
+            if self._path is not None:
+                self._secrets = self._load()
+            match_key = self._find_constant_time(secret)
+            if match_key is None:
+                return False
+            self._secrets.pop(match_key, None)
+            if self._path is not None:
+                self._save()
+            return True
 
     def is_pending(self, secret: str) -> bool:
         """Whether `secret` is currently registered and unexpired."""
-        if self._path is not None:
-            self._secrets = self._load()
-        self._prune_expired()
-        return secret in self._secrets
+        with _file_lock(self._path):
+            if self._path is not None:
+                self._secrets = self._load()
+            self._prune_expired()
+            return self._find_constant_time(secret) is not None
+
+    def _check_rate_limit(self) -> bool:
+        now = time.monotonic()
+        cutoff = now - self._claim_window_secs
+        while self._failed_claims and self._failed_claims[0] < cutoff:
+            self._failed_claims.popleft()
+        return len(self._failed_claims) < self._max_failed_claims
+
+    def _record_failed_claim(self) -> None:
+        now = time.monotonic()
+        cutoff = now - self._claim_window_secs
+        while self._failed_claims and self._failed_claims[0] < cutoff:
+            self._failed_claims.popleft()
+        self._failed_claims.append(now)
+
+    def _find_constant_time(self, candidate: str) -> Optional[str]:
+        """Look up `candidate` across `self._secrets` using `hmac.compare_digest`."""
+        if not isinstance(candidate, str) or not candidate:
+            return None
+        matched: Optional[str] = None
+        for key in self._secrets:
+            if hmac.compare_digest(key, candidate):
+                matched = key
+        return matched
 
     def claim(self, secret: str) -> bool:
-        """Consume a pairing secret if it's valid and unexpired.
+        """Consume a pairing secret if valid and unexpired (file-locked, constant-time).
 
-        Single-use: whether it succeeds or fails on expiry, the secret is
-        removed and can't be claimed again.
-
-        Args:
-            secret: The secret from a `pair.claim` request.
-
-        Returns:
-            True if the secret was valid and is now consumed; False if it
-            was unknown or had already expired.
+        Only rewrites the backing file when an entry is actually mutated (never
+        rewrites on unknown secret guesses).
         """
-        if self._path is not None:
-            self._secrets = self._load()  # pick up secrets from other processes
-
-        expires_at = self._secrets.pop(secret, None)
-
-        if self._path is not None:
-            self._save()
-
-        if expires_at is None:
+        if not self._check_rate_limit():
             return False
-        return time.time() <= expires_at
+
+        with _file_lock(self._path):
+            if self._path is not None:
+                self._secrets = self._load()
+
+            match_key = self._find_constant_time(secret)
+            if match_key is None:
+                self._record_failed_claim()
+                return False
+
+            expires_at = self._secrets.pop(match_key, None)
+            if self._path is not None:
+                self._save()
+
+        if expires_at is None or time.time() > expires_at:
+            self._record_failed_claim()
+            return False
+        return True
 
     def pending_count(self) -> int:
         """How many pairing secrets are outstanding (unexpired, unclaimed)."""
-        if self._path is not None:
-            self._secrets = self._load()
-        self._prune_expired()
-        return len(self._secrets)
+        with _file_lock(self._path):
+            if self._path is not None:
+                self._secrets = self._load()
+            self._prune_expired()
+            return len(self._secrets)
 
     def clear(self) -> int:
         """Invalidate every outstanding pairing secret. Returns how many were valid."""
-        if self._path is not None:
-            self._secrets = self._load()
-        self._prune_expired()
-        n = len(self._secrets)
-        self._secrets = {}
-        if self._path is not None:
-            self._save()
-        return n
+        with _file_lock(self._path):
+            if self._path is not None:
+                self._secrets = self._load()
+            self._prune_expired()
+            n = len(self._secrets)
+            if n > 0 or self._secrets:
+                self._secrets = {}
+                if self._path is not None:
+                    self._save()
+            return n
 
     def _prune_expired(self) -> None:
         now = time.time()
         self._secrets = {s: e for s, e in self._secrets.items() if e >= now}
 
     def _load(self) -> Dict[str, float]:
-        if not self._path.exists():
+        if self._path is None or not self._path.exists():
             return {}
-        data = json.loads(self._path.read_text())
-        return {s: e for s, e in data.get("pending", {}).items() if e >= time.time()}
+        try:
+            data = json.loads(self._path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        now = time.time()
+        return {
+            s: float(e)
+            for s, e in data.get("pending", {}).items()
+            if isinstance(s, str) and isinstance(e, (int, float)) and e >= now
+        }
 
     def _save(self) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        temp_path = self._path.with_suffix(".tmp")
-        temp_path.write_text(json.dumps({"pending": self._secrets}))
-        os.chmod(temp_path, stat.S_IRUSR | stat.S_IWUSR)
-        os.replace(temp_path, self._path)
+        if self._path is None:
+            return
+        atomic_write_secret(
+            self._path, json.dumps({"pending": self._secrets}), mode=0o600
+        )

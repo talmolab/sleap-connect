@@ -130,7 +130,7 @@ class TestPrompt:
     def test_home_folder_gets_a_warning(self, tmp_path):
         store = _store(tmp_path)
         result = CliRunner().invoke(_confirm_cmd(store, Path.home().resolve()), input="n\n")
-        assert "whole home folder" in result.output
+        assert "home directory" in result.output.lower()
 
     def test_without_a_terminal_nothing_is_shared(self, tmp_path):
         store = _store(tmp_path)
@@ -154,7 +154,7 @@ class TestFolderCommands:
 
         removed = self._run(remove_folder, tmp_path, "lab")
         assert 'Stopped sharing "lab"' in removed.output
-        assert "No shared folders" in self._run(folders, tmp_path).output
+        assert "No permanently shared folders" in self._run(folders, tmp_path).output
 
     def test_add_without_a_terminal_needs_yes(self, tmp_path):
         result = self._run(add_folder, tmp_path, str(tmp_path))

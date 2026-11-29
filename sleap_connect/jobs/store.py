@@ -170,7 +170,18 @@ class JobStore:
 
     async def connect(self) -> None:
         """Open the database connection and ensure the schema exists."""
+        if self._db_path != ":memory:":
+            from sleap_connect.protocol_v1.security import (
+                ensure_dir_0700,
+                restrict_file_0600,
+            )
+
+            ensure_dir_0700(Path(self._db_path).parent)
         self._conn = await aiosqlite.connect(self._db_path)
+        if self._db_path != ":memory:":
+            from sleap_connect.protocol_v1.security import restrict_file_0600
+
+            restrict_file_0600(self._db_path)
         self._conn.row_factory = aiosqlite.Row
         await self._conn.executescript(_SCHEMA)
         cursor = await self._conn.execute("PRAGMA table_info(jobs)")

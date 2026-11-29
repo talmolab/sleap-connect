@@ -1,38 +1,19 @@
-"""iroh QUIC transport binding for the sleap-connect protocol v1 (item 2.2).
+"""iroh QUIC transport binding for the sleap-connect protocol v2.
 
-Runs alongside the existing WebSocket transport (`server.py`), not instead
-of it: a worker accepts both, so a plain WS-only client keeps working
-unchanged, and a client that can't reach the worker directly (no shared
-network/VPN/Tailscale) falls back to iroh's own direct-then-relay dialing
-instead. See `ProtocolV1Server.serve_iroh`, which drives connections
-accepted here through the exact same handshake/dispatch logic as the WS
-path — nothing above the transport layer needed to change to support this.
-
-Deferred import throughout sleap_connect (see `server.py`'s `_handle_iroh_incoming`):
-`iroh` is only imported by code paths that actually use it, so a `sleap-connect`
-install that never touches iroh doesn't need the dependency installed.
-
-Wire framing: an iroh `BiStream` is just two raw byte pipes with no
-built-in message boundaries — unlike a WebSocket connection, where each
-`.send()`/`.recv()` call already carries one discrete message. Each
-envelope JSON frame here is therefore length-prefixed: a 4-byte big-endian
-length, then that many bytes of UTF-8-encoded JSON.
-
-End-of-stream detection (verified by hand, not just from the docs): a
-clean `SendStream.finish()` with nothing left to read shows up on the
-receiving side as an `iroh.IrohError` from `RecvStream.read_exact` —
-`kind() == IrohErrorKind.STREAM`, message `"FinishedEarly(0)"` — the same
-generic error type and kind an abrupt disconnect mid-read also raises.
-There's no reliable way (and, for this protocol, no need) to tell those
-apart: either way the connection is over, exactly like a WebSocket's
-`ConnectionClosed` already covers both a clean and an abrupt close with
-one exception type.
+Wire framing: each envelope JSON frame is length-prefixed with a 4-byte
+big-endian unsigned integer followed by that many UTF-8 bytes.
+ALPN remains `b"sleap-connect/protocol-v1"` so mismatched v1/v2 peers still
+negotiate `hello` and surface a clear upgrade message.
 """
 
 import struct
 from typing import TYPE_CHECKING, Optional
 
-from sleap_connect.protocol_v1.server import DEFAULT_WS_MAX_SIZE, TransportClosed
+from sleap_connect.protocol_v1.server import (
+    DEFAULT_WS_MAX_SIZE,
+    PRE_AUTH_MAX_FRAME_BYTES,
+    TransportClosed,
+)
 
 if TYPE_CHECKING:
     import iroh
@@ -41,30 +22,14 @@ _LENGTH_PREFIX = struct.Struct(">I")  # 4-byte big-endian length prefix
 
 
 class FrameTooLarge(Exception):
-    """A peer's length prefix claimed more than `max_size` bytes.
-
-    Raised before the (potentially huge) second `read_exact` is ever
-    attempted — a raw QUIC stream has no built-in size limit the way
-    `websockets` enforces one on a WS connection (`server.py`'s
-    `DEFAULT_WS_MAX_SIZE`), so this is iroh's counterpart: without it, a
-    malformed or hostile 4-byte length prefix (up to ~4 GiB) would make
-    `read_exact` try to buffer that much.
-    """
+    """A peer's length prefix claimed more than `max_size` bytes."""
 
 
-# The ALPN identifying this protocol on the wire — an iroh connection with
-# any other ALPN is a different application entirely, not a malformed
-# request, so the worker's Endpoint is configured to only ever accept this
-# one.
 ALPN = b"sleap-connect/protocol-v1"
 
 
 async def write_frame(send: "iroh.SendStream", data: str) -> None:
-    """Write one length-prefixed frame: a 4-byte big-endian length, then
-    that many UTF-8 bytes. Shared by the control-stream transport below and
-    item 2.4's blob-range-read stream (`server.py`'s `_serve_iroh_blob_stream`)
-    — the same framing convention, reused rather than duplicated.
-    """
+    """Write one length-prefixed UTF-8 frame."""
     payload = data.encode("utf-8")
     await send.write_all(_LENGTH_PREFIX.pack(len(payload)) + payload)
 
@@ -72,21 +37,7 @@ async def write_frame(send: "iroh.SendStream", data: str) -> None:
 async def read_frame(
     recv: "iroh.RecvStream", max_size: int = DEFAULT_WS_MAX_SIZE
 ) -> Optional[str]:
-    """Read one length-prefixed frame (the read-side counterpart of
-    `write_frame`). Returns `None` once the stream ends, clean or abrupt —
-    per the module-level docstring above, iroh doesn't reliably distinguish
-    those and this protocol doesn't need to.
-
-    Args:
-        recv: The stream to read from.
-        max_size: Largest frame accepted, in bytes — see `FrameTooLarge`.
-            Defaults to the same ceiling the WS transport enforces
-            (`DEFAULT_WS_MAX_SIZE`), so a `labels_content` embed that fits
-            over one transport fits over the other too.
-
-    Raises:
-        FrameTooLarge: the claimed length exceeds `max_size`.
-    """
+    """Read one length-prefixed UTF-8 frame, enforcing `max_size` before allocating."""
     import iroh
 
     try:
@@ -103,42 +54,29 @@ async def read_frame(
 
 
 class IrohStreamTransport:
-    """Adapts one iroh `BiStream` to the `server.Transport` shape.
+    """Adapts one iroh `BiStream` to the `server.Transport` shape."""
 
-    One `BiStream` carries every envelope frame for the connection's
-    lifetime — protocol v1's hello/req/res/event frames all multiplex over
-    this single stream, the same as one WebSocket connection carries every
-    frame for that connection.
-    """
-
-    def __init__(self, connection: "iroh.Connection", bi: "iroh.BiStream"):
-        """Wrap an already-open bidirectional stream.
-
-        Args:
-            connection: The iroh `Connection` this stream belongs to —
-                kept only so `close()` can end the whole connection, not
-                just this one stream.
-            bi: The `BiStream` to frame envelope traffic over.
-        """
+    def __init__(
+        self,
+        connection: "iroh.Connection",
+        bi: "iroh.BiStream",
+        max_size: int = PRE_AUTH_MAX_FRAME_BYTES,
+    ):
         self._connection = connection
         self._send = bi.send()
         self._recv = bi.recv()
+        self._max_size = max_size
+
+    def set_max_size(self, max_size: int) -> None:
+        """Raise the frame cap once authentication completes."""
+        self._max_size = max_size
 
     async def send(self, data: str) -> None:
         await write_frame(self._send, data)
 
     async def recv(self) -> str:
-        # The `Transport` protocol requires raising TransportClosed once
-        # there won't be another frame — read_frame's `None` sentinel (a
-        # simpler primitive, reused as-is by the blob stream's read loop,
-        # which prefers a plain `if x is None: return` over an exception)
-        # gets translated to that exception right here, at the boundary.
-        # An oversized frame is treated the same way, for the same reason
-        # the WS transport's own "message too big" close already looks like
-        # a plain disconnect to `_run_connection` (ConnectionClosed ->
-        # TransportClosed) rather than an unhandled exception.
         try:
-            text = await read_frame(self._recv)
+            text = await read_frame(self._recv, max_size=self._max_size)
         except FrameTooLarge:
             raise TransportClosed()
         if text is None:

@@ -1,38 +1,33 @@
 """Forwards a training job's local ZMQ progress stream as job.metric/job.curve
-protocol v1 events.
+protocol v2 events.
 
-Reuses `ProgressReporter`'s already-proven ZMQ SUB-socket draining loop (the
-same ports/messages `job_executor.py`'s legacy RTC path already forwards
-verbatim as `PROGRESS_REPORT::<raw>`) by handing it a small `channel`-shaped
-sink instead of a real `RTCDataChannel` — only the *consumption* is reused,
-since `ProgressReporter.start_progress_listener`'s forwarding loop only ever
-calls one method (`channel.send(str)`) on whatever object it's given.
-
-The raw message shape (confirmed against `sleap-app`'s existing
-`trainingStore.ts` parsing of these same `PROGRESS_REPORT::` messages, which
-has been live since before protocol v1 existed) is a JSON object with an
-`event` field (`"train_begin"`, `"epoch_begin"`, `"epoch_end"`, `"batch_end"`,
-...), `epoch`, and a `logs` dict with `"loss"`/`"train/loss"`/`"val/loss"`
-keys (occasionally nested under `py_dict` instead — jsonpickle encoding
-quirk from older sleap-nn versions).
+Connects to sleap-nn's local ZMQ progress stream (a PUB socket for control
+commands such as Stop Early, and a SUB socket for progress updates) directly
+via `pyzmq` — with zero WebRTC/`aiortc` dependency. Supports both
+`tcp://127.0.0.1:<port>` (current sleap-nn) and POSIX `ipc://<path>` inside a
+`0o700` directory.
 
 Emits, rate-capped to `EMIT_INTERVAL_SECS`: one `job.epoch` per completed
 epoch (persisted, so replaying a job's events rebuilds its epoch loss plot),
 `job.curve` (batch-level loss, M4-downsampled, whole curve each time) and a
-`job.metric` summary (ETA, best loss, wandb link).
+`job.metric` summary (ETA, best loss, validated wandb link).
 """
 
 import asyncio
 import json
 import logging
 import math
+import os
+import sys
 from dataclasses import dataclass, field
-from typing import Awaitable, Callable, Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Awaitable, Callable, List, Optional, Tuple
+from urllib.parse import urlparse
 
-from sleap_connect.worker.progress_reporter import ProgressReporter
+import zmq
 
 # Rate cap for job.metric/job.curve emission — negligible bandwidth even over
-# a deliberately tiny relay throttle (see the roadmap's own math: ~1 KB/s).
+# a deliberately tiny relay throttle (~1 KB/s).
 EMIT_INTERVAL_SECS = 1.0
 
 # M4 downsampling caps the WIRE payload at roughly this many points. Each
@@ -42,6 +37,59 @@ MAX_CURVE_POINTS = 1000
 MAX_CURVE_BUCKETS = MAX_CURVE_POINTS // 4
 
 EmitFn = Callable[[str, dict], Awaitable[None]]
+
+
+def validate_wandb_url(url: object) -> Optional[str]:
+    """Return `url` if it is a safe HTTPS W&B URL, else None.
+
+    Accepts `https://wandb.ai/...` and `https://*.wandb.ai/...` (plus an
+    optional user-configured host via `$SLEAP_CONNECT_WANDB_HOST`, e.g. for
+    self-hosted enterprise W&B). Rejects `javascript:`, `http://`, arbitrary
+    third-party phishing domains, userinfo (`@`), and control characters.
+    """
+    if not isinstance(url, str):
+        return None
+    cleaned = url.strip()
+    if not cleaned or len(cleaned) > 2048:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return None
+    try:
+        parsed = urlparse(cleaned)
+    except ValueError:
+        return None
+    if parsed.scheme != "https":
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return None
+    if host == "wandb.ai" or host.endswith(".wandb.ai"):
+        return cleaned
+    extra_host = os.environ.get("SLEAP_CONNECT_WANDB_HOST", "").strip().lower()
+    if extra_host and host == extra_host:
+        return cleaned
+    return None
+
+
+def make_ipc_addresses(data_dir: Path, job_id: str) -> Tuple[str, str]:
+    """Return `(control_address, publish_address)` using `ipc://` in `data_dir` on POSIX.
+
+    Creates `<data_dir>/zmq` with mode `0o700` so other local users on shared
+    hosts cannot spoof progress events or send stop commands.
+    """
+    zmq_dir = Path(data_dir) / "zmq"
+    zmq_dir.mkdir(parents=True, exist_ok=True)
+    if sys.platform != "win32":
+        try:
+            os.chmod(zmq_dir, 0o700)
+        except OSError:
+            pass
+    safe_id = "".join(c for c in job_id if c.isalnum() or c in "-_")[:40] or "job"
+    ctrl = zmq_dir / f"{safe_id}.ctrl.sock"
+    pub = zmq_dir / f"{safe_id}.pub.sock"
+    return f"ipc://{ctrl}", f"ipc://{pub}"
 
 
 def _finite_or_none(value) -> Optional[float]:
@@ -103,8 +151,7 @@ def downsample_m4(
 
     Visually lossless compared to naive decimation or reservoir sampling —
     every bucket keeps its own min and max y value, so a real loss spike
-    always survives, which is exactly why the spec picked M4 over naive/
-    reservoir sampling for a live loss curve.
+    always survives.
 
     Args:
         points: (x, y) pairs, already sorted by non-decreasing x.
@@ -121,8 +168,6 @@ def downsample_m4(
     x1 = points[-1][0]
     span = x1 - x0
     if span <= 0:
-        # All points share one x (shouldn't happen for a monotonic step
-        # counter, but don't crash on it) — fall back to first/min/max/last.
         lo = min(points, key=lambda p: p[1])
         hi = max(points, key=lambda p: p[1])
         out = {points[0], points[-1], lo, hi}
@@ -156,22 +201,121 @@ def downsample_m4(
     return out
 
 
-class _SinkChannel:
-    """Adapts `ProgressReporter.start_progress_listener`'s one-method
-    `channel.send(str)` forwarding call onto a plain callback, so that
-    loop's real ZMQ-draining logic (NOBLOCK recv_all, polling interval,
-    cleanup) can be reused verbatim with no RTCDataChannel in sight.
+class _ZmqProgressReporter:
+    """Minimal self-contained ZMQ PUB/SUB listener for training jobs.
+
+    Replaces the legacy `aiortc`-coupled `ProgressReporter` with pure
+    stdlib + `pyzmq`. Handles `ipc://` socket permissions (`0o600`) and
+    stale socket cleanup on POSIX.
     """
 
-    _PREFIX = "PROGRESS_REPORT::"
+    def __init__(self, control_address: str, progress_address: str):
+        self.control_address = control_address
+        self.progress_address = progress_address
+        self.context: Optional[zmq.Context] = None
+        self.ctrl_socket: Optional[zmq.Socket] = None
+        self.progress_socket: Optional[zmq.Socket] = None
+        self.listener_task: Optional[asyncio.Task] = None
+        self.running = False
 
-    def __init__(self, on_message: Callable[[str], None]):
-        self._on_message = on_message
+    def _prepare_ipc_bind(self, address: str) -> Optional[Path]:
+        if not address.startswith("ipc://"):
+            return None
+        sock_path = Path(address[len("ipc://") :])
+        sock_path.parent.mkdir(parents=True, exist_ok=True)
+        if sys.platform != "win32":
+            try:
+                os.chmod(sock_path.parent, 0o700)
+            except OSError:
+                pass
+        try:
+            sock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return sock_path
 
-    def send(self, msg: str) -> None:
-        if msg.startswith(self._PREFIX):
-            msg = msg[len(self._PREFIX) :]
-        self._on_message(msg)
+    def _secure_ipc_socket(self, sock_path: Optional[Path]) -> None:
+        if sock_path is not None and sys.platform != "win32":
+            try:
+                os.chmod(sock_path, 0o600)
+            except OSError:
+                pass
+
+    def start_control_socket(self) -> None:
+        if self.context is None:
+            self.context = zmq.Context()
+        sock_path = self._prepare_ipc_bind(self.control_address)
+        sock = self.context.socket(zmq.PUB)
+        sock.bind(self.control_address)
+        self._secure_ipc_socket(sock_path)
+        self.ctrl_socket = sock
+
+    def send_control_message(self, message: str) -> None:
+        if self.ctrl_socket is not None:
+            self.ctrl_socket.send_string(message)
+
+    async def _listen_loop(self, on_message: Callable[[str], None]) -> None:
+        if self.context is None:
+            self.context = zmq.Context()
+        sock_path = self._prepare_ipc_bind(self.progress_address)
+        sock = self.context.socket(zmq.SUB)
+        sock.bind(self.progress_address)
+        self._secure_ipc_socket(sock_path)
+        sock.setsockopt_string(zmq.SUBSCRIBE, "")
+        self.progress_socket = sock
+        self.running = True
+        loop = asyncio.get_running_loop()
+
+        def recv_all() -> List[str]:
+            messages: List[str] = []
+            try:
+                while True:
+                    messages.append(sock.recv_string(flags=zmq.NOBLOCK))
+            except zmq.Again:
+                pass
+            return messages
+
+        while self.running:
+            msgs = await loop.run_in_executor(None, recv_all)
+            for msg in msgs:
+                try:
+                    on_message(msg)
+                except Exception as e:
+                    logging.error("[metrics] Failed to process ZMQ progress: %s", e)
+            await asyncio.sleep(0.05)
+
+    def start_progress_listener_task(
+        self, on_message: Callable[[str], None]
+    ) -> asyncio.Task:
+        self.listener_task = asyncio.create_task(self._listen_loop(on_message))
+        return self.listener_task
+
+    async def async_cleanup(self) -> None:
+        self.running = False
+        if self.listener_task and not self.listener_task.done():
+            self.listener_task.cancel()
+            await asyncio.wait({self.listener_task}, timeout=2.0)
+
+        if self.ctrl_socket is not None:
+            self.ctrl_socket.setsockopt(zmq.LINGER, 0)
+            self.ctrl_socket.close()
+            self.ctrl_socket = None
+
+        if self.progress_socket is not None:
+            self.progress_socket.setsockopt(zmq.LINGER, 0)
+            self.progress_socket.close()
+            self.progress_socket = None
+
+        if self.context is not None:
+            self.context.term()
+            self.context = None
+
+        for addr in (self.control_address, self.progress_address):
+            if addr.startswith("ipc://"):
+                try:
+                    Path(addr[len("ipc://") :]).unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 @dataclass
@@ -183,8 +327,6 @@ class _MetricsState:
     best_loss: Optional[float] = None
     wandb_url: Optional[str] = None
     eta_seconds: Optional[float] = None
-    # Batch-level train loss only, x = global batch step. Epoch losses go
-    # out separately as one `job.epoch` event per epoch (`pending_epochs`).
     curve: List[Tuple[float, float]] = field(default_factory=list)
     pending_epochs: List[dict] = field(default_factory=list)
     dirty: bool = False
@@ -194,24 +336,25 @@ class _MetricsState:
 
 class JobMetricsConsumer:
     """Subscribes to one training job's ZMQ progress stream and emits
-    rate-capped `job.metric`/`job.curve` protocol v1 events for it.
-
-    One instance per running train job (the worker only ever runs one job
-    at a time — `JobQueue(max_concurrent=1)` — so there's no port-sharing
-    concern reusing the same default ZMQ ports every time).
+    rate-capped `job.metric`/`job.curve` protocol events for it.
     """
 
     def __init__(
         self,
-        control_port: int,
-        publish_port: int,
-        emit: EmitFn,
+        control_port: Optional[int] = None,
+        publish_port: Optional[int] = None,
+        emit: EmitFn = None,  # type: ignore[assignment]
         total_epochs: Optional[int] = None,
         emit_interval: float = EMIT_INTERVAL_SECS,
+        *,
+        control_address: Optional[str] = None,
+        publish_address: Optional[str] = None,
     ):
-        self._reporter = ProgressReporter(
-            control_address=f"tcp://127.0.0.1:{control_port}",
-            progress_address=f"tcp://127.0.0.1:{publish_port}",
+        ctrl_addr = control_address or f"tcp://127.0.0.1:{control_port}"
+        pub_addr = publish_address or f"tcp://127.0.0.1:{publish_port}"
+        self._reporter = _ZmqProgressReporter(
+            control_address=ctrl_addr,
+            progress_address=pub_addr,
         )
         self._emit = emit
         self._state = _MetricsState(total_epochs=total_epochs)
@@ -222,35 +365,18 @@ class JobMetricsConsumer:
     def start(self) -> None:
         """Bind the ZMQ sockets and start draining + emitting in the background."""
         self._reporter.start_control_socket()
-        self._reporter.start_progress_listener_task(_SinkChannel(self._on_raw_message))
+        self._reporter.start_progress_listener_task(self._on_raw_message)
         self._emit_task = asyncio.create_task(self._emit_loop())
 
     def request_training_stop(self) -> bool:
-        """Ask sleap-nn to stop training early, as local Stop Early does.
-
-        Publishes ``{"command": "stop"}`` on the controller socket, which
-        sleap-nn's ``TrainingControllerZMQ`` turns into
-        ``trainer.should_stop`` at the next batch end, so the run finishes
-        cleanly (exit 0, model saved). Returns False if the control socket
-        isn't up (never started, or its bind failed), so the caller can
-        fall back to a signal.
-        """
+        """Ask sleap-nn to stop training early, as local Stop Early does."""
         if self._reporter.ctrl_socket is None:
             return False
         self._reporter.send_control_message(json.dumps({"command": "stop"}))
         return True
 
     async def stop(self) -> None:
-        """Stop the emit loop and tear down the ZMQ sockets.
-
-        Safe to call even if `start()` was never called or already torn
-        down — mirrors `ProgressReporter.async_cleanup`'s own idempotence.
-        Uses the *async* teardown (not `ProgressReporter.cleanup`) since
-        this always runs from an event loop — `async_cleanup` awaits the
-        listener task's cancellation before closing the sockets it's still
-        using, instead of racing it the way the sync version's own
-        docstring warns against.
-        """
+        """Stop the emit loop and tear down the ZMQ sockets."""
         if self._emit_task is not None and not self._emit_task.done():
             self._emit_task.cancel()
             try:
@@ -260,6 +386,8 @@ class JobMetricsConsumer:
         await self._reporter.async_cleanup()
 
     def _on_raw_message(self, msg: str) -> None:
+        if msg.startswith("PROGRESS_REPORT::"):
+            msg = msg[len("PROGRESS_REPORT::") :]
         try:
             data = json.loads(msg)
         except (json.JSONDecodeError, TypeError):
@@ -270,12 +398,11 @@ class JobMetricsConsumer:
         event = data.get("event")
         payload = data
         if event is None and isinstance(data.get("py_dict"), dict):
-            # Older sleap-nn jsonpickle encoding nests the real payload.
             payload = data["py_dict"]
             event = payload.get("event")
 
         if event == "train_begin":
-            url = payload.get("wandb_url")
+            url = validate_wandb_url(payload.get("wandb_url"))
             if url:
                 self._state.wandb_url = url
                 self._state.dirty = True
@@ -288,7 +415,7 @@ class JobMetricsConsumer:
         if event == "batch_end":
             logs = payload.get("logs") or {}
             loss = logs.get("loss", logs.get("train/loss"))
-            if isinstance(loss, (int, float)):
+            if isinstance(loss, (int, float)) and not isinstance(loss, bool):
                 self._step += 1.0
                 self._state.curve.append((self._step, float(loss)))
                 self._state.dirty = True
@@ -305,20 +432,18 @@ class JobMetricsConsumer:
         now = time.monotonic()
         if self._state._epoch_started_at is not None:
             self._state._epoch_durations.append(now - self._state._epoch_started_at)
-            # Keep a short rolling window — early epochs (data loader warmup,
-            # first-batch compilation) are not representative of steady state.
             self._state._epoch_durations = self._state._epoch_durations[-5:]
         self._state._epoch_started_at = now
 
-        if isinstance(epoch, (int, float)):
+        if isinstance(epoch, (int, float)) and not isinstance(epoch, bool):
             self._state.epoch = int(epoch)
-        if isinstance(train_loss, (int, float)):
+        if isinstance(train_loss, (int, float)) and not isinstance(train_loss, bool):
             self._state.latest_train_loss = float(train_loss)
             if self._state.best_loss is None or train_loss < self._state.best_loss:
                 self._state.best_loss = float(train_loss)
-        if isinstance(val_loss, (int, float)):
+        if isinstance(val_loss, (int, float)) and not isinstance(val_loss, bool):
             self._state.latest_val_loss = float(val_loss)
-        if isinstance(epoch, (int, float)):
+        if isinstance(epoch, (int, float)) and not isinstance(epoch, bool):
             self._state.pending_epochs.append(epoch_event(epoch, train_loss, val_loss))
 
         self._state.eta_seconds = self._estimate_eta()
@@ -345,8 +470,6 @@ class JobMetricsConsumer:
                 self._state.dirty = False
                 await self._emit_metric_and_curve()
         except asyncio.CancelledError:
-            # Flush one last update so a job that completes between emit
-            # ticks doesn't silently drop its final epoch's numbers.
             if self._state.dirty:
                 self._state.dirty = False
                 await self._emit_metric_and_curve()
@@ -355,8 +478,6 @@ class JobMetricsConsumer:
     async def _emit_metric_and_curve(self) -> None:
         s = self._state
         try:
-            # Every epoch, not just the latest: these are what a client
-            # replaying the job's events rebuilds the epoch loss plot from.
             pending, s.pending_epochs = s.pending_epochs, []
             for ev in pending:
                 await self._emit("job.epoch", ev)

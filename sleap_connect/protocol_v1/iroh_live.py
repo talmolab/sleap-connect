@@ -64,13 +64,13 @@ def snapshot_iroh_section(endpoint: Any, node_id: str) -> Dict[str, Any]:
 
 def write_iroh_live(path: Union[str, Path], section: Dict[str, Any]) -> None:
     """Atomically write the live file, tagging it with this process's pid."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = path.with_suffix(".tmp")
-    temp_path.write_text(
-        json.dumps({**section, "pid": os.getpid(), "updated_at": time.time()})
+    from sleap_connect.protocol_v1.security import atomic_write_secret
+
+    atomic_write_secret(
+        path,
+        json.dumps({**section, "pid": os.getpid(), "updated_at": time.time()}),
+        mode=0o600,
     )
-    os.replace(temp_path, path)
 
 
 def remove_iroh_live(path: Union[str, Path]) -> None:

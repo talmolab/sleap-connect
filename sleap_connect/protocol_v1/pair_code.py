@@ -80,6 +80,8 @@ RELAY_TABLE: Tuple[str, ...] = (
     "https://euc1-1.relay.n0.iroh.link./",
     "https://use1-1.relay.n0.iroh.link./",
     "https://usw1-1.relay.n0.iroh.link./",
+    "https://us.relay.sleap.ai/",
+    "https://eu.relay.sleap.ai/",
 )
 
 _ADDR_TAG_IPV4 = 4
@@ -319,8 +321,11 @@ def decode_pair_code(code: str) -> PairingTicket:
         elif relay_tag == _RELAY_TAG_URL:
             url_len = body[pos]
             pos += 1
+            if pos + url_len > len(body):
+                raise IndexError("truncated relay_url")
             relay_url = body[pos : pos + url_len].decode("utf-8")
             pos += url_len
+            _validate_custom_relay_url(relay_url)
         elif 1 <= relay_tag <= len(RELAY_TABLE):
             relay_url = RELAY_TABLE[relay_tag - 1]
         else:
@@ -454,6 +459,7 @@ def decode_pair_invite(code: str) -> PairInvite:
                     raise IndexError("truncated relay_url")
                 relay_url = body[pos : pos + url_len].decode("utf-8")
                 pos += url_len
+                _validate_custom_relay_url(relay_url)
             elif 1 <= relay_tag <= len(RELAY_TABLE):
                 relay_url = RELAY_TABLE[relay_tag - 1]
             else:
@@ -551,6 +557,20 @@ def _parse_ws_host_port(addr: str):
         return None
 
 
+def _validate_custom_relay_url(relay_url: str) -> None:
+    """Restrict custom relay URLs to `https://` with a valid hostname."""
+    parsed = urlsplit(relay_url)
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise PairCodeError(
+            f"Custom relay_url must use https:// with a valid hostname: {relay_url!r}"
+        )
+
+
 def _encode_relay(iroh: Optional[dict]) -> bytes:
     """Encode the relay tag (+ optional URL) from a ticket's `iroh` section.
 
@@ -562,6 +582,7 @@ def _encode_relay(iroh: Optional[dict]) -> bytes:
         return bytes([_RELAY_TAG_NONE])
     if relay_url in RELAY_TABLE:
         return bytes([RELAY_TABLE.index(relay_url) + 1])
+    _validate_custom_relay_url(relay_url)
     raw = relay_url.encode("utf-8")
     if len(raw) > 255:
         raise ValueError(f"relay_url is too long to encode ({len(raw)} bytes)")

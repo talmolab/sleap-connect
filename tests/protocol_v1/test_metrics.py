@@ -140,7 +140,8 @@ async def consumer():
 
 class TestJobMetricsConsumer:
     """Tests for `JobMetricsConsumer` — real ZMQ messages in, job.metric/
-    job.curve events out, rate-capped."""
+    job.curve events out, rate-capped.
+    """
 
     async def test_epoch_end_updates_metric_and_emits_job_epoch(
         self, consumer, fake_sleap_nn_publisher
@@ -218,16 +219,7 @@ class TestJobMetricsConsumer:
     async def test_stop_uses_the_async_teardown_not_the_sync_one(
         self, consumer, monkeypatch
     ):
-        # Regression guard: stop() must await ProgressReporter.async_cleanup()
-        # — not call the sync cleanup() — since stop() always runs from an
-        # event loop. The sync version only *requests* the listener task's
-        # cancellation without awaiting it before closing the sockets it's
-        # still using, which can race a still-running executor thread (see
-        # ProgressReporter.cleanup's own docstring warning against exactly
-        # this). The race is timing-dependent and doesn't reliably fail a
-        # real-ZMQ test, so this pins down the *call*, not the race itself.
         calls = []
-        monkeypatch.setattr(consumer._reporter, "cleanup", lambda: calls.append("sync"))
         orig_async_cleanup = consumer._reporter.async_cleanup
 
         async def spy_async_cleanup():

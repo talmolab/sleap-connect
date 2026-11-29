@@ -78,7 +78,8 @@ class TestRunName:
 
 class TestRunNameOnWindows:
     """The check must not depend on the worker's OS (Windows os.path uses
-    backslashes, which once made every run name look like it escaped)."""
+    backslashes, which once made every run name look like it escaped).
+    """
 
     def test_same_answers_with_windows_path_rules(self, monkeypatch):
         import ntpath
@@ -184,9 +185,11 @@ class TestConfigContents:
         cfg.write_text(self._cfg(val_labels_path=f"[{outside}/v.slp]"))
         _refused(policy, Train(config_paths=[str(cfg)]))
 
-    def test_unparseable_config_is_left_to_sleap_nn(self, layout):
+    def test_unparseable_config_is_rejected_fail_closed(self, layout):
         *_, policy = layout
-        policy.check(Train(config_contents=["{not: [valid"]))
+        with pytest.raises(ProtocolError) as exc:
+            policy.check(Train(config_contents=["{not: [valid"]))
+        assert exc.value.code == "job.spec_invalid"
 
 
 class TestTrack:
@@ -307,17 +310,16 @@ class TestStatOutsideSharedFolders:
         store.add(shared.resolve())
         fm = SharedFolderFileManager(store, data_dir)
 
-        assert fm.stat_path(str(outside / "v.mp4")) == {
-            "path": str((outside / "v.mp4").resolve()),
-            "type": "file",
-            "shared": False,
-        }
+        res = fm.stat_path(str(outside / "v.mp4"))
+        assert res["error_code"] == "PATH_NOT_ALLOWED"
+        assert "type" not in res
         assert (
-            fm.stat_path(str(outside / "missing.mp4"))["error_code"] == "PATH_NOT_FOUND"
+            fm.stat_path(str(outside / "missing.mp4"))["error_code"]
+            == "PATH_NOT_ALLOWED"
         )
         assert (
             fm.stat_path(str(data_dir / "identity.json"))["error_code"]
-            == "ACCESS_DENIED"
+            == "PATH_NOT_ALLOWED"
         )
         assert "size" in fm.stat_path(str(shared))
 

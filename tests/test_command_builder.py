@@ -398,7 +398,8 @@ class TestBuildTrackCommandFrameFilter:
     def test_only_suggested_frames_true_does_not_double_emit(self):
         """Task 1's __post_init__ migration sets frame_filter='suggested'
         when only_suggested_frames=True. The builder must emit the suggested
-        flag exactly once, not twice."""
+        flag exactly once, not twice.
+        """
         builder = CommandBuilder()
         cmd = builder.build_track_command(self._spec(only_suggested_frames=True))
         suggested_flag_count = sum(

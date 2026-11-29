@@ -1,9 +1,9 @@
-"""Integration tests for pair.claim / auth.prove against a real WS server.
+"""Integration tests for Protocol v2 pair.claim / auth.prove / auth.local against a real WS server.
 
 Uses real Ed25519 keypairs (via sleap_connect.auth.keypair) for the test
 "client" side, and a real WorkerIdentity/TrustStore/PendingPairings backing
-a real ProtocolV1Server — the whole point is verifying real signatures
-against a real nonce exchanged over a real connection.
+a real ProtocolV1Server — the whole point is verifying real domain-separated
+signatures against real nonces exchanged over a real connection.
 """
 
 import asyncio
@@ -11,13 +11,21 @@ import asyncio
 import pytest
 import websockets
 
-from sleap_connect.auth.keypair import generate_keypair, public_key_to_b64, sign_nonce
+from sleap_connect.auth.keypair import (
+    client_auth_payload,
+    generate_keypair,
+    pair_claim_payload,
+    public_key_to_b64,
+    sign_nonce,
+)
 from sleap_connect.protocol_v1.auth import AuthMethods
 from sleap_connect.protocol_v1.envelope import Hello, Req, parse_envelope
 from sleap_connect.protocol_v1.identity import WorkerIdentity
 from sleap_connect.protocol_v1.pairing import PendingPairings
 from sleap_connect.protocol_v1.server import ProtocolV1Server
 from sleap_connect.protocol_v1.trust_store import TrustStore
+
+ADMIN_TOKEN = "test-per-boot-admin-token-0123456789abcdef"
 
 
 @pytest.fixture
@@ -38,8 +46,14 @@ def pending_pairings():
 @pytest.fixture
 async def running_server(identity, trust_store, pending_pairings):
     """A ProtocolV1Server with AuthMethods wired in, bound to a free port."""
-    server_obj = ProtocolV1Server(node_id=identity.node_id)
-    AuthMethods(server_obj, identity, trust_store, pending_pairings)
+    server_obj = ProtocolV1Server(node_id=identity.node_id, sign_nonce=identity.sign)
+    AuthMethods(
+        server_obj,
+        identity,
+        trust_store,
+        pending_pairings,
+        admin_token=ADMIN_TOKEN,
+    )
 
     # A protected method to prove the auth gate actually blocks/unblocks it.
     async def echo(params, conn):
@@ -64,11 +78,11 @@ def _client_identity():
 
 
 async def _hello(port, node_id, nonce="client-nonce"):
-    """Connect and exchange hello; return (ws, server's hello frame)."""
+    """Connect and exchange Protocol v2 hello; return (ws, server's hello frame)."""
     ws = await websockets.connect(f"ws://127.0.0.1:{port}")
     await ws.send(
         Hello(
-            proto={"min": 1, "max": 1},
+            proto={"min": 2, "max": 2},
             agent={"name": "test-client", "version": "0.0.0", "platform": "test"},
             node_id=node_id,
             nonce=nonce,
@@ -82,6 +96,14 @@ async def _hello(port, node_id, nonce="client-nonce"):
 async def _call(ws, req_id, method, params=None):
     await ws.send(Req(id=req_id, method=method, params=params or {}).to_json())
     return parse_envelope(await ws.recv())
+
+
+def _pair_sig(priv, server_nonce: str, secret: str) -> str:
+    return sign_nonce(priv, pair_claim_payload(server_nonce, secret))
+
+
+def _auth_sig(priv, server_nonce: str) -> str:
+    return sign_nonce(priv, client_auth_payload(server_nonce))
 
 
 class TestUnauthenticatedGate:
@@ -105,12 +127,19 @@ class TestPairClaim:
         self, running_server, identity, trust_store, pending_pairings
     ):
         server_obj, port = running_server
-        _priv, node_id = _client_identity()
+        priv, node_id = _client_identity()
         ticket = pending_pairings.create(identity.node_id, [f"ws://127.0.0.1:{port}"])
-        ws, _server_hello = await _hello(port, node_id)
+        ws, server_hello = await _hello(port, node_id)
 
         reply = await _call(
-            ws, 1, "pair.claim", {"secret": ticket.secret, "node_id": node_id}
+            ws,
+            1,
+            "pair.claim",
+            {
+                "secret": ticket.secret,
+                "node_id": node_id,
+                "sig": _pair_sig(priv, server_hello.nonce, ticket.secret),
+            },
         )
 
         assert reply.result == {}
@@ -125,19 +154,33 @@ class TestPairClaim:
         self, running_server, identity, pending_pairings
     ):
         _server, port = running_server
-        _priv1, node_id1 = _client_identity()
-        _priv2, node_id2 = _client_identity()
+        priv1, node_id1 = _client_identity()
+        priv2, node_id2 = _client_identity()
         ticket = pending_pairings.create(identity.node_id, [])
 
-        ws1, _ = await _hello(port, node_id1)
+        ws1, h1 = await _hello(port, node_id1)
         first = await _call(
-            ws1, 1, "pair.claim", {"secret": ticket.secret, "node_id": node_id1}
+            ws1,
+            1,
+            "pair.claim",
+            {
+                "secret": ticket.secret,
+                "node_id": node_id1,
+                "sig": _pair_sig(priv1, h1.nonce, ticket.secret),
+            },
         )
         assert first.result == {}
 
-        ws2, _ = await _hello(port, node_id2)
+        ws2, h2 = await _hello(port, node_id2)
         second = await _call(
-            ws2, 1, "pair.claim", {"secret": ticket.secret, "node_id": node_id2}
+            ws2,
+            1,
+            "pair.claim",
+            {
+                "secret": ticket.secret,
+                "node_id": node_id2,
+                "sig": _pair_sig(priv2, h2.nonce, ticket.secret),
+            },
         )
         assert second.error["code"] == "auth.pairing_expired"
 
@@ -146,11 +189,18 @@ class TestPairClaim:
 
     async def test_unknown_secret_is_rejected(self, running_server):
         _server, port = running_server
-        _priv, node_id = _client_identity()
-        ws, _server_hello = await _hello(port, node_id)
+        priv, node_id = _client_identity()
+        ws, server_hello = await _hello(port, node_id)
 
         reply = await _call(
-            ws, 1, "pair.claim", {"secret": "not-a-real-secret", "node_id": node_id}
+            ws,
+            1,
+            "pair.claim",
+            {
+                "secret": "not-a-real-secret",
+                "node_id": node_id,
+                "sig": _pair_sig(priv, server_hello.nonce, "not-a-real-secret"),
+            },
         )
 
         assert reply.error["code"] == "auth.pairing_expired"
@@ -168,7 +218,7 @@ class TestAuthProve:
         trust_store.add_trusted(node_id)
         ws, server_hello = await _hello(port, node_id)
 
-        sig = sign_nonce(priv, server_hello.nonce)
+        sig = _auth_sig(priv, server_hello.nonce)
         reply = await _call(ws, 1, "auth.prove", {"sig": sig})
 
         assert reply.result == {}
@@ -185,7 +235,7 @@ class TestAuthProve:
 
         # Sign the wrong thing entirely — not this connection's nonce.
         wrong_priv, _ = _client_identity()
-        bad_sig = sign_nonce(wrong_priv, "some-other-value")
+        bad_sig = _auth_sig(wrong_priv, "some-other-value")
         reply = await _call(ws, 1, "auth.prove", {"sig": bad_sig})
 
         assert reply.error["code"] == "auth.bad_signature"
@@ -198,40 +248,40 @@ class TestAuthProve:
         priv, node_id = _client_identity()  # never added to trust_store
         ws, server_hello = await _hello(port, node_id)
 
-        sig = sign_nonce(priv, server_hello.nonce)
+        sig = _auth_sig(priv, server_hello.nonce)
         reply = await _call(ws, 1, "auth.prove", {"sig": sig})
 
         assert reply.error["code"] == "auth.untrusted"
         await ws.close()
 
-    async def test_the_workers_own_key_is_trusted_without_pairing(
-        self, running_server, identity, trust_store
-    ):
-        """How `sleap-connect jobs stop/cancel` reaches the running worker."""
-        _server, port = running_server
-        ws, server_hello = await _hello(port, identity.node_id)
-
-        reply = await _call(
-            ws, 1, "auth.prove", {"sig": identity.sign(server_hello.nonce)}
-        )
-        echo = await _call(ws, 2, "test.echo", {"x": 1})
-
-        assert reply.result == {}
-        assert echo.result == {"echoed": {"x": 1}}
-        assert trust_store.list_devices() == []  # not recorded as a device
-        await ws.close()
-
-    async def test_the_workers_node_id_without_its_key_is_rejected(
+    async def test_workers_own_key_is_not_trusted_over_auth_prove(
         self, running_server, identity
     ):
+        """Network `_is_self` trust was removed (C1); worker identity is not a trusted client."""
         _server, port = running_server
-        other_priv, _ = _client_identity()
         ws, server_hello = await _hello(port, identity.node_id)
 
-        sig = sign_nonce(other_priv, server_hello.nonce)
+        sig = identity.sign(client_auth_payload(server_hello.nonce))
         reply = await _call(ws, 1, "auth.prove", {"sig": sig})
 
-        assert reply.error["code"] == "auth.bad_signature"
+        assert reply.error["code"] == "auth.untrusted"
+        await ws.close()
+
+    async def test_local_admin_token_authenticates_on_loopback(
+        self, running_server, identity, trust_store
+    ):
+        """Local CLI control authenticates via loopback-only `auth.local` + 0o600 admin token."""
+        _server, port = running_server
+        ws, _server_hello = await _hello(port, identity.node_id)
+
+        bad = await _call(ws, 1, "auth.local", {"token": "wrong-token"})
+        assert bad.error["code"] == "auth.bad_signature"
+
+        ok = await _call(ws, 2, "auth.local", {"token": ADMIN_TOKEN})
+        assert ok.result == {}
+        echo = await _call(ws, 3, "test.echo", {"x": 1})
+        assert echo.result == {"echoed": {"x": 1}}
+        assert trust_store.list_devices() == []
         await ws.close()
 
 
@@ -242,7 +292,7 @@ class TestClientsList:
         ws = await websockets.connect(f"ws://127.0.0.1:{port}")
         await ws.send(
             Hello(
-                proto={"min": 1, "max": 1},
+                proto={"min": 2, "max": 2},
                 agent={
                     "name": "sleap-app",
                     "version": "0.1.2",
@@ -260,10 +310,19 @@ class TestClientsList:
         self, running_server, identity, trust_store, pending_pairings
     ):
         _server, port = running_server
-        _priv, node_id = _client_identity()
+        priv, node_id = _client_identity()
         ticket = pending_pairings.create(identity.node_id, [f"ws://127.0.0.1:{port}"])
-        ws, _ = await self._hello_named(port, node_id, "Lab iMac")
-        await _call(ws, 1, "pair.claim", {"secret": ticket.secret, "node_id": node_id})
+        ws, server_hello = await self._hello_named(port, node_id, "Lab iMac")
+        await _call(
+            ws,
+            1,
+            "pair.claim",
+            {
+                "secret": ticket.secret,
+                "node_id": node_id,
+                "sig": _pair_sig(priv, server_hello.nonce, ticket.secret),
+            },
+        )
         trust_store.add_trusted("someone-else")
 
         reply = await _call(ws, 2, "clients.list")
@@ -282,7 +341,7 @@ class TestClientsList:
         priv, node_id = _client_identity()
         trust_store.add_trusted(node_id)
         ws, server_hello = await self._hello_named(port, node_id, "New name")
-        sig = sign_nonce(priv, server_hello.nonce)
+        sig = _auth_sig(priv, server_hello.nonce)
         await _call(ws, 1, "auth.prove", {"sig": sig})
         [device] = trust_store.list_devices()
         assert device.name == "New name"
@@ -307,10 +366,19 @@ class TestClientsList:
         self, running_server, identity, trust_store, pending_pairings
     ):
         _server, port = running_server
-        _priv, node_id = _client_identity()
+        priv, node_id = _client_identity()
         ticket = pending_pairings.create(identity.node_id, [f"ws://127.0.0.1:{port}"])
-        ws, _ = await self._hello_named(port, node_id, "Old name")
-        await _call(ws, 1, "pair.claim", {"secret": ticket.secret, "node_id": node_id})
+        ws, server_hello = await self._hello_named(port, node_id, "Old name")
+        await _call(
+            ws,
+            1,
+            "pair.claim",
+            {
+                "secret": ticket.secret,
+                "node_id": node_id,
+                "sig": _pair_sig(priv, server_hello.nonce, ticket.secret),
+            },
+        )
         trust_store.add_trusted("other", {"device_name": "Other"})
 
         reply = await _call(ws, 2, "clients.rename", {"name": "Lab iMac"})
@@ -323,12 +391,19 @@ class TestClientsList:
         await ws.close()
 
 
-async def _paired(port, identity, pending_pairings, node_id):
+async def _paired(port, identity, pending_pairings, priv, node_id):
     """Connect and pair `node_id` via a fresh one-time ticket."""
     ticket = pending_pairings.create(identity.node_id, [f"ws://127.0.0.1:{port}"])
-    ws, _ = await _hello(port, node_id)
+    ws, server_hello = await _hello(port, node_id)
     reply = await _call(
-        ws, 1, "pair.claim", {"secret": ticket.secret, "node_id": node_id}
+        ws,
+        1,
+        "pair.claim",
+        {
+            "secret": ticket.secret,
+            "node_id": node_id,
+            "sig": _pair_sig(priv, server_hello.nonce, ticket.secret),
+        },
     )
     assert reply.result == {}
     return ws
@@ -349,8 +424,8 @@ class TestUnpairing:
         self, running_server, identity, trust_store, pending_pairings
     ):
         _server, port = running_server
-        _priv, node_id = _client_identity()
-        ws = await _paired(port, identity, pending_pairings, node_id)
+        priv, node_id = _client_identity()
+        ws = await _paired(port, identity, pending_pairings, priv, node_id)
         assert (await _call(ws, 2, "test.echo", {"x": 1})).result == {
             "echoed": {"x": 1}
         }
@@ -372,8 +447,8 @@ class TestUnpairing:
             return {}
 
         server_obj.register("test.subscribe", subscribe)
-        _priv, node_id = _client_identity()
-        ws = await _paired(port, identity, pending_pairings, node_id)
+        priv, node_id = _client_identity()
+        ws = await _paired(port, identity, pending_pairings, priv, node_id)
         await _call(ws, 2, "test.subscribe")
 
         from sleap_connect.protocol_v1.envelope import Event
@@ -393,10 +468,10 @@ class TestUnpairing:
         self, running_server, identity, trust_store, pending_pairings
     ):
         _server, port = running_server
-        _p1, kept = _client_identity()
-        _p2, removed = _client_identity()
-        ws_kept = await _paired(port, identity, pending_pairings, kept)
-        ws_removed = await _paired(port, identity, pending_pairings, removed)
+        p1, kept = _client_identity()
+        p2, removed = _client_identity()
+        ws_kept = await _paired(port, identity, pending_pairings, p1, kept)
+        ws_removed = await _paired(port, identity, pending_pairings, p2, removed)
 
         trust_store.remove([removed])
 
@@ -411,10 +486,10 @@ class TestUnpairing:
     ):
         _server, port = running_server
         priv, node_id = _client_identity()
-        ws_tab1 = await _paired(port, identity, pending_pairings, node_id)
+        ws_tab1 = await _paired(port, identity, pending_pairings, priv, node_id)
         # A second tab of the same app: same key, re-authenticated with auth.prove.
         ws_tab2, server_hello = await _hello(port, node_id)
-        sig = sign_nonce(priv, server_hello.nonce)
+        sig = _auth_sig(priv, server_hello.nonce)
         assert (await _call(ws_tab2, 1, "auth.prove", {"sig": sig})).result == {}
 
         reply = await _call(ws_tab1, 2, "clients.leave")
@@ -431,12 +506,12 @@ class TestUnpairing:
         self, running_server, identity, trust_store, pending_pairings
     ):
         _server, port = running_server
-        _priv, node_id = _client_identity()
-        ws = await _paired(port, identity, pending_pairings, node_id)
+        priv, node_id = _client_identity()
+        ws = await _paired(port, identity, pending_pairings, priv, node_id)
         trust_store.remove([node_id])
         await _call(ws, 2, "test.echo", {})
         await _closed(ws)
 
-        ws2 = await _paired(port, identity, pending_pairings, node_id)
+        ws2 = await _paired(port, identity, pending_pairings, priv, node_id)
         assert (await _call(ws2, 2, "test.echo", {})).result == {"echoed": {}}
         await ws2.close()

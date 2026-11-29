@@ -1,24 +1,10 @@
-"""New-terminal reminder that a sleap-connect worker is running.
+"""Optional new-terminal reminder that a background sleap-connect worker is running.
 
-`sleap-connect serve` runs the worker in the background, where it is easy to
-forget about. Like `conda init`, this adds a small marked block to the
-user's shell startup file (`~/.zshrc`, `~/.bashrc`, ...). Every new terminal
-then runs a "notice" script, which reads the running-worker registry
-(`daemon.registry_dir()`) and prints one line per worker still alive (its PID alive and its command line
-still a `sleap-connect` one, so a PID reused after a reboot is ignored):
-
-    ● sleap-connect worker is running (pid 48213, since Oct 29 14:02)
-      status: sleap-connect status · stop: sleap-connect serve --stop
-
-It prints nothing when no worker is running, and nothing in non-interactive
-shells (`scp`, `rsync`, `ssh host cmd`), and it never starts Python, so
-opening a terminal stays fast.
-
-The startup file only ever gets the one block that sources the notice
-script, which lives under `~/.sleap-connect/shell/`. `sleap-connect` rewrites those
-scripts on every `serve`, so a later version can change the reminder
-without touching the startup file again. Each shell family needs its own
-script syntax: `notice.sh` (bash and zsh), `notice.fish`, `notice.ps1`.
+Strictly opt-in (`sleap-connect shell-hook install`): `serve` runs in the
+foreground by default and NEVER modifies shell startup files or writes
+`shell/notice.*` unless the user has explicitly installed the shell hook.
+Notice scripts are stored under `~/.sleap-connect/shell/` (`0o700` dir,
+`0o600` scripts) and use POSIX-safe quoted loops.
 """
 
 import os
@@ -32,12 +18,11 @@ from pathlib import Path
 from typing import List, Optional
 
 from sleap_connect.protocol_v1 import daemon
+from sleap_connect.protocol_v1.security import atomic_write_secret, ensure_dir_0700
 
 BEGIN_MARKER = "# >>> sleap-connect reminder >>>"
 END_MARKER = "# <<< sleap-connect reminder <<<"
 
-# Set (to anything) to never add the block automatically.
-# (`SLEAP_RTC_NO_SHELL_HOOK`, the old name, also works.)
 OPT_OUT_ENV = "SLEAP_CONNECT_NO_SHELL_HOOK"
 
 SHELLS = ("zsh", "bash", "fish", "powershell")
@@ -53,8 +38,6 @@ def shell_dir() -> Path:
 
 
 def _removed_marker() -> Path:
-    # Present once the user ran `shell-hook uninstall`: never re-add the
-    # block automatically after that.
     return shell_dir() / "removed"
 
 
@@ -73,12 +56,6 @@ def detect_shell() -> Optional[str]:
 
 
 def _powershell_profiles() -> List[Path]:
-    """Current-user profile paths of the installed PowerShell(s).
-
-    Windows PowerShell 5.1 and PowerShell 7 keep separate profiles, and
-    "Documents" may be redirected (OneDrive), so ask each one rather than
-    guessing.
-    """
     popen_kwargs: dict = (
         {"creationflags": subprocess.CREATE_NO_WINDOW}
         if sys.platform == "win32"
@@ -150,7 +127,6 @@ def startup_files(shell: str) -> List[Path]:
     if shell == "zsh":
         return [Path(os.environ.get("ZDOTDIR") or home) / ".zshrc"]
     if shell == "bash":
-        # macOS Terminal opens login shells, which read ~/.bash_profile.
         return [home / (".bash_profile" if sys.platform == "darwin" else ".bashrc")]
     if shell == "fish":
         config = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
@@ -186,7 +162,7 @@ def _ps_quote(s: str) -> str:
 
 
 def _stop_hint() -> str:
-    return "sleap-connect serve --stop"
+    return "sleap-connect stop"
 
 
 def _notice_sh() -> str:
@@ -194,26 +170,26 @@ def _notice_sh() -> str:
     default_dir = shlex.quote(str(_default_data_dir()))
     return f"""\
 # sleap-connect: new-terminal reminder while a worker is running.
-# Written by sleap-connect, which rewrites it on every 'sleap-connect serve'.
 # Remove the reminder with: sleap-connect shell-hook uninstall
 case $- in *i*) ;; *) return 0 2>/dev/null || exit 0 ;; esac
-for __sleap_connect_f in $(command ls {registry} 2>/dev/null); do
-  case $__sleap_connect_f in *.run) ;; *) continue ;; esac
-  __sleap_connect_f={registry}/$__sleap_connect_f
-  IFS='\t' read -r __sleap_connect_pid __sleap_connect_t __sleap_connect_since __sleap_connect_dir < "$__sleap_connect_f"
-  if kill -0 "$__sleap_connect_pid" 2>/dev/null &&
-    ps -p "$__sleap_connect_pid" -o args= 2>/dev/null | grep -qE 'sleap[-_](rtc|connect)'; then
-    __sleap_connect_stop='{_stop_hint()}'
-    if [ "$__sleap_connect_dir" != {default_dir} ]; then
-      __sleap_connect_stop="$__sleap_connect_stop --data-dir '$__sleap_connect_dir'"
+if [ -d {registry} ]; then
+  command find {registry} -maxdepth 1 -name '*.run' -type f 2>/dev/null | while IFS= read -r __sleap_connect_f; do
+    [ -f "$__sleap_connect_f" ] || continue
+    IFS='\t' read -r __sleap_connect_pid __sleap_connect_t __sleap_connect_since __sleap_connect_dir < "$__sleap_connect_f"
+    if kill -0 "$__sleap_connect_pid" 2>/dev/null &&
+      ps -p "$__sleap_connect_pid" -o args= 2>/dev/null | grep -qE 'sleap[-_](rtc|connect)'; then
+      __sleap_connect_stop='{_stop_hint()}'
+      if [ "$__sleap_connect_dir" != {default_dir} ]; then
+        __sleap_connect_stop="$__sleap_connect_stop --data-dir '$__sleap_connect_dir'"
+      fi
+      printf '\\033[32m●\\033[0m sleap-connect worker is running (pid %s, since %s)\\n' \\
+        "$__sleap_connect_pid" "$__sleap_connect_since"
+      printf '  status: sleap-connect status · stop: %s\\n' "$__sleap_connect_stop"
+    else
+      command rm -f "$__sleap_connect_f"
     fi
-    printf '\\033[32m●\\033[0m sleap-connect worker is running (pid %s, since %s)\\n' \\
-      "$__sleap_connect_pid" "$__sleap_connect_since"
-    printf '  status: sleap-connect status · stop: %s\\n' "$__sleap_connect_stop"
-  else
-    command rm -f "$__sleap_connect_f"
-  fi
-done
+  done
+fi
 unset __sleap_connect_f __sleap_connect_pid __sleap_connect_t __sleap_connect_since __sleap_connect_dir __sleap_connect_stop
 """
 
@@ -223,21 +199,21 @@ def _notice_fish() -> str:
     default_dir = _fish_quote(str(_default_data_dir()))
     return f"""\
 # sleap-connect: new-terminal reminder while a worker is running.
-# Written by sleap-connect, which rewrites it on every 'sleap-connect serve'.
 # Remove the reminder with: sleap-connect shell-hook uninstall
 if status is-interactive
     for __sleap_connect_f in {registry}/*.run
-        set -l __sleap_connect_parts (string split \\t -- (cat $__sleap_connect_f))
-        set -l __sleap_connect_pid $__sleap_connect_parts[1]
-        if kill -0 $__sleap_connect_pid 2>/dev/null; and ps -p $__sleap_connect_pid -o args= 2>/dev/null | string match -q -r 'sleap[-_](rtc|connect)'
+        test -f "$__sleap_connect_f"; or continue
+        set -l __sleap_connect_parts (string split \\t -- (cat "$__sleap_connect_f"))
+        set -l __sleap_connect_pid "$__sleap_connect_parts[1]"
+        if kill -0 "$__sleap_connect_pid" 2>/dev/null; and ps -p "$__sleap_connect_pid" -o args= 2>/dev/null | string match -q -r 'sleap[-_](rtc|connect)'
             set -l __sleap_connect_stop '{_stop_hint()}'
             if test "$__sleap_connect_parts[4]" != {default_dir}
                 set __sleap_connect_stop "$__sleap_connect_stop --data-dir '$__sleap_connect_parts[4]'"
             end
-            printf '\\033[32m●\\033[0m sleap-connect worker is running (pid %s, since %s)\\n' $__sleap_connect_pid $__sleap_connect_parts[3]
-            printf '  status: sleap-connect status · stop: %s\\n' $__sleap_connect_stop
+            printf '\\033[32m●\\033[0m sleap-connect worker is running (pid %s, since %s)\\n' "$__sleap_connect_pid" "$__sleap_connect_parts[3]"
+            printf '  status: sleap-connect status · stop: %s\\n' "$__sleap_connect_stop"
         else
-            command rm -f $__sleap_connect_f
+            command rm -f "$__sleap_connect_f"
         end
     end
 end
@@ -249,9 +225,7 @@ def _notice_ps1() -> str:
     default_dir = _ps_quote(str(_default_data_dir()))
     return f"""\
 # sleap-connect: new-terminal reminder while a worker is running.
-# Written by sleap-connect, which rewrites it on every 'sleap-connect serve'.
 # Remove the reminder with: sleap-connect shell-hook uninstall
-# Skipped when output is redirected (a script running 'powershell -Command').
 if (-not [Console]::IsOutputRedirected) {{
 Get-ChildItem -Path {registry} -Filter *.run -ErrorAction SilentlyContinue | ForEach-Object {{
     $sleapRtcParts = (Get-Content -Raw $_.FullName).TrimEnd("`r", "`n") -split "`t"
@@ -279,14 +253,21 @@ def _default_data_dir() -> Path:
 
 
 def write_notice_scripts() -> None:
-    """(Re)write every shell's notice script with this version's reminder."""
-    folder = shell_dir()
-    folder.mkdir(parents=True, exist_ok=True)
-    notice_path("bash").write_text(_notice_sh(), encoding="utf-8", newline="\n")
-    notice_path("fish").write_text(_notice_fish(), encoding="utf-8", newline="\n")
-    # BOM: Windows PowerShell 5.1 reads a BOM-less script as ANSI, mangling
-    # the "●" and "·".
-    notice_path("powershell").write_text(_notice_ps1(), encoding="utf-8-sig")
+    """(Re)write every shell's notice script with `0o700` dir / `0o600` files."""
+    ensure_dir_0700(daemon.sleap_home())
+    ensure_dir_0700(shell_dir())
+    atomic_write_secret(notice_path("bash"), _notice_sh().encode("utf-8"), mode=0o600)
+    atomic_write_secret(notice_path("fish"), _notice_fish().encode("utf-8"), mode=0o600)
+    # UTF-8 with BOM for Windows PowerShell 5.1.
+    atomic_write_secret(
+        notice_path("powershell"), _notice_ps1().encode("utf-8-sig"), mode=0o600
+    )
+
+
+def refresh_notice_scripts_if_installed() -> None:
+    """Refresh notice scripts ONLY if the user has already installed the shell hook."""
+    if installed_files():
+        write_notice_scripts()
 
 
 def _read(path: Path) -> str:
@@ -310,11 +291,7 @@ class InstallResult:
 
 
 def install(shell: str) -> InstallResult:
-    """Add the reminder block to `shell`'s startup file(s).
-
-    Safe to repeat: a file that already has the block is left alone. Also
-    clears an earlier `uninstall`'s "don't re-add" note.
-    """
+    """Add the reminder block to `shell`'s startup file(s)."""
     write_notice_scripts()
     _removed_marker().unlink(missing_ok=True)
     result = InstallResult(added=[], already=[])
@@ -328,8 +305,6 @@ def install(shell: str) -> InstallResult:
         if text:
             text += "\n"
         path.parent.mkdir(parents=True, exist_ok=True)
-        # Plain write, not write-and-rename: many startup files are
-        # symlinks into a dotfiles repo, which a rename would replace.
         with open(path, "w", encoding="utf-8", newline="") as f:
             f.write(text + _block(shell))
         result.added.append(path)
@@ -343,7 +318,6 @@ def candidate_files() -> List[Path]:
     for shell in shells:
         paths.extend(startup_files(shell))
     if sys.platform != "win32":
-        # Both bash files, whichever this OS would pick.
         home = Path.home()
         paths.extend(
             p for p in (home / ".bashrc", home / ".bash_profile") if p not in paths
@@ -352,10 +326,7 @@ def candidate_files() -> List[Path]:
 
 
 def uninstall() -> List[Path]:
-    """Remove the reminder block everywhere; returns the files changed.
-
-    Also notes that it was removed, so `serve` doesn't add it back.
-    """
+    """Remove the reminder block everywhere; returns the files changed."""
     changed = []
     for path in candidate_files():
         text = _read(path)
@@ -366,13 +337,12 @@ def uninstall() -> List[Path]:
         with open(path, "w", encoding="utf-8", newline="") as f:
             f.write(new)
         changed.append(path)
-    shell_dir().mkdir(parents=True, exist_ok=True)
+    ensure_dir_0700(shell_dir())
     _removed_marker().touch()
     return changed
 
 
 def _shell_for(path: Path) -> str:
-    """Which shell's block belongs in startup file `path`."""
     name = path.name
     if name == ".zshrc":
         return "zsh"
@@ -384,19 +354,17 @@ def _shell_for(path: Path) -> str:
 
 
 def repoint_blocks() -> List[Path]:
-    """Rewrite existing reminder blocks to this version's notice scripts.
-
-    For a moved home folder (`home.migrate_legacy_home`): the block names the
-    notice script by absolute path. Files without a block are left alone.
-    """
-    write_notice_scripts()
+    """Rewrite existing reminder blocks to this version's notice scripts."""
     changed = []
-    for path in candidate_files():
+    files = installed_files()
+    if not files:
+        return changed
+    write_notice_scripts()
+    for path in files:
         text = _read(path)
         if BEGIN_MARKER not in text:
             continue
         block = _block(_shell_for(path))
-        # Keep the blank line the match may have swallowed before the block.
         new = _BLOCK_RE.sub(
             lambda m: ("\n" if m.group(0).startswith("\n") else "") + block,
             text,
@@ -423,12 +391,7 @@ def display(path: Path) -> str:
 
 
 def auto_install(interactive: bool) -> Optional[str]:
-    """Add the reminder the first time a worker starts in the background.
-
-    Returns a line to show the user, or None if nothing was done (not at a
-    terminal, opted out with $SLEAP_RTC_NO_SHELL_HOOK or an earlier
-    `shell-hook uninstall`, or already added).
-    """
+    """Add the reminder when explicitly requested by a persistent background setup."""
     from sleap_connect.home import env_flag
 
     if not interactive or env_flag("NO_SHELL_HOOK") or _removed_marker().exists():

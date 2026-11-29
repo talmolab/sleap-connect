@@ -33,12 +33,12 @@ class TestHello:
         assert parsed.nonce == "nonce-123"
 
     def test_wire_shape_has_type_and_version(self):
-        hello = Hello(proto={"min": 1, "max": 1}, agent={}, node_id="n", nonce="x")
+        hello = Hello(proto={"min": 2, "max": 2}, agent={}, node_id="n", nonce="x")
 
         d = hello.to_dict()
 
         assert d["type"] == "hello"
-        assert d["v"] == 1
+        assert d["v"] == 2
 
     def test_blob_port_round_trips_when_present(self):
         hello = Hello(

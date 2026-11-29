@@ -140,15 +140,21 @@ class TestIsTrustedCached:
         cli.add_trusted("a")
         assert worker.is_trusted_cached("a") is True
 
-    def test_rereads_only_when_the_file_changed(self, tmp_path, monkeypatch):
+    def test_rereads_only_when_the_file_changed(self, tmp_path):
         store = TrustStore(tmp_path / "devices.sqlite")
         store.add_trusted("a")
-        reads = []
-        real = store.list_trusted
-        monkeypatch.setattr(store, "list_trusted", lambda: reads.append(1) or real())
+        assert store.is_trusted_cached("a")
+        first_key = store._cached_key
+        assert first_key is not None
+        # Repeated queries with no external writes reuse the cached key/set.
         for _ in range(100):
             assert store.is_trusted_cached("a")
-        assert len(reads) == 1
+        assert store._cached_key == first_key
+        # An external write bumps SQLite PRAGMA data_version and refreshes.
+        other = TrustStore(tmp_path / "devices.sqlite")
+        other.remove(["a"])
+        assert store.is_trusted_cached("a") is False
+        assert store._cached_key != first_key
 
     def test_fails_closed_when_the_store_is_unreadable(self, tmp_path):
         path = tmp_path / "devices.sqlite"
