@@ -218,7 +218,8 @@ class TestStatusCommand:
 
         assert result.exit_code == 0, result.output
         assert f"running in the background (pid {os.getpid()}" in result.output
-        assert "ws://0.0.0.0:8765 · iroh" in result.output
+        assert "Access:" in result.output
+        assert "Remote via relay.sleap.ai" in result.output
         assert str(folder) in result.output
         assert "1 (lab-imac)" in result.output
         assert "0 running, 1 queued" in result.output
@@ -426,8 +427,9 @@ class TestLocalOnly:
         )
         assert decode_pair_code(code).addrs == ["ws://127.0.0.1:9700"]
         text = " ".join(result.output.split())
-        assert "only accepts connections from this machine (--local-only)" in text
+        assert "Local-only by default." in text
         assert "ssh -L 9700:127.0.0.1:9700 -L 9701:127.0.0.1:9701" in text
+        assert "Paste a sleap1 code instead" in text
         # Not the --no-iroh advice to add this machine's network IP.
         assert "--no-iroh" not in text
 
@@ -461,8 +463,9 @@ class TestLocalOnly:
             daemon.release_pidfile(tmp_path)
 
         assert result.exit_code == 0, result.output
-        assert "ws://127.0.0.1:9700 (local only" in result.output
-        assert "iroh off" in result.output
+        assert "Access:" in result.output
+        assert "This machine only (127.0.0.1:9700)" in result.output
+        assert "until_jobs_done" not in result.output
 
     # `doctor` reports who can reach the running worker.
     def test_doctor_says_this_machine_only(self, tmp_path, capsys):

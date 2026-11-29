@@ -8,16 +8,30 @@ import time
 from pathlib import Path
 from typing import List, Optional
 
-# Import sleap_io for SLP file operations (lazy import to avoid startup cost)
-try:
-    import sleap_io as sio
-    from sleap_io.io.video_reading import HDF5Video
+# Lazily imported on first SLP video inspection so starting the CLI/worker
+# never loads OpenCV / PyAV dylibs (avoids startup cost and macOS objc warnings).
+SLEAP_IO_AVAILABLE: Optional[bool] = None
+sio = None
+HDF5Video = None
 
-    SLEAP_IO_AVAILABLE = True
-except ImportError:
-    SLEAP_IO_AVAILABLE = False
-    sio = None
-    HDF5Video = None
+
+def _get_sleap_io():
+    """Lazily import `(sleap_io, HDF5Video)`, honoring explicit test overrides."""
+    global SLEAP_IO_AVAILABLE, sio, HDF5Video
+    if SLEAP_IO_AVAILABLE is False:
+        return None, None
+    if sio is None:
+        try:
+            import sleap_io as _sio
+            from sleap_io.io.video_reading import HDF5Video as _HDF5Video
+
+            sio = _sio
+            HDF5Video = _HDF5Video
+            SLEAP_IO_AVAILABLE = True
+        except ImportError:
+            SLEAP_IO_AVAILABLE = False
+            return None, None
+    return sio, HDF5Video
 
 
 class FileManager:
@@ -686,7 +700,8 @@ class FileManager:
             True if the video has embedded images and doesn't need an external file.
         """
         # Priority 1: Live backend attribute (if backend is open)
-        if HDF5Video is not None and isinstance(video.backend, HDF5Video):
+        _sio, hdf5_video_cls = _get_sleap_io()
+        if hdf5_video_cls is not None and isinstance(video.backend, hdf5_video_cls):
             return video.backend.has_embedded_images
 
         # Priority 2: backend_metadata from SLP file (when open_videos=False)
@@ -711,7 +726,8 @@ class FileManager:
                 - embedded: Count of videos with embedded frames (skipped)
                 - error: Error message if loading failed (optional)
         """
-        if not SLEAP_IO_AVAILABLE:
+        sio_mod, _ = _get_sleap_io()
+        if sio_mod is None:
             return {
                 "slp_path": slp_path,
                 "total_videos": 0,
@@ -735,7 +751,7 @@ class FileManager:
 
         try:
             # Load SLP without opening video backends
-            labels = sio.load_file(slp_path, open_videos=False)
+            labels = sio_mod.load_file(slp_path, open_videos=False)
         except Exception as e:
             return {
                 "slp_path": slp_path,
@@ -882,7 +898,8 @@ class FileManager:
                 - videos_updated: Number of video paths that were updated
                 - error: Error message if writing failed (optional)
         """
-        if not SLEAP_IO_AVAILABLE:
+        sio_mod, _ = _get_sleap_io()
+        if sio_mod is None:
             return {
                 "error": "sleap-io is not available on this Worker",
             }
@@ -915,7 +932,7 @@ class FileManager:
 
         try:
             # Load SLP without opening video backends
-            labels = sio.load_file(slp_path, open_videos=False)
+            labels = sio_mod.load_file(slp_path, open_videos=False)
         except Exception as e:
             return {
                 "error": f"Failed to load SLP file: {e}",

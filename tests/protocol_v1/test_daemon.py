@@ -405,19 +405,32 @@ class TestDaemonize:
         finally:
             _run_cli("stop", "--data-dir", str(tmp_path))
 
-    def test_refuses_a_second_worker_on_the_same_data_dir(self, tmp_path):
+    def test_reinvoking_serve_shows_status_and_replace_restarts(self, tmp_path):
         started = _run_cli(*_serve_args(tmp_path, _free_port()))
         assert started.returncode == 0, started.stdout + started.stderr
+        assert "until_jobs_done" not in started.stdout
+        assert "objc[" not in started.stderr
+        first_pid = daemon.read_running(tmp_path).pid
         try:
-            # The old flag still works (and is still refused here).
+            # Bare re-invocation exits 0 cleanly without blocking or spawning a second worker.
             second = _run_cli(*_serve_args(tmp_path, _free_port()), "--daemonize")
-            assert second.returncode != 0
-            assert "already running" in second.stderr
+            assert second.returncode == 0, second.stdout + second.stderr
+            assert f"pid {first_pid}" in second.stdout
+            assert "serve --replace" in second.stdout
+            assert daemon.read_running(tmp_path).pid == first_pid
+
             foreground = _run_cli(
                 *_serve_args(tmp_path, _free_port(), background=False), "--foreground"
             )
-            assert foreground.returncode != 0
-            assert "already running" in foreground.stderr
+            assert foreground.returncode == 0, foreground.stdout + foreground.stderr
+            assert f"pid {first_pid}" in foreground.stdout
+            assert daemon.read_running(tmp_path).pid == first_pid
+
+            # `--replace` stops the old worker and starts a fresh one without prompting.
+            replaced = _run_cli(*_serve_args(tmp_path, _free_port()), "--replace")
+            assert replaced.returncode == 0, replaced.stdout + replaced.stderr
+            new_pid = daemon.read_running(tmp_path).pid
+            assert new_pid != first_pid
         finally:
             _run_cli("stop", "--data-dir", str(tmp_path))
 
@@ -509,7 +522,8 @@ class TestDaemonize:
             details = daemon.read_details(tmp_path)
             assert details["local_only"] is True and details["iroh"] is False
             status = _run_cli("status", "--data-dir", str(tmp_path))
-            assert "local only" in status.stdout
+            assert f"This machine only (127.0.0.1:{port})" in status.stdout
+            assert "until_jobs_done" not in status.stdout
         finally:
             _run_cli("stop", "--data-dir", str(tmp_path))
 
@@ -545,7 +559,7 @@ class TestDaemonize:
             assert decode_pair_code(codes[0]).addrs == [f"ws://[::1]:{port}"]
             assert f"ssh -L {port}:[::1]:{port}" in started.stdout
             status = _run_cli("status", "--data-dir", str(tmp_path))
-            assert f"ws://[::1]:{port} (local only" in _plain(status.stdout)
+            assert f"This machine only ([::1]:{port})" in _plain(status.stdout)
         finally:
             _run_cli("stop", "--data-dir", str(tmp_path))
 
@@ -602,6 +616,33 @@ class TestForegroundSigterm:
 
         assert proc.returncode == 0, output
         assert "Traceback" not in output
+        assert not daemon.pid_path(tmp_path).exists()
+
+    def test_sigint_shuts_down_immediately_with_clean_message(self, tmp_path):
+        port = _free_port()
+        proc = subprocess.Popen(
+            [*_CLI, *_serve_args(tmp_path, port, background=False)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert _wait_for(lambda: _accepts_connections(port)), "serve never listened"
+            # Wait briefly so stdout flushes `Listening. Press Ctrl-C to stop.`
+            time.sleep(0.2)
+            t0 = time.monotonic()
+            proc.send_signal(signal.SIGINT)
+            stdout, stderr = proc.communicate(timeout=15)
+            elapsed = time.monotonic() - t0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+        assert proc.returncode == 0, stdout + stderr
+        assert elapsed < 3.0, f"SIGINT took too long ({elapsed:.2f}s)"
+        assert "objc[" not in stderr
+        assert "Listening. Press Ctrl-C to stop." in stdout
+        assert stdout.rstrip().endswith("Stopped worker.")
         assert not daemon.pid_path(tmp_path).exists()
 
 
@@ -699,8 +740,9 @@ class TestNewUxFeatures:
             assert open_shared_folders(data_dir).list() == []
             assert str(folder_a.resolve()) in first.stdout
 
-            # Non-interactive re-invocation without --reuse/--replace fails cleanly.
-            ambiguous = _run_cli(
+            # Bare re-invocation prints active-worker status + copyable next steps
+            # cleanly (exit 0, unattended-compatible) without mutating shared_folders.json.
+            reinvoked = _run_cli(
                 "serve",
                 "--background",
                 "--data-dir",
@@ -708,10 +750,14 @@ class TestNewUxFeatures:
                 "--no-metrics",
                 cwd=folder_b,
             )
-            assert ambiguous.returncode != 0
-            assert "already running" in ambiguous.stderr
+            assert reinvoked.returncode == 0, reinvoked.stdout + reinvoked.stderr
+            assert "running in the background" in reinvoked.stdout
+            assert "Stop it:" in reinvoked.stdout
+            assert "serve --replace" in reinvoked.stdout
+            assert "Get a pairing code:" in reinvoked.stdout
+            assert open_shared_folders(data_dir).list() == []
 
-            # Explicit --reuse reuses the running worker and NEVER silently appends CWD.
+            # Explicit --reuse prints a fresh pairing code and NEVER silently appends CWD.
             reused = _run_cli(
                 "serve",
                 "--background",
@@ -723,6 +769,7 @@ class TestNewUxFeatures:
             )
             assert reused.returncode == 0, reused.stdout + reused.stderr
             assert "running in the background" in reused.stdout
+            assert "sleap1" in reused.stdout
             assert open_shared_folders(data_dir).list() == []
         finally:
             _run_cli("stop", "--data-dir", str(data_dir))
@@ -807,7 +854,8 @@ class TestNewUxFeatures:
         assert proc.returncode == 0, output
         assert "Detected SLURM environment" in output
         assert "(SLURM 12345)" in output
-        assert "Paired devices: 1" in output
+        assert "1 (Mac)" in output
+        assert "Paired:" in output
         # Ephemeral runtime directory is cleaned up on exit.
         assert list(slurm_tmp.glob("sleap-connect-12345-*")) == []
 

@@ -64,8 +64,6 @@ def read_frame_jpeg(
         ProtocolError: `FS_FORBIDDEN` if outside allowed folders or disallowed
             extension, `FS_NOT_FOUND` if missing, `MEDIA_UNREADABLE` on decode error.
     """
-    import cv2
-
     try:
         target = Path(path).expanduser().resolve()
     except (OSError, ValueError):
@@ -86,6 +84,8 @@ def read_frame_jpeg(
 
     if not target.is_file():
         raise ProtocolError(FS_NOT_FOUND, f"No such file: {path}")
+
+    import cv2
 
     if suffix in IMAGE_SUFFIXES:
         try:
