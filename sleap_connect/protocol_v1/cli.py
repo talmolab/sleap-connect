@@ -42,7 +42,7 @@ from sleap_connect.config import load_policy
 from sleap_connect.jobs.process import is_alive, send_cancel_signal
 from sleap_connect.jobs.sleap_nn import SleapNNCheck, check_sleap_nn
 from sleap_connect.jobs.store import TERMINAL_STATES
-from sleap_connect.path_containment import same_path, within_any
+from sleap_connect.path_containment import excluded_by_any, same_path, within_any
 from sleap_connect.protocol_v1 import daemon, shell_hook
 from sleap_connect.protocol_v1 import managed as managed_mod
 from sleap_connect.protocol_v1.pairing import MAX_TICKET_TTL_SECS
@@ -63,6 +63,7 @@ from sleap_connect.protocol_v1.runner import (
 from sleap_connect.protocol_v1.security import (
     ensure_dir_0700,
     is_loopback_host,
+    sensitive_excluded_paths,
     validate_loopback_host,
 )
 from sleap_connect.protocol_v1.shared_folders import (
@@ -245,6 +246,19 @@ class _MachineReadableCommand(click.RichCommand):
     rich-click's box: SLEAP Desktop shows the last lines of stderr as is.
     """
 
+    def make_context(self, info_name, args, parent=None, **extra):
+        # Bad arguments fail here, before `invoke`: e.g. a newer app passing a
+        # flag this worker doesn't know yet. Judge the mode from the raw args.
+        raw = list(args)
+        try:
+            return super().make_context(info_name, args, parent=parent, **extra)
+        except click.UsageError as e:
+            if extra.get("resilient_parsing") or not (
+                "--managed" in raw or "--json" in raw
+            ):
+                raise
+            _report_machine_error(e, as_json="--json" in raw)
+
     def invoke(self, ctx: click.Context):
         try:
             return super().invoke(ctx)
@@ -252,14 +266,21 @@ class _MachineReadableCommand(click.RichCommand):
             as_json = bool(ctx.params.get("as_json"))
             if not (as_json or ctx.params.get("managed")):
                 raise
-            message = " ".join(e.format_message().split())
-            try:
-                if as_json:
-                    click.echo(json.dumps({"error": message}))
-                click.echo(f"Error: {message}", err=True)
-            except (OSError, ValueError):
-                pass
-            raise SystemExit(e.exit_code) from None
+            _report_machine_error(e, as_json=as_json)
+
+
+def _report_machine_error(e: click.ClickException, *, as_json: bool) -> None:
+    """One plain `Error: ...` line on stderr (plus `{"error": ...}` on stdout
+    with `--json`), then exit with the error's status (2 for usage errors).
+    """
+    message = " ".join(e.format_message().split())
+    try:
+        if as_json:
+            click.echo(json.dumps({"error": message}))
+        click.echo(f"Error: {message}", err=True)
+    except (OSError, ValueError):
+        pass
+    raise SystemExit(e.exit_code) from None
 
 
 def _can_ask() -> bool:
@@ -594,6 +615,11 @@ def _reject_flags_managed_ignores(**given) -> None:
     would otherwise silently ignore.
     """
     names = {
+        "folders": "FOLDERS (use --share)",
+        "mounts": "--mount (use --share)",
+        "serve_folder": "--serve-folder",
+        "ephemeral": "--ephemeral",
+        "stop": "--stop",
         "pair_invite": "--pair",
         "pair_stdin": "--pair-stdin",
         "idle_timeout": "--idle-timeout",
@@ -607,6 +633,34 @@ def _reject_flags_managed_ignores(**given) -> None:
     bad = [names[k] for k, v in given.items() if v is not None and v is not False]
     if bad:
         raise click.UsageError(f"Cannot combine --managed with {', '.join(bad)}.")
+
+
+def _check_parent_pid(pid: int) -> Optional[float]:
+    """Refuse a `--parent-pid` that can't be the app, before binding anything.
+
+    Returns the parent's create time, so a later reuse of its pid by another
+    process counts as the parent being gone.
+    """
+    if pid in (0, 1) or pid == os.getpid():
+        raise click.UsageError(f"--parent-pid {pid} can't be the app's process.")
+    if not managed_mod.pid_alive(pid):
+        raise click.UsageError(f"--parent-pid {pid} is not a running process.")
+    return managed_mod.process_create_time(pid)
+
+
+def _check_managed_shares(
+    folders: Sequence[Path], data_dir: Path, trust_store_dir: Path
+) -> None:
+    """Refuse a `--managed --share` inside a folder that's never shared (the
+    worker's own data, ~/.ssh, ...) instead of listing it and denying later.
+    """
+    never = [data_dir, trust_store_dir, *sensitive_excluded_paths()]
+    for folder in folders:
+        if excluded_by_any(folder, never):
+            raise click.UsageError(
+                f"--share {folder} is inside a folder that is never shared "
+                "(the worker's own data, or credentials such as ~/.ssh)."
+            )
 
 
 class _NoSavedFolders(SharedFolders):
@@ -940,11 +994,15 @@ def serve(
 
     `--managed` is how SLEAP Desktop runs a worker: foreground, stopped by the
     app (or within ~5s of `--parent-pid` exiting), sharing only its `--share`
-    folders (each value taken as a literal path), never asking anything, and
-    reporting errors as one plain line on stderr. It refuses `--pair`,
-    `--reuse`, `--save-folders` and the lifecycle flags. Exit status: 0 when
-    stopped (including because the parent exited), 1 on an error such as an
-    occupied data dir or a port in use, 2 on a usage error.
+    folders (each value taken as a literal path; never the current folder),
+    never asking anything, and reporting errors, including bad arguments, as
+    one plain line on stderr. It refuses `FOLDERS`, `--mount`,
+    `--serve-folder`, `--ephemeral`, `--stop`, `--pair`, `--reuse`,
+    `--save-folders`, the lifecycle flags, a `--share` inside a folder that's
+    never shared, and a `--parent-pid` that isn't another running process.
+    Exit status: 0 when stopped (including because the parent exited), 1 on
+    an error such as an occupied data dir or a port in use, 2 on a usage
+    error.
 
     Examples:
         cd /data/project && sleap-connect serve
@@ -957,6 +1015,35 @@ def serve(
     os.environ.pop("SLEAP_CONNECT_PAIR", None)
 
     base_data_dir = Path(data_dir).expanduser()
+
+    parent_create_time: Optional[float] = None
+    if parent_pid is not None and not managed:
+        raise click.UsageError("--parent-pid needs --managed.")
+    if managed:
+        from click.core import ParameterSource
+
+        if ctx.get_parameter_source("pair_invite") is not ParameterSource.COMMANDLINE:
+            pair_invite = None  # A stray $SLEAP_CONNECT_PAIR doesn't apply.
+        _reject_flags_managed_ignores(
+            folders=bool(folders),
+            mounts=bool(mounts),
+            serve_folder=serve_folder,
+            ephemeral=ephemeral,
+            stop=stop,
+            pair_invite=pair_invite,
+            pair_stdin=pair_stdin,
+            idle_timeout=idle_timeout,
+            until_jobs_done=until_jobs_done,
+            max_lifetime=max_lifetime,
+            persistent=persistent,
+            allow_remote_stop=allow_remote_stop is not None,
+            reuse=reuse,
+            save_folders=save_folders,
+        )
+        # Only `--share` folders, whether or not the app also passes the flag.
+        no_auto_share_cwd = True
+        if parent_pid is not None:
+            parent_create_time = _check_parent_pid(parent_pid)
 
     if stop:
         if not _stop_one(base_data_dir, cancel_jobs=False, force_stale=force_stale):
@@ -974,25 +1061,6 @@ def serve(
     if foreground and is_background:
         raise click.UsageError(
             "Cannot combine --foreground with --background/--daemonize."
-        )
-
-    if parent_pid is not None and not managed:
-        raise click.UsageError("--parent-pid needs --managed.")
-    if managed:
-        from click.core import ParameterSource
-
-        if ctx.get_parameter_source("pair_invite") is not ParameterSource.COMMANDLINE:
-            pair_invite = None  # A stray $SLEAP_CONNECT_PAIR doesn't apply.
-        _reject_flags_managed_ignores(
-            pair_invite=pair_invite,
-            pair_stdin=pair_stdin,
-            idle_timeout=idle_timeout,
-            until_jobs_done=until_jobs_done,
-            max_lifetime=max_lifetime,
-            persistent=persistent,
-            allow_remote_stop=allow_remote_stop is not None,
-            reuse=reuse,
-            save_folders=save_folders,
         )
 
     is_daemon_child = (ready_file is not None) and (not managed)
@@ -1081,6 +1149,11 @@ def serve(
             Path(trust_store_dir).expanduser()
             if trust_store_dir is not None
             else base_data_dir
+        )
+
+    if managed:
+        _check_managed_shares(
+            [spath for spath, _ in session_specs], data_dir_path, trust_store_dir_path
         )
 
     # Already-running worker on the same `--data-dir`: `--pair` / `--reuse` reuse
@@ -1287,6 +1360,7 @@ def serve(
         pid_details["trust_store_dir"] = str(trust_store_dir_path.resolve())
     if managed:
         pid_details["gpu_lock_path"] = str(managed_mod.gpu_lock_path(data_dir_path))
+        pid_details["parent_pid"] = parent_pid
 
     try:
         daemon.acquire_pidfile(
@@ -1326,6 +1400,7 @@ def serve(
                 allow_dev_origin=allow_dev_origin,
                 lifecycle=lifecycle,
                 parent_pid=parent_pid,
+                parent_create_time=parent_create_time,
             )
         )
     finally:
@@ -2086,6 +2161,7 @@ async def _lifecycle_watchdog(
     *,
     is_foreground: bool,
     parent_pid: Optional[int] = None,
+    parent_create_time: Optional[float] = None,
     on_parent_gone: Optional[Callable[[], None]] = None,
 ) -> None:
     """Periodic heartbeat + auto-shutdown watchdog (`--until-jobs-done`, `--idle-timeout`, `--max-lifetime`, `--parent-pid`)."""
@@ -2118,7 +2194,7 @@ async def _lifecycle_watchdog(
         # `--parent-pid`: the app that runs this managed worker is gone. Stop
         # the same way SIGTERM does (jobs stay detached).
         if parent_pid is not None and not await asyncio.to_thread(
-            managed_mod.pid_alive, parent_pid
+            managed_mod.same_process_alive, parent_pid, parent_create_time
         ):
             if on_parent_gone is not None:
                 on_parent_gone()
@@ -2222,6 +2298,7 @@ async def _serve_async(
     allow_dev_origin: bool = False,
     lifecycle: Optional[WorkerLifecycle] = None,
     parent_pid: Optional[int] = None,
+    parent_create_time: Optional[float] = None,
 ) -> bool:
     """Run the worker server loop. Returns True if stopped via KeyboardInterrupt/SIGINT."""
     interrupted = False
@@ -2534,6 +2611,7 @@ async def _serve_async(
                 worker.lifecycle,
                 is_foreground=is_foreground,
                 parent_pid=parent_pid,
+                parent_create_time=parent_create_time,
                 on_parent_gone=_on_parent_gone,
             )
         )
@@ -2980,6 +3058,13 @@ def _active_shared_folders(data_dir: Path, details: dict) -> List[str]:
     return _dedupe_paths([*saved, *session])
 
 
+def _worker_parent_pid(details: dict) -> Optional[int]:
+    pid = details.get("parent_pid")
+    if details.get("mode") != "managed" or isinstance(pid, bool):
+        return None
+    return pid if isinstance(pid, int) else None
+
+
 def _worker_gpu_hold(details: dict) -> bool:
     raw = details.get("gpu_lock_path")
     if details.get("mode") != "managed" or not isinstance(raw, str) or not raw:
@@ -3053,6 +3138,9 @@ def _worker_status_dict(data_dir: Path, running: daemon.ServeProcess) -> dict:
         # True while SLEAP Desktop's own job holds this computer's GPU, so a
         # managed worker keeps its queued jobs waiting.
         "gpu_hold": _worker_gpu_hold(details),
+        # The app process a managed worker stops with (`--parent-pid`), so
+        # the app can tell its own (or an orphaned) worker from another's.
+        "parent_pid": _worker_parent_pid(details),
         "paired_devices": [d.to_dict() for d in devices],
         "jobs": {
             "running": int(counts.get("running", 0)),
@@ -3165,7 +3253,9 @@ def status(data_dir: Optional[str], force_stale: bool, as_json: bool):
 
     Exits 1 if no worker is running. With `--json`: prints
     `{"managed_api": 1, "workers": [...]}` and exits 0, including when the
-    list is empty; on an error, prints `{"error": "..."}` and exits 1.
+    list is empty; on an error, prints `{"error": "..."}` and exits 1 (2 for
+    a usage error). Each worker includes `gpu_hold` and `parent_pid` (the
+    `--parent-pid` of a managed worker, else null).
     """
     prefix = _cli_prefix()
     if data_dir is not None:

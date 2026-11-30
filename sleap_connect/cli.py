@@ -48,14 +48,15 @@ _SUBCOMMAND_ARGS = "sleap_connect.subcommand_args"
 class _TopGroup(click.RichGroup):
     """Keeps the subcommand's raw arguments so the group callback can parse
     them (click clears them before calling it).
+
+    `Group.parse_args` returns the arguments after the subcommand's name on
+    every click 8.x, so this needs no private attribute.
     """
 
-    def invoke(self, ctx: click.Context):
-        ctx.meta[_SUBCOMMAND_ARGS] = [
-            *getattr(ctx, "_protected_args", []),
-            *ctx.args,
-        ][1:]
-        return super().invoke(ctx)
+    def parse_args(self, ctx: click.Context, args):
+        rest = super().parse_args(ctx, args)
+        ctx.meta[_SUBCOMMAND_ARGS] = list(rest)
+        return rest
 
 
 def _subcommand_params(ctx: click.Context) -> dict:

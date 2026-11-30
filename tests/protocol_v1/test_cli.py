@@ -351,10 +351,12 @@ class TestStatusCommand:
             "shutdown_policy",
             "shared_folders",
             "gpu_hold",
+            "parent_pid",
             "paired_devices",
             "jobs",
         }
         assert w["gpu_hold"] is False
+        assert w["parent_pid"] is None
         assert w["data_dir"] == str(data_dir.resolve())
         assert w["pid"] == os.getpid()
         assert w["hostname"] == socket.gethostname()

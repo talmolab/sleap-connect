@@ -53,7 +53,21 @@ time.sleep(600)
 _SLEEPER = [sys.executable, "-c", "import time; time.sleep(600)"]
 
 
-def _wait_for(predicate, timeout=30.0):
+# A managed worker takes ~30s to start on CI's macOS runners.
+READY_TIMEOUT = 150.0
+
+
+def _finish(proc: subprocess.Popen, timeout: float = 90.0) -> str:
+    """Wait for `proc` to exit (killing it if it won't); its output."""
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, _ = proc.communicate(timeout=30)
+    return out if isinstance(out, str) else (out or b"").decode(errors="replace")
+
+
+def _wait_for(predicate, timeout=READY_TIMEOUT):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
@@ -198,7 +212,9 @@ class TestParentPid:
         plain = " ".join(re.sub(r"\x1b\[[0-9;]*m", "", result.output).split())
         assert "--parent-pid needs --managed" in plain
 
-    def test_passed_through_to_the_worker(self, tmp_path, foreground_serve):
+    def test_passed_through_to_the_worker(self, tmp_path, foreground_serve, procs):
+        parent = subprocess.Popen(_SLEEPER)
+        procs.append(parent)
         result = _serve(
             tmp_path,
             "--foreground",
@@ -207,12 +223,17 @@ class TestParentPid:
             "--ready-file",
             str(tmp_path / "ready.json"),
             "--parent-pid",
-            "4242",
+            str(parent.pid),
         )
         assert result.exit_code == 0, result.output
-        assert foreground_serve[0][1]["parent_pid"] == 4242
+        kwargs = foreground_serve[0][1]
+        assert kwargs["parent_pid"] == parent.pid
+        # Its create time, so a reused pid later counts as the parent gone.
+        assert kwargs["parent_create_time"] == pytest.approx(
+            psutil.Process(parent.pid).create_time()
+        )
 
-    @pytest.mark.timeout(120)
+    @pytest.mark.timeout(400)
     def test_worker_stops_when_the_parent_dies(self, tmp_path, procs):
         parent = subprocess.Popen(_SLEEPER)
         procs.append(parent)
@@ -225,21 +246,29 @@ class TestParentPid:
         )
         procs.append(worker)
         assert _wait_for(ready.exists), "managed worker never got ready"
+        st = subprocess.run(
+            [*_CLI, "status", "--data-dir", str(data_dir), "--json"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert json.loads(st.stdout)["workers"][0]["parent_pid"] == parent.pid
 
         parent.kill()
         parent.wait(timeout=10)
         started = time.monotonic()
-        output, _ = worker.communicate(timeout=30)
+        output, _ = worker.communicate(timeout=90)
         elapsed = time.monotonic() - started
 
         assert worker.returncode == 0, output
-        assert elapsed < 8, f"took {elapsed:.1f}s to notice the parent was gone"
+        # Detection is ~1s; the rest is shutdown, slow on CI's macOS runners.
+        assert elapsed < 15, f"took {elapsed:.1f}s to notice the parent was gone"
         assert f"Parent process {parent.pid} is gone" in output
         assert "Traceback" not in output
         assert daemon.read_running(data_dir) is None
         assert not daemon.pid_path(data_dir).exists()
 
-    @pytest.mark.timeout(120)
+    @pytest.mark.timeout(400)
     def test_survives_a_closed_output_pipe(self, tmp_path, procs):
         # The app died: nobody reads stdout/stderr. Writing must not crash the
         # shutdown, and the final flush must not turn exit 0 into 120.
@@ -259,7 +288,7 @@ class TestParentPid:
         parent.kill()
         parent.wait(timeout=10)
 
-        assert worker.wait(timeout=30) == 0
+        assert worker.wait(timeout=90) == 0
         assert not daemon.pid_path(data_dir).exists()
         assert managed.pid_alive(worker_pid) is False
 
@@ -280,7 +309,7 @@ class TestParentPid:
 
 
 class TestManagedSharing:
-    @pytest.mark.timeout(120)
+    @pytest.mark.timeout(400)
     def test_saved_folders_never_leak_into_a_managed_worker(self, tmp_path, procs):
         data_dir, ready = tmp_path / "state", tmp_path / "ready.json"
         saved = tmp_path / "saved"
@@ -311,14 +340,14 @@ class TestManagedSharing:
                 capture_output=True,
                 timeout=60,
             )
-            worker.communicate(timeout=30)
+            _finish(worker)
         # Still saved for the CLI's own workers.
         assert [f.path for f in open_shared_folders(data_dir).list()] == [
             str(saved.resolve())
         ]
 
     @posix_only  # ":" can't be in a Windows folder name.
-    @pytest.mark.timeout(120)
+    @pytest.mark.timeout(400)
     def test_share_values_are_literal_paths(self, tmp_path, procs):
         data_dir, ready = tmp_path / "state", tmp_path / "ready.json"
         colon = tmp_path / "proj:v2"
@@ -344,7 +373,7 @@ class TestManagedSharing:
                 capture_output=True,
                 timeout=60,
             )
-            worker.communicate(timeout=30)
+            _finish(worker)
 
     def test_share_with_a_colon_is_not_split(self, tmp_path, foreground_serve):
         folder = tmp_path / "data"
@@ -584,6 +613,20 @@ class TestStatusJson:
             assert hold() is False
         finally:
             daemon.release_pidfile(tmp_path)
+
+    def test_parent_pid_is_reported_for_a_managed_worker_only(self, tmp_path):
+        def parent_pid(details):
+            daemon.acquire_pidfile(tmp_path, details)
+            try:
+                out = self._status("--data-dir", str(tmp_path), "--json").stdout
+            finally:
+                daemon.release_pidfile(tmp_path)
+            return json.loads(out)["workers"][0]["parent_pid"]
+
+        assert parent_pid({"mode": "managed", "parent_pid": 4242}) == 4242
+        assert parent_pid({"mode": "managed", "parent_pid": None}) is None
+        assert parent_pid({"mode": "managed"}) is None
+        assert parent_pid({"background": True, "parent_pid": 4242}) is None
 
     def test_a_non_managed_worker_never_reports_a_hold(self, tmp_path):
         lock = managed.gpu_lock_path(tmp_path)
@@ -828,3 +871,349 @@ class TestCaseVariantSpellings:
         finally:
             daemon.release_pidfile(data_dir)
         assert "Active worker" not in capsys.readouterr().err
+
+
+# --- review round 2 -------------------------------------------------------------
+
+
+class TestManagedSharesOnlyShareFolders:
+    @pytest.mark.parametrize(
+        "flags, named",
+        [
+            (["{folder}"], "FOLDERS"),
+            (["--mount", "{folder}"], "--mount"),
+            (["--serve-folder", "{folder}"], "--serve-folder"),
+            (["--ephemeral"], "--ephemeral"),
+            (["--stop"], "--stop"),
+        ],
+    )
+    def test_other_ways_to_share_or_stop_are_usage_errors(
+        self, tmp_path, foreground_serve, flags, named
+    ):
+        folder = tmp_path / "data"
+        folder.mkdir()
+        args = [f.format(folder=folder) for f in flags]
+        result = _serve(tmp_path / "state", *_MANAGED, *args)
+        assert result.exit_code == 2, result.output
+        assert result.stderr.startswith("Error: Cannot combine --managed with")
+        assert named in result.stderr
+        assert foreground_serve == []
+
+    def test_managed_never_shares_the_current_folder(
+        self, tmp_path, foreground_serve, monkeypatch
+    ):
+        cwd = tmp_path / "cwd"
+        cwd.mkdir()
+        monkeypatch.chdir(cwd)
+        # No --no-auto-share-cwd: --managed implies it.
+        result = _serve(
+            tmp_path / "state",
+            "--foreground",
+            "--managed",
+            "--ready-file",
+            str(tmp_path / "ready.json"),
+        )
+        assert result.exit_code == 0, result.output
+        kwargs = foreground_serve[0][1]
+        assert kwargs["session_folders"] == []
+        assert foreground_serve[0][0][4] is None  # serve_folder
+
+    def test_share_inside_the_data_dir_is_refused(self, tmp_path, foreground_serve):
+        data_dir = tmp_path / "state"
+        inside = data_dir / "job-runs"
+        inside.mkdir(parents=True)
+        result = _serve(
+            data_dir,
+            *_MANAGED,
+            "--share",
+            str(inside),
+            "--ready-file",
+            str(tmp_path / "ready.json"),
+        )
+        assert result.exit_code == 2, result.output
+        assert "is inside a folder that is never shared" in result.stderr
+        assert foreground_serve == []
+        assert not (tmp_path / "ready.json").exists()
+
+    def test_share_inside_a_credentials_folder_is_refused(
+        self, tmp_path, foreground_serve, monkeypatch
+    ):
+        ssh = tmp_path / "home" / ".ssh"
+        (ssh / "keys").mkdir(parents=True)
+        monkeypatch.setattr(v1_cli, "sensitive_excluded_paths", lambda: [ssh])
+        result = _serve(
+            tmp_path / "state",
+            *_MANAGED,
+            "--share",
+            str(ssh / "keys"),
+            "--ready-file",
+            str(tmp_path / "ready.json"),
+        )
+        assert result.exit_code == 2, result.output
+        assert "never shared" in result.stderr
+
+    def test_share_of_a_case_variant_credentials_folder_is_refused(
+        self, tmp_path, foreground_serve, monkeypatch
+    ):
+        if not _case_insensitive(tmp_path):
+            pytest.skip("filesystem is case-sensitive")
+        ssh = tmp_path / "home" / ".ssh"
+        ssh.mkdir(parents=True)
+        monkeypatch.setattr(v1_cli, "sensitive_excluded_paths", lambda: [ssh])
+        result = _serve(
+            tmp_path / "state",
+            *_MANAGED,
+            "--share",
+            str(tmp_path / "home" / ".SSH"),
+            "--ready-file",
+            str(tmp_path / "ready.json"),
+        )
+        assert result.exit_code == 2, result.output
+        assert "never shared" in result.stderr
+
+
+class TestParseErrorsArePlain:
+    """A newer app may pass a flag an older worker lacks: argument-parsing
+    errors must be one plain line too (exit 2), with stdout empty or JSON.
+    """
+
+    @pytest.mark.parametrize(
+        "cmd, args, as_json",
+        [
+            ("serve", ["--managed", "--bogus"], False),
+            ("serve", ["--managed", "--parent-pid", "abc"], False),
+            ("status", ["--json", "--bogus"], True),
+            ("pair", ["--json", "--ttl", "abc"], True),
+            ("stop", ["--json", "--bogus"], True),
+        ],
+    )
+    def test_one_plain_line(self, tmp_path, cmd, args, as_json):
+        command = {
+            "serve": v1_cli.serve,
+            "status": v1_cli.status,
+            "pair": v1_cli.pair,
+            "stop": v1_cli.stop_cmd,
+        }[cmd]
+        result = CliRunner().invoke(command, [*args, "--data-dir", str(tmp_path)])
+        assert result.exit_code == 2, result.output
+        lines = result.stderr.strip().splitlines()
+        assert len(lines) == 1 and lines[0].startswith("Error: "), result.stderr
+        assert "╭" not in result.stderr and "Usage:" not in result.stderr
+        if as_json:
+            assert json.loads(result.stdout) == {"error": lines[0][len("Error: ") :]}
+        else:
+            assert result.stdout == ""
+
+    def test_through_the_top_level_command(self, tmp_path, monkeypatch):
+        from sleap_connect import cli as top
+        from sleap_connect import home
+
+        monkeypatch.setattr(home, "migrate_legacy_home", lambda: None)
+        result = CliRunner().invoke(
+            top.cli, ["serve", "--managed", "--bogus", "--data-dir", str(tmp_path)]
+        )
+        assert result.exit_code == 2, result.output
+        lines = result.stderr.strip().splitlines()
+        assert len(lines) == 1 and lines[0].startswith("Error: No such option")
+        assert "--bogus" in lines[0]
+        assert result.stdout == ""
+
+    def test_without_machine_flags_the_box_stays(self, tmp_path):
+        result = CliRunner().invoke(v1_cli.status, ["--bogus"])
+        assert result.exit_code == 2
+        assert "Error: No such option" not in result.stderr.splitlines()[:1]
+
+
+class TestParentPidChecks:
+    @pytest.mark.parametrize("pid", [0, 1])
+    def test_reserved_pids_are_refused(self, tmp_path, foreground_serve, pid):
+        result = _serve(
+            tmp_path, *_MANAGED, "--parent-pid", str(pid), "--ready-file", "r.json"
+        )
+        assert result.exit_code == 2, result.output
+        assert "can't be the app's process" in result.stderr
+        assert foreground_serve == []
+
+    def test_own_pid_is_refused(self, tmp_path, foreground_serve):
+        result = _serve(
+            tmp_path,
+            *_MANAGED,
+            "--parent-pid",
+            str(os.getpid()),
+            "--ready-file",
+            str(tmp_path / "ready.json"),
+        )
+        assert result.exit_code == 2, result.output
+        assert "can't be the app's process" in result.stderr
+
+    def test_a_pid_that_does_not_exist_is_refused_before_binding(
+        self, tmp_path, foreground_serve
+    ):
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait(timeout=30)
+        result = _serve(
+            tmp_path / "state",
+            *_MANAGED,
+            "--parent-pid",
+            str(gone.pid),
+            "--ready-file",
+            str(tmp_path / "ready.json"),
+        )
+        assert result.exit_code == 2, result.output
+        assert f"--parent-pid {gone.pid} is not a running process" in result.stderr
+        assert foreground_serve == []
+        assert not (tmp_path / "ready.json").exists()
+        assert daemon.read_running(tmp_path / "state") is None
+
+    def test_a_reused_pid_counts_as_gone(self):
+        me = psutil.Process(os.getpid()).create_time()
+        assert managed.same_process_alive(os.getpid(), me) is True
+        assert managed.same_process_alive(os.getpid(), me - 3600) is False
+        assert managed.same_process_alive(os.getpid(), None) is True
+
+    @pytest.mark.timeout(400)
+    def test_worker_stops_when_the_parent_exits_normally(self, tmp_path, procs):
+        go = tmp_path / "go"
+        parent = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import os, sys, time\n"
+                "while not os.path.exists(sys.argv[1]): time.sleep(0.05)",
+                str(go),
+            ]
+        )
+        procs.append(parent)
+        data_dir, ready = tmp_path / "state", tmp_path / "ready.json"
+        worker = subprocess.Popen(
+            _managed_args(data_dir, ready, "--parent-pid", str(parent.pid)),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        procs.append(worker)
+        assert _wait_for(ready.exists), "managed worker never got ready"
+        go.touch()
+        assert parent.wait(timeout=30) == 0
+        output, _ = worker.communicate(timeout=90)
+        assert worker.returncode == 0, output
+        assert f"Parent process {parent.pid} is gone" in output
+        assert not daemon.pid_path(data_dir).exists()
+
+
+class TestGpuLockIsOnlyARegularFile:
+    @posix_only
+    @pytest.mark.timeout(30)
+    def test_a_fifo_is_no_hold_and_never_blocks(self, tmp_path):
+        lock = tmp_path / "gpu_hold.json"
+        os.mkfifo(lock)
+        assert managed.gpu_hold_active(lock) is False
+
+    @posix_only
+    @pytest.mark.timeout(30)
+    def test_status_json_does_not_hang_on_a_fifo(self, tmp_path):
+        lock = managed.gpu_lock_path(tmp_path)
+        os.mkfifo(lock)
+        daemon.acquire_pidfile(
+            tmp_path, {"mode": "managed", "gpu_lock_path": str(lock)}
+        )
+        try:
+            out = CliRunner().invoke(
+                v1_cli.status, ["--data-dir", str(tmp_path), "--json"]
+            )
+        finally:
+            daemon.release_pidfile(tmp_path)
+        assert json.loads(out.stdout)["workers"][0]["gpu_hold"] is False
+
+    @posix_only
+    def test_a_symlink_is_no_hold(self, tmp_path):
+        real = tmp_path / "real.json"
+        real.write_text(json.dumps({"pid": os.getpid(), "kind": "training"}))
+        lock = tmp_path / "gpu_hold.json"
+        lock.symlink_to(real)
+        assert managed.gpu_hold_active(real) is True
+        assert managed.gpu_hold_active(lock) is False
+        # The path the worker watches isn't resolved through the link either.
+        assert managed.gpu_lock_path(tmp_path) == tmp_path.resolve() / "gpu_hold.json"
+
+    def test_an_oversized_file_is_no_hold(self, tmp_path):
+        lock = tmp_path / "gpu_hold.json"
+        lock.write_text(
+            json.dumps({"pid": os.getpid(), "kind": "training", "pad": "x" * 5000})
+        )
+        assert managed.gpu_hold_active(lock) is False
+
+    def test_a_holder_started_after_the_lock_is_a_reused_pid(self, tmp_path):
+        lock = tmp_path / "gpu_hold.json"
+        me = psutil.Process(os.getpid()).create_time()
+        lock.write_text(
+            json.dumps({"pid": os.getpid(), "kind": "training", "started_at": me - 600})
+        )
+        assert managed.gpu_hold_active(lock) is False
+        lock.write_text(
+            json.dumps({"pid": os.getpid(), "kind": "training", "started_at": me + 5})
+        )
+        assert managed.gpu_hold_active(lock) is True
+
+    async def test_a_held_job_waiting_on_a_fifo_lock_can_be_canceled(
+        self, store, tmp_path, no_preflight
+    ):
+        if sys.platform == "win32":
+            pytest.skip("no FIFOs on Windows")
+        lock = tmp_path / "gpu_hold.json"
+        os.mkfifo(lock)
+        methods = _methods(store, tmp_path, lambda: managed.gpu_hold_active(lock))
+        job_id = (
+            await methods.submit(
+                {"spec": TrainJobSpec(config_path="/x.yaml").to_dict()}, conn=None
+            )
+        )["job_id"]
+        # A FIFO is no hold: the job runs instead of sticking.
+        assert await _wait_state(store, job_id, ("completed", "failed")) == "completed"
+
+
+class TestJobsCliShowsTheHold:
+    def _setup(self, data_dir: Path, hold: bool):
+        from sleap_connect.protocol_v1.identity import WorkerIdentity
+        from sleap_connect.protocol_v1.runner import identity_path
+
+        WorkerIdentity(identity_path(data_dir))
+
+        async def _seed():
+            async with JobStore(data_dir / "jobs.sqlite") as s:
+                await s.create_job("job_held", TrainJobSpec(config_path="/x.yaml"))
+
+        asyncio.run(_seed())
+        lock = managed.gpu_lock_path(data_dir)
+        if hold:
+            lock.write_text(json.dumps({"pid": os.getpid(), "kind": "training"}))
+        daemon.acquire_pidfile(
+            data_dir, {"mode": "managed", "gpu_lock_path": str(lock)}
+        )
+
+    def _jobs(self, data_dir: Path, *args):
+        from sleap_connect.protocol_v1.jobs_cli import jobs
+
+        result = CliRunner().invoke(jobs, ["--data-dir", str(data_dir), *args])
+        return result, " ".join(result.output.split())
+
+    @pytest.mark.parametrize("hold", [True, False])
+    def test_list_queue_and_show(self, tmp_path, hold, monkeypatch):
+        from sleap_connect.protocol_v1 import jobs_cli
+
+        # The queue view asks the running worker; this test process isn't one.
+        monkeypatch.setattr(
+            jobs_cli, "_worker_queue_positions", lambda data_dir: (None, None)
+        )
+        self._setup(tmp_path, hold)
+        try:
+            listed, listed_text = self._jobs(tmp_path)
+            queue, queue_text = self._jobs(tmp_path, "queue")
+            shown, shown_text = self._jobs(tmp_path, "show", "job_held")
+        finally:
+            daemon.release_pidfile(tmp_path)
+        for result in (listed, queue, shown):
+            assert result.exit_code == 0, result.output
+        phrase = "waiting for a local job on this computer to finish"
+        for text in (listed_text, queue_text, shown_text):
+            assert (phrase in text) is hold

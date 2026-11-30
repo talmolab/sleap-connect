@@ -19,7 +19,7 @@ import rich_click as click
 
 from sleap_connect.jobs.spec import TrackJobSpec, TrainJobSpec
 from sleap_connect.jobs.store import TERMINAL_STATES, JobRecord, JobStore
-from sleap_connect.protocol_v1 import daemon
+from sleap_connect.protocol_v1 import daemon, managed
 from sleap_connect.protocol_v1.cli import (
     _DATA_DIR_OPTION,
     _ago,
@@ -197,6 +197,21 @@ def _state(state: str, width: int = 0) -> str:
     return click.style(f"{state:<{width}}", fg=_STATE_COLORS.get(state))
 
 
+def _gpu_hold_note(data_dir: Path) -> Optional[str]:
+    """Why queued jobs aren't starting, when SLEAP Desktop's own job holds this
+    computer's GPU (a `serve --managed` worker; see `managed.py`).
+    """
+    if daemon.read_running(data_dir) is None:
+        return None
+    details = daemon.read_details(data_dir)
+    lock = details.get("gpu_lock_path")
+    if details.get("mode") != "managed" or not isinstance(lock, str) or not lock:
+        return None
+    if not managed.gpu_hold_active(Path(lock)):
+        return None
+    return f"Queued jobs are on hold: {managed.GPU_HOLD_DETAIL.lower()}."
+
+
 def _not_running_note(data_dir: Path) -> Optional[str]:
     if daemon.read_running(data_dir) is not None:
         return None
@@ -250,6 +265,14 @@ def jobs(ctx: click.Context, limit: int, as_json: bool, data_dir: Optional[str])
         return
 
     _print_job_table(shown, names)
+    hold = (
+        _gpu_hold_note(data_dir_path)
+        if any(r.state == "queued" for r in shown)
+        else None
+    )
+    if hold:
+        click.echo("")
+        click.echo(click.style(hold, fg="yellow"))
     if len(shown) < len(records):
         click.echo(
             f"\nShowing the {len(shown)} newest of {len(records)} jobs "
@@ -403,7 +426,7 @@ def jobs_queue(ctx: click.Context, as_json: bool, data_dir: Optional[str]):
             )
         )
     _echo_table(("#", "ID", "Kind", "Model", "Device", "Status", "Labels"), rows)
-    note = _not_running_note(data_dir_path)
+    note = _not_running_note(data_dir_path) or _gpu_hold_note(data_dir_path)
     if problem and position:
         note = (
             f"Couldn't ask the worker for its queue ({problem}); waiting jobs are "
@@ -455,6 +478,8 @@ def jobs_show(ctx: click.Context, job_id: str, as_json: bool, data_dir: Optional
         ("Model", _model(record)),
         ("State", _state(record.state)),
     ]
+    if record.state == "queued" and (hold := _gpu_hold_note(data_dir_path)):
+        rows.append(("Waiting", click.style(hold, fg="yellow")))
     if record.error:
         rows.append(("Error", click.style(record.error, fg="red")))
     rows.append(("Device", _device(record, names)))
