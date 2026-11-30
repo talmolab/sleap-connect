@@ -19,7 +19,7 @@ import secrets
 import socket
 import time
 from dataclasses import dataclass
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 from sleap_connect.auth.keypair import (
     invite_accept_payload,
@@ -43,7 +43,19 @@ from sleap_connect.protocol_v1.trust_store import TrustStore
 
 PAIR_INVITE_ALPN = b"sleap-connect/pair-invite-v1"
 PAIR_INVITE_WIRE_VERSION = 2
+# Network phase: endpoint online + connect + open stream + write `invite.offer`.
+# Machines only; no human in the loop, so this stays short and fails fast.
 DEFAULT_INVITE_TIMEOUT_SECS = 20.0
+# Approval phase: waiting for the `invite.accept`/`invite.reject` reply, which
+# sleap-app only sends after a human clicks Approve/Decline on its pairing card.
+# sleap-app holds that card for `INVITE_REPLY_TIMEOUT` = 120s
+# (`sleap-app/src-tauri/src/iroh_client.rs`), so the worker must outlast it with
+# margin. The wait is additionally capped at the invite's own `expires_at`.
+DEFAULT_INVITE_APPROVAL_TIMEOUT_SECS = 150.0
+# How often to remind the user (via `on_progress`) that we're still waiting.
+INVITE_APPROVAL_PROGRESS_INTERVAL_SECS = 30.0
+
+ProgressCallback = Callable[[str], None]
 
 
 @dataclass(frozen=True)
@@ -80,8 +92,30 @@ async def claim_invite_over_iroh(
     app_direct_addrs: Optional[Sequence[str]] = (),
     relay_token: Optional[str] = None,
     timeout: float = DEFAULT_INVITE_TIMEOUT_SECS,
+    approval_timeout: Optional[float] = None,
+    on_progress: Optional[ProgressCallback] = None,
+    progress_interval: Optional[float] = None,
 ) -> PairedClientInfo:
-    """Dial sleap-app's ephemeral invite listener and complete Protocol v2 pairing."""
+    """Dial sleap-app's ephemeral invite listener and complete Protocol v2 pairing.
+
+    The handshake has two separately-budgeted phases:
+
+    - `timeout` (default `DEFAULT_INVITE_TIMEOUT_SECS`) covers the network
+      phase: endpoint online, connect, open stream and send `invite.offer`.
+    - `approval_timeout` (default `DEFAULT_INVITE_APPROVAL_TIMEOUT_SECS`)
+      covers waiting for SLEAP's reply, which needs a human to click Approve.
+      It never runs past `invite.expires_at`.
+
+    While waiting for approval, `on_progress` (default: print to stdout) is
+    called with a human-readable line, then again every `progress_interval`
+    seconds so the terminal does not look hung.
+    """
+    if approval_timeout is None:
+        approval_timeout = DEFAULT_INVITE_APPROVAL_TIMEOUT_SECS
+    if progress_interval is None:
+        progress_interval = INVITE_APPROVAL_PROGRESS_INTERVAL_SECS
+    progress = on_progress if on_progress is not None else _echo_progress
+
     if invite.expires_at < time.time():
         raise PairInviteError("Invite code has expired")
     if not invite.app_iroh_id:
@@ -111,14 +145,12 @@ async def claim_invite_over_iroh(
 
     own_endpoint = iroh_endpoint is None
     ep = iroh_endpoint
-    deadline = time.monotonic() + timeout
+    network_deadline = time.monotonic() + timeout
 
     def remaining() -> float:
-        left = deadline - time.monotonic()
+        left = network_deadline - time.monotonic()
         if left <= 0:
-            raise PairInviteError(
-                f"Timed out waiting for SLEAP to accept pairing ({timeout:.0f}s)"
-            )
+            raise PairInviteError(_could_not_reach_message(timeout))
         return left
 
     try:
@@ -171,9 +203,9 @@ async def claim_invite_over_iroh(
             )
             bi = await asyncio.wait_for(conn.open_bi(), timeout=remaining())
         except asyncio.TimeoutError as e:
-            raise PairInviteError(
-                f"Timed out connecting to SLEAP ({timeout:.0f}s)"
-            ) from e
+            raise PairInviteError(_could_not_reach_message(timeout)) from e
+        except PairInviteError:
+            raise
         except Exception as e:
             raise PairInviteError(f"Could not connect to SLEAP: {e}") from e
 
@@ -227,19 +259,31 @@ async def claim_invite_over_iroh(
             await asyncio.wait_for(
                 write_frame(send, json.dumps(offer)), timeout=remaining()
             )
-            raw_reply = await asyncio.wait_for(
-                read_frame(recv, max_size=PRE_AUTH_MAX_FRAME_BYTES),
-                timeout=remaining(),
-            )
         except asyncio.TimeoutError as e:
-            raise PairInviteError(
-                f"Timed out waiting for SLEAP reply ({timeout:.0f}s)"
-            ) from e
+            raise PairInviteError(_could_not_reach_message(timeout)) from e
+        except PairInviteError:
+            raise
         except Exception as e:
             raise PairInviteError(f"Invite handshake I/O failed: {e}") from e
 
+        # Network phase done. From here on we wait for a human to click
+        # Approve in SLEAP, on a separate (longer) budget capped at expiry.
+        raw_reply = await _await_approval_reply(
+            recv,
+            invite=invite,
+            approval_timeout=approval_timeout,
+            progress=progress,
+            progress_interval=progress_interval,
+        )
+
         if raw_reply is None:
-            raise PairInviteError("SLEAP closed the pairing connection unexpectedly")
+            # sleap-app drops the stream when its own approval card times out
+            # (`INVITE_REPLY_TIMEOUT`) or the invite is cancelled.
+            raise PairInviteError(
+                "SLEAP closed the pairing connection without approving this worker "
+                "(the pairing card may have timed out or been closed). Run the "
+                "command again and click Approve on the pairing card in SLEAP."
+            )
 
         try:
             reply = json.loads(raw_reply)
@@ -320,6 +364,117 @@ async def claim_invite_over_iroh(
     finally:
         if own_endpoint and ep is not None:
             await ep.close()
+
+
+def _could_not_reach_message(timeout: float) -> str:
+    return (
+        f"Could not reach SLEAP within {timeout:.0f}s. Check that SLEAP is still "
+        "open on its pairing screen and that this machine has network access, "
+        "then run the command again."
+    )
+
+
+def _format_secs(secs: float) -> str:
+    secs = max(0, int(round(secs)))
+    if secs < 60:
+        return f"{secs}s"
+    mins, rem = divmod(secs, 60)
+    return f"{mins} min {rem}s" if rem else f"{mins} min"
+
+
+def _echo_progress(message: str) -> None:
+    """Default `on_progress`: one line on stdout; never breaks pairing."""
+    try:
+        import click
+
+        click.echo(message)
+    except Exception:
+        pass
+
+
+def _emit_progress(progress: ProgressCallback, message: str) -> None:
+    try:
+        progress(message)
+    except Exception:
+        pass
+
+
+async def _await_approval_reply(
+    recv: Any,
+    *,
+    invite: PairInvite,
+    approval_timeout: float,
+    progress: ProgressCallback,
+    progress_interval: float,
+) -> Optional[str]:
+    """Wait for SLEAP's reply to `invite.offer` while a human decides.
+
+    Bounded by `approval_timeout` and by `invite.expires_at`, whichever comes
+    first; reports progress so the terminal does not look hung.
+    """
+    until_expiry = invite.expires_at - time.time()
+    capped_by_expiry = until_expiry < approval_timeout
+    budget = min(approval_timeout, until_expiry)
+    if budget <= 0:
+        raise PairInviteError(_approval_expired_message())
+    deadline = time.monotonic() + budget
+
+    _emit_progress(
+        progress,
+        "Waiting for you to approve this worker in SLEAP "
+        f"(click Approve on the pairing card; up to {_format_secs(budget)})...",
+    )
+
+    read_task = asyncio.ensure_future(
+        read_frame(recv, max_size=PRE_AUTH_MAX_FRAME_BYTES)
+    )
+    try:
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                if capped_by_expiry:
+                    raise PairInviteError(_approval_expired_message())
+                raise PairInviteError(_approval_timeout_message(budget))
+            step = min(left, progress_interval) if progress_interval > 0 else left
+            done, _ = await asyncio.wait({read_task}, timeout=step)
+            if read_task in done:
+                try:
+                    return read_task.result()
+                except Exception as e:
+                    raise PairInviteError(f"Invite handshake I/O failed: {e}") from e
+            left = deadline - time.monotonic()
+            if left > 0:
+                _emit_progress(
+                    progress,
+                    "Still waiting for approval in SLEAP "
+                    f"({_format_secs(left)} left)...",
+                )
+    finally:
+        if not read_task.done():
+            # Don't await here: that would swallow an outer cancellation.
+            read_task.add_done_callback(_retrieve_result)
+            read_task.cancel()
+
+
+def _retrieve_result(task: "asyncio.Future[Any]") -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+def _approval_timeout_message(budget: float) -> str:
+    return (
+        f"Nobody approved this worker in SLEAP within {_format_secs(budget)}. "
+        "Run the command again and click Approve on the pairing card in SLEAP "
+        "when it appears."
+    )
+
+
+def _approval_expired_message() -> str:
+    return (
+        "The invite code expired before this worker was approved in SLEAP. "
+        "Copy a fresh command from SLEAP and run it again, then click Approve "
+        "on the pairing card."
+    )
 
 
 async def _send_error_and_finish(send: Any, reason: str) -> None:
