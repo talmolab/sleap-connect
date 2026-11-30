@@ -23,6 +23,7 @@ from typing import List, Tuple
 
 import pytest
 
+import sleap_connect.path_containment as path_containment
 from sleap_connect.jobs.spec import TrackJobSpec, TrainJobSpec
 from sleap_connect.protocol_v1.errors import ProtocolError
 from sleap_connect.protocol_v1.job_paths import JobPathPolicy
@@ -399,3 +400,76 @@ def test_case_twin_on_case_sensitive_fs_not_blocked(world, tmp_path):
     (home / ".SSH" / "notes.txt").write_text("not a secret")
     assert fm.read_file(str(home / ".SSH" / "notes.txt")).get("content_base64")
     assert policy.allows(str(home / ".SSH" / "notes.txt"))
+
+
+# ---------------------------------------------------------------------------
+# Identity unavailable: inode 0 (FAT, some SMB shares, Windows entries CPython
+# can't open) or an ancestor stat fails with something other than "not found"
+# ---------------------------------------------------------------------------
+
+
+def _patch_stat(monkeypatch, fake):
+    monkeypatch.setattr(path_containment, "_raw_stat", fake)
+
+
+def test_inode_zero_filesystem_variants_denied_siblings_allowed(world, monkeypatch):
+    real = path_containment._raw_stat
+
+    def zero_inode(p):
+        st = real(p)
+        return os.stat_result((st.st_mode, 0, 0, *tuple(st)[3:]))
+
+    _patch_stat(monkeypatch, zero_inode)
+    home, fm, policy = world["home"], world["fm"], world["policy"]
+    for path in _variants(home):
+        _assert_denied(world, path)
+    for rel, _ in SECRETS:
+        _assert_denied(world, home / rel)
+    # Legitimate folders, including look-alikes, are still allowed.
+    target = home / "Data" / "labels.slp"
+    assert fm.read_file(str(target)).get("content_base64")
+    assert policy.allows(str(target))
+    for name in (".ssh_backup", "ssh", ".config-old"):
+        assert policy.allows(str(home / name / "f.slp")), name
+        assert fm._is_path_allowed(home / name), name
+
+
+def test_inode_zero_allow_side_stays_strict(world, monkeypatch):
+    """Without identity, a shared folder admits only its exact spelling."""
+    home, tmp = world["home"], world["tmp"]
+    store = SharedFolders(tmp / "only-data.json")
+    store.add(home / "Data")
+    fm = SharedFolderFileManager(store, world["data_dir"])
+    real = path_containment._raw_stat
+
+    def zero_inode(p):
+        st = real(p)
+        return os.stat_result((st.st_mode, 0, 0, *tuple(st)[3:]))
+
+    _patch_stat(monkeypatch, zero_inode)
+    assert fm._is_path_allowed(home / "Data" / "labels.slp")
+    if os.name != "nt":  # pathlib equality is case-insensitive on Windows
+        assert not fm._is_path_allowed(home / "DATA" / "labels.slp")
+
+
+def test_unreadable_ancestor_does_not_open_a_hole(world, monkeypatch):
+    """If stat on the variant-spelled ancestor fails (e.g. EACCES), identity
+    can't place it, but the request must still be refused.
+    """
+    real = path_containment._raw_stat
+    home = world["home"]
+    variants = {".SSH", ".Config", "WORKER-DATA"}
+
+    def flaky(p):
+        if variants & set(Path(p).parts):
+            raise PermissionError(13, "Permission denied", str(p))
+        return real(p)
+
+    _patch_stat(monkeypatch, flaky)
+    for path in (
+        home / ".SSH" / "id_rsa",
+        home / ".Config" / "gcloud" / "credentials.db",
+        home / "WORKER-DATA" / "url_cache" / "c.slp",
+    ):
+        _assert_denied(world, path)
+    assert world["policy"].allows(str(home / "Data" / "labels.slp"))

@@ -31,6 +31,13 @@ identity and only the missing remainder is compared by name:
   NFC + casefold, trailing dots/spaces dropped, NTFS stream suffix dropped).
   On a case-sensitive filesystem this errs toward blocking: with no
   `~/.kube`, a job may not write `~/.KUBE/...` either.
+
+Identity can be unusable: an inode of 0 (FAT, some network shares, and on
+Windows any entry CPython can't open, which it stats from the parent's
+directory listing) or a stat that fails other than "not found" (an
+unreadable intermediate directory). Then the allow side admits only lexical
+containment, and the deny side compares the whole path by folded names, so
+an unknown identity never opens a hole in an exclusion.
 """
 
 import os
@@ -43,16 +50,36 @@ PathLike = Union[str, "os.PathLike[str]"]
 __all__ = ["excluded_by_any", "is_within", "same_path", "within_any"]
 
 
-def _stat(path: PathLike) -> Optional[os.stat_result]:
+def _raw_stat(path: PathLike) -> os.stat_result:
+    return os.stat(path)
+
+
+def _probe(path: PathLike) -> Tuple[Optional[os.stat_result], bool]:
+    """`(stat or None, whether the identity answer can be trusted)`.
+
+    Trusted: the entry exists with a real file id, or it plainly doesn't
+    exist (ENOENT/ENOTDIR). Not trusted: it exists but reports inode 0, or
+    stat failed some other way (permission denied, share offline, ...).
+    Python on Windows returns `st_ino == 0` even for local NTFS entries it
+    can't open (access denied / sharing violation: CPython then reads the
+    parent directory listing, which carries no file id).
+    """
     try:
-        return os.stat(path)
+        st = _raw_stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None, True
     except (OSError, ValueError):
-        return None
+        return None, False
+    return st, st.st_ino != 0
+
+
+def _stat(path: PathLike) -> Optional[os.stat_result]:
+    return _probe(path)[0]
 
 
 def _same(a: os.stat_result, b: os.stat_result) -> bool:
-    # Some filesystems (FAT, some network shares) report inode 0 for
-    # everything; identity is meaningless there, so never call them equal.
+    # Inode 0 (FAT/network shares, or Windows entries CPython couldn't open)
+    # carries no identity; never call two such entries the same.
     return a.st_ino != 0 and a.st_ino == b.st_ino and a.st_dev == b.st_dev
 
 
@@ -84,30 +111,43 @@ class _Target:
     def __init__(self, path: PathLike):
         self.path = _resolve(path)
         self._chain: Optional[List[Tuple[int, os.stat_result]]] = None
+        self._uncertain = False
 
     def chain(self) -> List[Tuple[int, os.stat_result]]:
         """`(depth, stat)` for the path and each existing ancestor, deepest first."""
         if self._chain is None:
             chain = []
             for ancestor in (self.path, *self.path.parents):
-                st = _stat(ancestor)
+                st, trusted = _probe(ancestor)
+                self._uncertain = self._uncertain or not trusted
                 if st is not None:
                     chain.append((len(ancestor.parts), st))
             self._chain = chain
         return self._chain
 
+    def uncertain(self) -> bool:
+        """Whether some ancestor's identity couldn't be established."""
+        self.chain()
+        return self._uncertain
 
-def _root_anchor(root: Path) -> Tuple[Optional[os.stat_result], Tuple[str, ...]]:
-    """Identity of `root`'s deepest existing ancestor (or itself) + the missing rest."""
+
+def _root_anchor(
+    root: Path,
+) -> Tuple[Optional[os.stat_result], Tuple[str, ...], bool]:
+    """`root`'s deepest existing ancestor (or itself), the missing rest, and
+    whether that answer can be trusted (see `_probe`).
+    """
     missing: List[str] = []
+    trusted_so_far = True
     cur = root
     while True:
-        st = _stat(cur)
+        st, trusted = _probe(cur)
+        trusted_so_far = trusted_so_far and trusted
         if st is not None:
-            return st, tuple(reversed(missing))
+            return st, tuple(reversed(missing)), trusted_so_far
         parent = cur.parent
         if parent == cur:
-            return None, tuple(reversed(missing))
+            return None, tuple(reversed(missing)), trusted_so_far
         missing.append(cur.name)
         cur = parent
 
@@ -128,15 +168,22 @@ def _contains(target: _Target, root: PathLike, fold: bool) -> bool:
     root_path = _root_path(root)
     if path == root_path or path.is_relative_to(root_path):
         return True
-    anchor, missing = _root_anchor(root_path)
-    if anchor is None:
-        # Nothing of the root exists, not even its drive: names are all we have.
-        return fold and _names_match(path.parts, root_path.parts, fold=True)
-    parts = path.parts
-    for depth, st in target.chain():
-        if _same(st, anchor) and _names_match(parts[depth:], missing, fold):
-            return True
-    return False
+    anchor, missing, root_trusted = _root_anchor(root_path)
+    if anchor is not None:
+        parts = path.parts
+        for depth, st in target.chain():
+            if _same(st, anchor) and _names_match(parts[depth:], missing, fold):
+                return True
+    if not fold:
+        return False  # allow side: no identity, no admission
+    if anchor is not None and root_trusted and not target.uncertain():
+        return False
+    # Deny side with identity unusable (inode 0, unreadable ancestor, nothing
+    # of the root exists): compare the whole path by folded names instead,
+    # against the root as given and as resolved. Errs toward blocking.
+    return _names_match(path.parts, root_path.parts, fold=True) or _names_match(
+        path.parts, _resolve(root_path).parts, fold=True
+    )
 
 
 def is_within(path: PathLike, root: PathLike) -> bool:
