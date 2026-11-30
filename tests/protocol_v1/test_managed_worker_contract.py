@@ -750,3 +750,81 @@ class TestGpuHoldWiring:
                 ready_file=tmp_path / "ready.json",
             )
         assert (captured["gpu_hold"] is not None) is is_managed
+
+
+# --- case-variant spellings ------------------------------------------------------
+
+
+def _case_insensitive(tmp_path: Path) -> bool:
+    probe = tmp_path / "CaseProbe"
+    probe.mkdir(exist_ok=True)
+    return (tmp_path / "caseprobe").exists()
+
+
+class TestCaseVariantSpellings:
+    """Path comparisons go through `path_containment` (file identity), so a
+    differently-cased spelling of the same folder is the same folder.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _needs_case_insensitive_fs(self, tmp_path):
+        if not _case_insensitive(tmp_path):
+            pytest.skip("filesystem is case-sensitive")
+
+    def test_status_dedupes_a_case_variant_shared_folder(self, tmp_path):
+        folder = tmp_path / "Project"
+        folder.mkdir()
+        variant = tmp_path / "PROJECT"
+        details = {"mode": "managed", "session_folders": [str(folder), str(variant)]}
+        assert v1_cli._active_shared_folders(tmp_path, details) == [str(folder)]
+
+    def test_a_case_variant_share_is_shared_once(self, tmp_path, foreground_serve):
+        folder = tmp_path / "Project"
+        folder.mkdir()
+        result = _serve(
+            tmp_path / "state",
+            *_MANAGED,
+            "--share",
+            str(folder),
+            "--share",
+            str(tmp_path / "PROJECT"),
+            "--ready-file",
+            str(tmp_path / "ready.json"),
+        )
+        assert result.exit_code == 0, result.output
+        shared = foreground_serve[0][1]["session_folders"]
+        assert len(shared) == 1
+
+    def test_a_case_variant_trust_store_dir_is_the_data_dir(
+        self, tmp_path, foreground_serve, monkeypatch
+    ):
+        recorded = {}
+        real_acquire = daemon.acquire_pidfile
+
+        def _acquire(data_dir, details=None, **kwargs):
+            recorded.update(details or {})
+            return real_acquire(data_dir, details, **kwargs)
+
+        monkeypatch.setattr(daemon, "acquire_pidfile", _acquire)
+        data_dir = tmp_path / "State"
+        data_dir.mkdir()
+        result = _serve(
+            data_dir,
+            *_MANAGED,
+            "--trust-store-dir",
+            str(tmp_path / "STATE"),
+            "--ready-file",
+            str(tmp_path / "ready.json"),
+        )
+        assert result.exit_code == 0, result.output
+        assert recorded["mode"] == "managed"
+        assert "trust_store_dir" not in recorded
+
+    def test_the_banner_skips_its_own_data_dir_in_any_case(self, tmp_path, capsys):
+        data_dir = tmp_path / "State"
+        daemon.acquire_pidfile(data_dir, {"background": True})
+        try:
+            v1_cli._print_running_banner(exclude_data_dir=tmp_path / "STATE")
+        finally:
+            daemon.release_pidfile(data_dir)
+        assert "Active worker" not in capsys.readouterr().err

@@ -42,6 +42,7 @@ from sleap_connect.config import load_policy
 from sleap_connect.jobs.process import is_alive, send_cancel_signal
 from sleap_connect.jobs.sleap_nn import SleapNNCheck, check_sleap_nn
 from sleap_connect.jobs.store import TERMINAL_STATES
+from sleap_connect.path_containment import same_path, within_any
 from sleap_connect.protocol_v1 import daemon, shell_hook
 from sleap_connect.protocol_v1 import managed as managed_mod
 from sleap_connect.protocol_v1.pairing import MAX_TICKET_TTL_SECS
@@ -310,7 +311,18 @@ def _short_fingerprint(node_id: Optional[str]) -> Optional[str]:
 
 
 def _is_default_data_dir(data_dir: Path) -> bool:
-    return data_dir.expanduser().resolve() == DEFAULT_DATA_DIR.expanduser().resolve()
+    return same_path(data_dir.expanduser(), DEFAULT_DATA_DIR.expanduser())
+
+
+def _dedupe_paths(paths: Sequence[str]) -> List[str]:
+    """`paths` without repeats of the same folder however it's spelled
+    (case, Unicode form, short names; see `path_containment`).
+    """
+    out: List[str] = []
+    for p in paths:
+        if not any(same_path(p, q) for q in out):
+            out.append(p)
+    return out
 
 
 def _format_access_line(
@@ -365,11 +377,11 @@ def _print_running_banner(
 ) -> List[Tuple[Path, daemon.ServeProcess]]:
     """Scan `daemon.list_running()` and print a loud banner if any worker is alive."""
     running = daemon.list_running(force_stale=force_stale)
-    excluded = exclude_data_dir.expanduser().resolve() if exclude_data_dir else None
+    excluded = exclude_data_dir.expanduser() if exclude_data_dir else None
     others = [
         (d, p)
         for d, p in running
-        if excluded is None or d.expanduser().resolve() != excluded
+        if excluded is None or not same_path(d.expanduser(), excluded)
     ]
     if not others:
         return running
@@ -672,13 +684,12 @@ def _ask_about_running_worker(
 def _print_unshared_folders(data_dir: Path, folders: Sequence[Path]) -> None:
     """On reuse, name the folders asked for here that the running worker doesn't share."""
     details = daemon.read_details(data_dir)
-    session_roots = [Path(p).resolve() for p in details.get("session_folders") or []]
+    session_roots = [Path(p) for p in details.get("session_folders") or []]
     saved = open_shared_folders(data_dir)
     prefix = _cli_prefix()
-    for folder in dict.fromkeys(f.resolve() for f in folders):
-        if saved.find(folder) is not None or any(
-            folder == root or root in folder.parents for root in session_roots
-        ):
+    for raw in _dedupe_paths([str(f.resolve()) for f in folders]):
+        folder = Path(raw)
+        if saved.find(folder) is not None or within_any(folder, session_roots):
             continue
         click.echo(
             click.style(
@@ -1157,21 +1168,21 @@ def serve(
 
     # Build session-only SharedFolder objects (only persist if `--save-folders`).
     shared_store = _NoSavedFolders() if managed else open_shared_folders(data_dir_path)
-    persisted_paths = {Path(f.path).resolve() for f in shared_store.list()}
+    persisted_paths = [Path(f.path) for f in shared_store.list()]
     taken_labels = [f.label for f in shared_store.list()]
     session_folder_objs: List[SharedFolder] = []
-    seen_session_paths = set()
+    seen_session_paths: List[Path] = []
     for spath, slabel in session_specs:
-        if spath in seen_session_paths:
+        if any(same_path(spath, seen) for seen in seen_session_paths):
             continue
-        seen_session_paths.add(spath)
+        seen_session_paths.append(spath)
         if not is_daemon_child:
             _warn_broad_folder(spath)
         if save_folders:
             added = shared_store.add(spath, slabel)
-            persisted_paths.add(spath)
+            persisted_paths.append(spath)
             taken_labels.append(added.label)
-        elif spath not in persisted_paths:
+        elif not any(same_path(spath, p) for p in persisted_paths):
             sf = make_session_folder(spath, slabel, taken_labels)
             taken_labels.append(sf.label)
             session_folder_objs.append(sf)
@@ -1272,7 +1283,7 @@ def serve(
         "ephemeral": ephemeral,
         "session_folders": [f.path for f in session_folder_objs],
     }
-    if trust_store_dir_path.resolve() != data_dir_path.resolve():
+    if not same_path(trust_store_dir_path, data_dir_path):
         pid_details["trust_store_dir"] = str(trust_store_dir_path.resolve())
     if managed:
         pid_details["gpu_lock_path"] = str(managed_mod.gpu_lock_path(data_dir_path))
@@ -1729,21 +1740,16 @@ def _print_sharing_rows(
     label_width: int = 12,
 ) -> None:
     """Print the unified `Sharing:` block aligned to `label_width`."""
-    saved_set = {str(Path(p).resolve()) for p in saved_paths}
     entries: List[str] = []
-    seen = set()
-    for p in session_paths:
-        rp = str(Path(p).resolve())
-        if rp in seen:
-            continue
-        seen.add(rp)
-        suffix = "" if rp in saved_set else " (this session only)"
-        entries.append(f"{p}{suffix}")
+    seen: List[str] = []
+    for p in _dedupe_paths([str(p) for p in session_paths]):
+        seen.append(p)
+        saved = any(same_path(p, q) for q in saved_paths)
+        entries.append(f"{p}{'' if saved else ' (this session only)'}")
     for p in saved_paths:
-        rp = str(Path(p).resolve())
-        if rp in seen:
+        if any(same_path(p, q) for q in seen):
             continue
-        seen.add(rp)
+        seen.append(str(p))
         entries.append(str(p))
 
     indent = "  " + " " * (label_width + 1)
@@ -1872,7 +1878,7 @@ def _daemonize(
 
 
 def _data_dir_arg(data_dir: Path) -> str:
-    if data_dir.expanduser().resolve() == DEFAULT_DATA_DIR.expanduser().resolve():
+    if _is_default_data_dir(data_dir):
         return ""
     return f" --data-dir {_quote_arg(str(data_dir))}"
 
@@ -1984,7 +1990,7 @@ def stop_cmd(
     if stop_all:
         found = daemon.list_running(force_stale=force_stale)
         default = DEFAULT_DATA_DIR.expanduser()
-        if not any(d.expanduser().resolve() == default.resolve() for d, _ in found):
+        if not any(same_path(d.expanduser(), default) for d, _ in found):
             if (r := daemon.read_running(default, force_stale=force_stale)) is not None:
                 found.append((default, r))
         if as_json:
@@ -2266,8 +2272,7 @@ async def _serve_async(
 
     extra_excluded = (
         (trust_store_dir,)
-        if trust_store_dir is not None
-        and trust_store_dir.resolve() != data_dir.resolve()
+        if trust_store_dir is not None and not same_path(trust_store_dir, data_dir)
         else ()
     )
     shared_store = _NoSavedFolders() if managed else open_shared_folders(data_dir)
@@ -2972,14 +2977,7 @@ def _active_shared_folders(data_dir: Path, details: dict) -> List[str]:
         else [f.path for f in open_shared_folders(data_dir).list()]
     )
     session = [p for p in (details.get("session_folders") or []) if isinstance(p, str)]
-    seen = set()
-    out: List[str] = []
-    for p in (*saved, *session):
-        rp = str(Path(p).resolve())
-        if rp not in seen:
-            seen.add(rp)
-            out.append(p)
-    return out
+    return _dedupe_paths([*saved, *session])
 
 
 def _worker_gpu_hold(details: dict) -> bool:
@@ -3182,7 +3180,7 @@ def status(data_dir: Optional[str], force_stale: bool, as_json: bool):
     else:
         found = daemon.list_running(force_stale=force_stale)
         default = DEFAULT_DATA_DIR.expanduser()
-        if not any(d.expanduser().resolve() == default.resolve() for d, _ in found):
+        if not any(same_path(d.expanduser(), default) for d, _ in found):
             if (r := daemon.read_running(default, force_stale=force_stale)) is not None:
                 found.append((default, r))
 
