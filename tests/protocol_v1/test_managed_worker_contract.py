@@ -12,6 +12,7 @@
 import asyncio
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -193,7 +194,9 @@ class TestParentPid:
     def test_needs_managed(self, tmp_path):
         result = _serve(tmp_path, "--parent-pid", str(os.getpid()))
         assert result.exit_code == 2
-        assert "--parent-pid needs --managed" in result.output
+        # Not --managed, so rich-click's (possibly coloured) box: strip it.
+        plain = " ".join(re.sub(r"\x1b\[[0-9;]*m", "", result.output).split())
+        assert "--parent-pid needs --managed" in plain
 
     def test_passed_through_to_the_worker(self, tmp_path, foreground_serve):
         result = _serve(
