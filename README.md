@@ -86,8 +86,8 @@ with `SLEAP_CONNECT_DISABLE_RELAY=1` or `disable_relay = true` in `/etc/sleap-co
 
 | Command | What it does |
 |---|---|
-| `sleap-connect serve [FOLDERS]...` | Start the worker, sharing FOLDERS (default: the current folder) for this session. `--share PATH[:LABEL]` adds more, `--save-folders` keeps them shared. If a worker is already running, prints its status; `--reuse` / `--replace` reuse or restart it. |
-| `sleap-connect stop` | Stop the worker. Running GPU jobs keep going unless you pass `--cancel-jobs`. `--all` stops every worker on this machine. |
+| `sleap-connect serve [FOLDERS]...` | Start the worker, sharing FOLDERS (default: the current folder) for this session. `--share PATH[:LABEL]` adds more, `--save-folders` keeps them shared. If a worker is already running on the data folder, it asks: `[r] Reuse / [f] Stop & run foreground / [s] Stop & exit`. Without a terminal, pass `--reuse` or `--replace`, or it exits with status 3 (`--pair` always reuses). |
+| `sleap-connect stop` | Stop the worker; exits 1 if none was running. Running GPU jobs keep going unless you pass `--cancel-jobs`. `--all` stops every worker on this machine, skipping ones registered from another host. |
 | `sleap-connect status` | Show whether the worker is running and what it's doing. |
 | `sleap-connect pair` | Print a new one-time `sleap1...` pairing code (valid 5 minutes, `--ttl`). Warns if no worker is running to answer it. |
 | `sleap-connect clients` | List paired devices. `clients remove NAME` unpairs one (by name or ID prefix); `--all` unpairs every device and cancels unused codes. |
