@@ -519,9 +519,7 @@ def _try_graceful_rpc_shutdown(data_dir: Path, *, cancel_jobs: bool) -> bool:
         return False
 
 
-def _wait_for_exit(
-    proc: psutil.Process, running: ServeProcess, timeout: float
-) -> bool:
+def _wait_for_exit(proc: psutil.Process, running: ServeProcess, timeout: float) -> bool:
     """Wait up to `timeout` seconds for `proc` to exit (treating zombies as exited).
 
     When a foreground/managed worker is spawned as a child of a supervisor (e.g.

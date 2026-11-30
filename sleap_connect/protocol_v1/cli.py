@@ -340,9 +340,7 @@ def _print_running_banner(
         idle_secs = details.get("idle_timeout_secs")
         rhost = details.get("relay_host")
         scope_label = _format_scope_short(scope, rhost)
-        policy_label = _format_policy_short(
-            policy, idle_secs, mode=details.get("mode")
-        )
+        policy_label = _format_policy_short(policy, idle_secs, mode=details.get("mode"))
         host_tag = f" on {p.hostname}" if daemon.is_different_host(p) else ""
         up = _duration(time.time() - p.started_at)
         has_store = devices_path(d).exists() or trust_store_path(d).exists()
@@ -926,7 +924,9 @@ def serve(
                     _print_worker_status(data_dir_path, running, show_footer=False)
                     click.echo("")
                     click.echo(f"  Stop it:                  {prefix} stop{arg}")
-                    click.echo(f"  Restart with new flags:   {prefix} serve --replace{arg}")
+                    click.echo(
+                        f"  Restart with new flags:   {prefix} serve --replace{arg}"
+                    )
                     click.echo(f"  Get a pairing code:       {prefix} pair{arg}")
                     return
 
@@ -1879,9 +1879,7 @@ async def _serve_async(
     # warning prints BEFORE `Listening. Press Ctrl-C to stop.` (skipped before
     # ready-file in `--managed` mode so Desktop startup is never blocked on torch).
     sleap_nn_wait = (
-        _start_sleap_nn_check()
-        if (is_foreground and not managed)
-        else (lambda: None)
+        _start_sleap_nn_check() if (is_foreground and not managed) else (lambda: None)
     )
 
     def _on_sigterm() -> None:
@@ -2044,7 +2042,9 @@ async def _serve_async(
                 f"{_format_policy_line(worker.lifecycle.shutdown_policy, worker.lifecycle.idle_timeout_secs, max_life_secs)}"
             )
             if not _is_default_data_dir(data_dir):
-                click.echo(f"  {'Data dir:':<{lw}} {shell_hook.display(worker.data_dir)}")
+                click.echo(
+                    f"  {'Data dir:':<{lw}} {shell_hook.display(worker.data_dir)}"
+                )
 
             saved_paths = [f.path for f in shared_store.list()]
             session_paths = [f.path for f in session_folders]
@@ -2595,9 +2595,7 @@ async def _job_counts(store_path: Path) -> dict:
 def _active_shared_folders(data_dir: Path, details: dict) -> List[str]:
     """Return deduplicated active shared folder paths (persisted + session)."""
     saved = [f.path for f in open_shared_folders(data_dir).list()]
-    session = [
-        p for p in (details.get("session_folders") or []) if isinstance(p, str)
-    ]
+    session = [p for p in (details.get("session_folders") or []) if isinstance(p, str)]
     seen = set()
     out: List[str] = []
     for p in (*saved, *session):

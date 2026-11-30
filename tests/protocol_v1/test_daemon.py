@@ -965,8 +965,13 @@ class TestManagedWorker:
             assert _wait_for(ready.exists), "managed serve never wrote ready file"
             ready_info = json.loads(ready.read_text(encoding="utf-8"))
             expected_node_id = WorkerIdentity(identity_path(data_dir)).node_id
+            # The worker reports its own Python pid. On Windows a venv's
+            # python.exe is a launcher, so that isn't `proc.pid` there.
+            worker_pid = daemon.read_running(data_dir).pid
+            if sys.platform != "win32":
+                assert worker_pid == proc.pid
             assert ready_info == {
-                "pid": proc.pid,
+                "pid": worker_pid,
                 "node_id": expected_node_id,
                 "worker_name": "Desktop Mac",
                 "address": f"ws://127.0.0.1:{port}",
@@ -991,7 +996,7 @@ class TestManagedWorker:
             assert len(workers) == 1
             w = workers[0]
             assert w["data_dir"] == str(data_dir.resolve())
-            assert w["pid"] == proc.pid
+            assert w["pid"] == worker_pid
             assert w["mode"] == "managed"
             assert w["background"] is False
             assert w["worker_name"] == "Desktop Mac"
@@ -1109,7 +1114,7 @@ class TestManagedWorker:
                 "stopped": [
                     {
                         "data_dir": str(data_dir.resolve()),
-                        "pid": proc.pid,
+                        "pid": worker_pid,
                         "surviving_jobs": [],
                     }
                 ]
