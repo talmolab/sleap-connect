@@ -23,6 +23,7 @@ from typing import Any, Iterable, List, Optional, Sequence, Tuple, Union
 import yaml
 
 from sleap_connect.jobs.spec import TrackJobSpec, TrainJobSpec
+from sleap_connect.path_containment import excluded_by_any, within_any
 from sleap_connect.protocol_v1.errors import (
     JOB_PATH_NOT_SHARED,
     JOB_SPEC_INVALID,
@@ -38,10 +39,6 @@ _INTERPOLATION_RE = re.compile(r"\$\{")
 
 def _resolve(path: Union[str, Path]) -> Path:
     return Path(os.path.expanduser(str(path))).resolve()
-
-
-def _inside(path: Path, roots: Sequence[Path]) -> bool:
-    return any(path == root or path.is_relative_to(root) for root in roots)
 
 
 def _unquote(name: str) -> str:
@@ -284,12 +281,15 @@ class JobPathPolicy:
         # Check explicit extra exclusions (e.g. url_cache, trust_store_dir)
         # BEFORE the runs_dir allow check so nothing under url_cache or
         # trust_store_dir is ever allowed.
-        in_extra_excluded = _inside(resolved, list(self._extra_excluded_dirs))
-        if not in_extra_excluded and _inside(resolved, [self._runs_dir]):
+        # Containment is by file identity, so a case-/normalisation-variant
+        # spelling of an excluded dir is still that dir (path_containment).
+        in_extra_excluded = excluded_by_any(resolved, self._extra_excluded_dirs)
+        if not in_extra_excluded and within_any(resolved, [self._runs_dir]):
             return
 
-        in_excluded = _inside(resolved, self._excluded_dirs())
-        if _inside(resolved, roots) and not in_excluded:
+        if within_any(resolved, roots) and not excluded_by_any(
+            resolved, self._excluded_dirs()
+        ):
             return
 
         shared = [str(r) for r in roots if r != self._runs_dir]

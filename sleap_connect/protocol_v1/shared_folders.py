@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import List, Optional, Sequence, Tuple, Union
 
 from sleap_connect.config import MountConfig
+from sleap_connect.path_containment import excluded_by_any, is_within, same_path
 from sleap_connect.protocol_v1.security import (
     atomic_write_secret,
     sensitive_excluded_paths,
@@ -61,15 +62,7 @@ def parse_mount(raw: str) -> Tuple[str, Optional[str]]:
 def is_broad(path: Path) -> bool:
     """Whether sharing `path` would share the whole home folder or more."""
     home = Path.home().resolve()
-    return path == Path(path.anchor) or path == home or home.is_relative_to(path)
-
-
-def _within(path: Path, folder: Path) -> bool:
-    try:
-        path.relative_to(folder)
-        return True
-    except ValueError:
-        return False
+    return path == Path(path.anchor) or is_within(home, path)
 
 
 class SharedFolders:
@@ -101,7 +94,7 @@ class SharedFolders:
     def find(self, path: Path) -> Optional[SharedFolder]:
         """The shared folder containing `path` (resolved), if any."""
         for folder in self.list():
-            if _within(path, Path(folder.path)):
+            if is_within(path, folder.path):
                 return folder
         return None
 
@@ -109,7 +102,7 @@ class SharedFolders:
         """Persist `path` (already resolved). Re-adding keeps it as is."""
         folders = self.list()
         for folder in folders:
-            if Path(folder.path) == path:
+            if same_path(folder.path, path):
                 return folder
         taken = {f.label for f in folders}
         base = label or path.name or str(path)
@@ -128,7 +121,7 @@ class SharedFolders:
         match = next((f for f in folders if f.label == target), None)
         if match is None:
             path = resolve_folder(target, base)
-            match = next((f for f in folders if Path(f.path) == path), None)
+            match = next((f for f in folders if same_path(f.path, path)), None)
         if match is not None:
             self._write([f for f in folders if f is not match])
         return match
@@ -190,7 +183,7 @@ class SharedFolderFileManager(FileManager):
         ]
 
     def _is_excluded(self, resolved: Path) -> bool:
-        return any(_within(resolved, d) for d in self._excluded_dirs())
+        return excluded_by_any(resolved, self._excluded_dirs())
 
     def all_shared_folders(self) -> List[SharedFolder]:
         """Persisted shared folders plus session-only folders (deduplicated by path)."""
@@ -226,7 +219,7 @@ class SharedFolderFileManager(FileManager):
         if self._serve_folder is None:
             return None
         for folder in self.all_shared_folders():
-            if _within(self._serve_folder, Path(folder.path).resolve()):
+            if is_within(self._serve_folder, folder.path):
                 return str(self._serve_folder)
         return None
 
