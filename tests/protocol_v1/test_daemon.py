@@ -413,17 +413,18 @@ class TestDaemonize:
         assert "objc[" not in started.stderr
         first_pid = daemon.read_running(tmp_path).pid
         try:
-            # Bare re-invocation exits 0 cleanly without blocking or spawning a second worker.
+            # Without a TTY, a bare re-invocation shows the running worker, asks
+            # for --reuse / --replace, and exits 3 without touching it.
             second = _run_cli(*_serve_args(tmp_path, _free_port()), "--daemonize")
-            assert second.returncode == 0, second.stdout + second.stderr
+            assert second.returncode == 3, second.stdout + second.stderr
             assert f"pid {first_pid}" in second.stdout
-            assert "serve --replace" in second.stdout
+            assert "--reuse" in second.stderr and "--replace" in second.stderr
             assert daemon.read_running(tmp_path).pid == first_pid
 
             foreground = _run_cli(
                 *_serve_args(tmp_path, _free_port(), background=False), "--foreground"
             )
-            assert foreground.returncode == 0, foreground.stdout + foreground.stderr
+            assert foreground.returncode == 3, foreground.stdout + foreground.stderr
             assert f"pid {first_pid}" in foreground.stdout
             assert daemon.read_running(tmp_path).pid == first_pid
 
@@ -588,7 +589,7 @@ class TestDaemonize:
 
     def test_stop_with_nothing_running(self, tmp_path):
         result = _run_cli("stop", "--data-dir", str(tmp_path))
-        assert result.returncode == 0
+        assert result.returncode == 1
         assert "No worker is running" in result.stdout
 
 
@@ -742,8 +743,8 @@ class TestNewUxFeatures:
             assert open_shared_folders(data_dir).list() == []
             assert str(folder_a.resolve()) in first.stdout
 
-            # Bare re-invocation prints active-worker status + copyable next steps
-            # cleanly (exit 0, unattended-compatible) without mutating shared_folders.json.
+            # Without a TTY, a bare re-invocation prints the worker's status and
+            # refuses (exit 3) without mutating shared_folders.json.
             reinvoked = _run_cli(
                 "serve",
                 "--background",
@@ -752,11 +753,10 @@ class TestNewUxFeatures:
                 "--no-metrics",
                 cwd=folder_b,
             )
-            assert reinvoked.returncode == 0, reinvoked.stdout + reinvoked.stderr
+            assert reinvoked.returncode == 3, reinvoked.stdout + reinvoked.stderr
             assert "running in the background" in reinvoked.stdout
-            assert "Stop it:" in reinvoked.stdout
-            assert "serve --replace" in reinvoked.stdout
-            assert "Get a pairing code:" in reinvoked.stdout
+            assert "--reuse" in reinvoked.stderr
+            assert "--replace" in reinvoked.stderr
             assert open_shared_folders(data_dir).list() == []
 
             # Explicit --reuse prints a fresh pairing code and NEVER silently appends CWD.
@@ -772,6 +772,9 @@ class TestNewUxFeatures:
             assert reused.returncode == 0, reused.stdout + reused.stderr
             assert "running in the background" in reused.stdout
             assert "sleap1" in reused.stdout
+            # ...but says that folder_b is not shared, and how to share it.
+            assert f"{folder_b.resolve()} is NOT shared" in _plain(reused.stdout)
+            assert "add-folder" in reused.stdout
             assert open_shared_folders(data_dir).list() == []
         finally:
             _run_cli("stop", "--data-dir", str(data_dir))

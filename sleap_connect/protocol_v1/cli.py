@@ -517,6 +517,89 @@ def _cancel_running_jobs_sync(data_dir: Path, job_ids: Sequence[str]) -> int:
         return 0
 
 
+# `serve` exit status when a worker already holds --data-dir and nothing was done.
+EXIT_ALREADY_RUNNING = 3
+
+
+def _ask_about_running_worker(
+    data_dir: Path,
+    running: daemon.ServeProcess,
+    is_background: bool,
+    force_stale: bool,
+) -> str:
+    """Show the worker running on `data_dir`, then ask what to do about it.
+
+    Returns "reuse" or "replace". For [s] it stops the worker and exits 0.
+    Without a TTY, or when the user backs out (Enter, EOF, Ctrl-C), it changes
+    nothing and exits `EXIT_ALREADY_RUNNING`.
+    """
+    _print_worker_status(data_dir, running, show_footer=False)
+    click.echo("")
+    if not _can_ask():
+        click.echo(
+            f"A worker is already running on this data dir (pid {running.pid}). "
+            "Pass --reuse to use it or --replace to restart it.",
+            err=True,
+        )
+        raise SystemExit(EXIT_ALREADY_RUNNING)
+
+    click.echo("A worker is already running on this data dir.")
+    live = _active_running_jobs_sync(data_dir)
+    if live:
+        n = len(live)
+        click.echo(
+            click.style(
+                f"It has {n} running job{'s' if n != 1 else ''} ({', '.join(live)}). "
+                "[f] and [s] stop the worker, not the jobs: they keep running "
+                "detached, and the next worker on this data dir picks them up.",
+                fg="yellow",
+            )
+        )
+    mode = "background" if is_background else "foreground"
+    choices = {"r": "reuse", "f": "replace"}
+    while True:
+        try:
+            answer = click.prompt(
+                f"[r] Reuse / [f] Stop & run {mode} / [s] Stop & exit",
+                default="",
+                show_default=False,
+            )
+        except click.Abort:
+            click.echo("", err=True)
+            answer = ""
+        answer = answer.strip().lower()
+        if answer == "s":
+            _stop_one(data_dir, cancel_jobs=False, force_stale=force_stale)
+            raise SystemExit(0)
+        if answer in choices:
+            return choices[answer]
+        if not answer:
+            click.echo("Nothing changed.", err=True)
+            raise SystemExit(EXIT_ALREADY_RUNNING)
+        click.echo("Type r, f or s (or press Enter to leave it running).", err=True)
+
+
+def _print_unshared_folders(data_dir: Path, folders: Sequence[Path]) -> None:
+    """On reuse, name the folders asked for here that the running worker doesn't share."""
+    details = daemon.read_details(data_dir)
+    session_roots = [Path(p).resolve() for p in details.get("session_folders") or []]
+    saved = open_shared_folders(data_dir)
+    prefix = _cli_prefix()
+    for folder in dict.fromkeys(f.resolve() for f in folders):
+        if saved.find(folder) is not None or any(
+            folder == root or root in folder.parents for root in session_roots
+        ):
+            continue
+        click.echo(
+            click.style(
+                f"{_glyph('⚠', '!')} {folder} is NOT shared with this worker. "
+                f"Share it: {prefix} add-folder {_quote_arg(str(folder))}"
+                f"{_data_dir_arg(data_dir)}",
+                fg="yellow",
+            )
+        )
+
+
 @click.command(name="serve")
 @click.argument("folders", nargs=-1)
 @click.option(
@@ -663,12 +746,12 @@ def _cancel_running_jobs_sync(data_dir: Path, job_ids: Sequence[str]) -> int:
 @click.option(
     "--reuse",
     is_flag=True,
-    help="If a worker is already running on --data-dir, reuse it non-interactively.",
+    help="If a worker is already running on --data-dir, reuse it without asking.",
 )
 @click.option(
     "--replace",
     is_flag=True,
-    help="If a worker is already running on --data-dir, stop it and start a new one.",
+    help="If a worker is already running on --data-dir, stop it and start a new one without asking.",
 )
 @click.option(
     "--force-stale",
@@ -729,6 +812,12 @@ def serve(
     or `--remote` for iroh direct + `relay.sleap.ai`. Pass `--background` (`-d`)
     to detach (defaults to `--until-jobs-done` auto-stop).
 
+    If a worker is already running on `--data-dir`, `serve` shows it and asks:
+    [r] reuse it, [f] stop it and start this one, or [s] stop it and exit.
+    Without a terminal to ask in, pass `--reuse` or `--replace`; otherwise
+    `serve` changes nothing and exits with status 3 (as it does if you back
+    out of the question). `--pair` always reuses a running worker.
+
     Examples:
         cd /data/project && sleap-connect serve
         sleap-connect serve --remote /data/project --pair sleap2...
@@ -742,7 +831,8 @@ def serve(
     base_data_dir = Path(data_dir).expanduser()
 
     if stop:
-        _stop_one(base_data_dir, cancel_jobs=False, force_stale=force_stale)
+        if not _stop_one(base_data_dir, cancel_jobs=False, force_stale=force_stale):
+            raise SystemExit(1)
         return
 
     if reuse and replace:
@@ -838,7 +928,8 @@ def serve(
             else base_data_dir
         )
 
-    # Handle already-running worker on the same `--data-dir` cleanly (no stdin prompt).
+    # Already-running worker on the same `--data-dir`: `--pair` / `--reuse` reuse
+    # it, `--replace` restarts it, otherwise ask (exit 3 without a TTY).
     if not ephemeral and ready_file is None:
         running = daemon.read_running(data_dir_path, force_stale=force_stale)
         if running is not None:
@@ -849,15 +940,27 @@ def serve(
                     )
                 )
 
+            asked = not (replace or reuse or invite_obj is not None)
+            if asked:  # Prompts; exits after [s], or with 3 if it can't ask.
+                choice = _ask_about_running_worker(
+                    data_dir_path, running, is_background, force_stale
+                )
+                replace, reuse = choice == "replace", choice == "reuse"
+
             if replace:
                 _stop_one(data_dir_path, cancel_jobs=False, force_stale=force_stale)
             elif invite_obj is not None or reuse:
-                _print_worker_status(data_dir_path, running, show_footer=False)
+                if not asked:
+                    _print_worker_status(data_dir_path, running, show_footer=False)
                 # Never silently append CWD to shared_folders.json on daemon reuse!
                 if save_folders:
                     shared = open_shared_folders(data_dir_path)
                     for spath, slabel in session_specs:
                         shared.add(spath, slabel)
+                else:
+                    _print_unshared_folders(
+                        data_dir_path, [spath for spath, _ in session_specs]
+                    )
                 if invite_obj is not None:
                     if invite_obj.has_local_ws:
                         from sleap_connect.protocol_v1.pairing import PendingPairings
@@ -881,15 +984,6 @@ def serve(
                 else:
                     click.echo("")
                     _print_startup_pair_code(data_dir_path)
-                return
-            else:
-                prefix = _cli_prefix()
-                arg = _data_dir_arg(data_dir_path)
-                _print_worker_status(data_dir_path, running, show_footer=False)
-                click.echo("")
-                click.echo(f"  Stop it:                  {prefix} stop{arg}")
-                click.echo(f"  Restart with new flags:   {prefix} serve --replace{arg}")
-                click.echo(f"  Get a pairing code:       {prefix} pair{arg}")
                 return
 
     shutdown_policy, idle_timeout_secs, max_lifetime_secs = _resolve_shutdown_policy(
@@ -1062,7 +1156,7 @@ def serve(
                 click.style(
                     f"Stopped worker (no remote access). {len(live_jobs)} job{plural} "
                     f"still running on GPU: {ids}. Cancel with "
-                    f"'{prefix} jobs stop {live_jobs[0]}{arg}' or reattach with "
+                    f"'{prefix} jobs cancel {live_jobs[0]}{arg}' or reattach with "
                     f"'{prefix} serve{arg}'.",
                     fg="yellow",
                     bold=True,
@@ -1617,7 +1711,10 @@ def stop_cmd(
 
     By default running GPU jobs stay detached and finish writing checkpoints;
     pass `--cancel-jobs` to terminate them too. Pass `--all` to stop every
-    worker running on this machine.
+    worker running on this machine (workers another host registered on a
+    shared home are skipped).
+
+    Exits 1 if no worker was running, or if `--all` couldn't stop one.
     """
     if stop_all:
         found = daemon.list_running(force_stale=force_stale)
@@ -1628,13 +1725,29 @@ def stop_cmd(
         if not found:
             click.echo("No running workers found.")
             return
-        for path, _proc in found:
-            _stop_one(path, cancel_jobs=cancel_jobs, force_stale=force_stale)
+        failed = 0
+        for path, proc in found:
+            if daemon.is_different_host(proc):
+                click.echo(
+                    f"Skipped the worker for {path}: it runs on host "
+                    f"{proc.hostname!r} (pid {proc.pid}). Stop it there."
+                )
+                continue
+            try:
+                _stop_one(path, cancel_jobs=cancel_jobs, force_stale=force_stale)
+            except click.ClickException as e:
+                click.echo(
+                    f"Couldn't stop the worker for {path}: {e.message}", err=True
+                )
+                failed += 1
+        if failed:
+            raise SystemExit(1)
         return
 
     target = _data_dir(data_dir)
     _print_running_banner(exclude_data_dir=target, force_stale=force_stale)
-    _stop_one(target, cancel_jobs=cancel_jobs, force_stale=force_stale)
+    if not _stop_one(target, cancel_jobs=cancel_jobs, force_stale=force_stale):
+        raise SystemExit(1)
 
 
 async def _lifecycle_watchdog(

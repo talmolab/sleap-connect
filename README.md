@@ -39,7 +39,7 @@ The full guide (connection routes, the Connect window, troubleshooting) is in th
 
 | Command | What it does |
 |---|---|
-| `sleap-connect serve [FOLDER]` | Start (or reuse) the worker, automatically sharing FOLDER (default: the current folder). Pass `--pair sleap2...` (or `$SLEAP_CONNECT_PAIR`) for automatic pairing, `--ephemeral` / `--worker-name` for multi-node SLURM jobs, `--stop` to stop it, `--foreground` / `--background` to control detachment, `--local-only` for SSH-tunneled / loopback-only access. |
+| `sleap-connect serve [FOLDER]` | Start the worker, automatically sharing FOLDER (default: the current folder). If one is already running on the data dir, it asks whether to reuse it, restart it or stop it; without a terminal, pass `--reuse` or `--replace` (otherwise it exits 3). Pass `--pair sleap2...` (or `$SLEAP_CONNECT_PAIR`) for automatic pairing, `--ephemeral` / `--worker-name` for multi-node SLURM jobs, `--stop` to stop it, `--foreground` / `--background` to control detachment, `--local-only` for SSH-tunneled / loopback-only access. |
 | `sleap-connect status` | Show whether the worker is running: PID, uptime, address, shared folders, paired devices, jobs. |
 | `sleap-connect pair` | Print a new one-time `sleap1...` pairing code. Warns if the code can't connect, e.g. no worker is running. |
 | `sleap-connect folders` | List the folders shared with paired devices. |
