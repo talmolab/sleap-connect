@@ -266,11 +266,11 @@ class TestStatusCommand:
     def test_json_when_not_running_exits_0_with_empty_workers(self, tmp_path):
         by_dir = self._run("--data-dir", str(tmp_path), "--json")
         assert by_dir.exit_code == 0, by_dir.output
-        assert json.loads(by_dir.output) == {"workers": []}
+        assert json.loads(by_dir.output) == {"managed_api": 1, "workers": []}
 
         global_res = self._run("--json")
         assert global_res.exit_code == 0, global_res.output
-        assert json.loads(global_res.output) == {"workers": []}
+        assert json.loads(global_res.output) == {"managed_api": 1, "workers": []}
 
     def test_json_emits_full_contract_schema_and_suppresses_banner(self, tmp_path):
         import asyncio
@@ -350,9 +350,11 @@ class TestStatusCommand:
             "blob_port",
             "shutdown_policy",
             "shared_folders",
+            "gpu_hold",
             "paired_devices",
             "jobs",
         }
+        assert w["gpu_hold"] is False
         assert w["data_dir"] == str(data_dir.resolve())
         assert w["pid"] == os.getpid()
         assert w["hostname"] == socket.gethostname()
@@ -368,9 +370,11 @@ class TestStatusCommand:
         assert w["port"] == 9631
         assert w["blob_port"] == 9632
         assert w["shutdown_policy"] == "manual"
+        # A managed worker shares only what it was started with (its session
+        # folders), never shared_folders.json.
         assert w["shared_folders"] == [
-            str(persisted.resolve()),
             str(session_dir.resolve()),
+            str(persisted.resolve()),
         ]
         assert len(w["paired_devices"]) == 1
         dev = w["paired_devices"][0]

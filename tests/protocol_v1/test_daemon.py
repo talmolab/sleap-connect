@@ -984,6 +984,7 @@ class TestManagedWorker:
                 "relay_host": None,
                 "mode": "managed",
                 "shared_folders": [],
+                "gpu_lock_path": str((data_dir / "gpu_hold.json").resolve()),
             }
 
             details = daemon.read_details(data_dir)
@@ -1166,7 +1167,8 @@ class TestManagedWorker:
                 "--share",
                 str(folder_a),
                 "--share",
-                f"{folder_b}:LabData",
+                # --managed takes --share values as literal paths (no :LABEL).
+                str(folder_b),
                 "--no-metrics",
                 "--ready-file",
                 str(ready),

@@ -212,6 +212,7 @@ async def start_worker_server(
     allowed_labels_domains: Optional[Sequence[str]] = None,
     lifecycle: Optional[WorkerLifecycle] = None,
     on_job_event: Optional[Callable[[str, str], None]] = None,
+    gpu_hold: Optional[Callable[[], bool]] = None,
 ) -> WorkerServer:
     """Assemble every protocol v2 piece and start listening.
 
@@ -311,6 +312,7 @@ async def start_worker_server(
             url_cache_dir=url_cache_dir(data_dir),
             allowed_labels_domains=allowed_labels_domains,
             on_job_event=on_job_event,
+            gpu_hold=gpu_hold,
         )
         server.set_path_policy(job_methods.path_policy)
         MediaMethods(server, path_policy=job_methods.path_policy)
