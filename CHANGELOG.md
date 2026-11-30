@@ -21,7 +21,7 @@ Pre-release for SLEAP 3.0: sleap-nn 0.4, sleap-io 0.10 and sleap-app 0.2.
 
 ### Added
 
-- **`sleap2` invite pairing:** `serve --pair sleap2...` (or `$SLEAP_CONNECT_PAIR`, `--pair-stdin`) pairs the worker with the app that made the invite, with nothing to copy back. ([#125](https://github.com/talmolab/sleap-connect/pull/125))
+- **`sleap2` invite pairing:** `serve --pair sleap2...` (or `$SLEAP_CONNECT_PAIR`, `--pair-stdin`) pairs the worker with the app that made the invite, with nothing to copy back. The worker waits up to 2 min 30 s for you to click Approve in SLEAP, with a waiting line on stderr. ([#125](https://github.com/talmolab/sleap-connect/pull/125), [#129](https://github.com/talmolab/sleap-connect/pull/129))
 - **sleap-nn 0.4 parity** for training and inference options, including centroid-only `sleap-nn predict`, tracking and pretrained backbones; the `nn` extra bundles `[backbones]`. ([#125](https://github.com/talmolab/sleap-connect/pull/125))
 - **`labels_url` downloads:** the worker fetches `.slp` / `.pkg.slp` packages from SLEAP Share (`slp.sh`) and allowed HTTPS hosts itself, with a cache and progress logs. HTTPS only, with an allowlist (`--allow-labels-domain`), size and time limits, and checks on every redirect. ([#125](https://github.com/talmolab/sleap-connect/pull/125), [#126](https://github.com/talmolab/sleap-connect/pull/126))
 - **Lifecycle options:** `--until-jobs-done` (the default with `--background`), `--idle-timeout`, `--max-lifetime`, `--persistent`, `--allow-remote-stop`; `--reuse` / `--replace` when a worker is already running. ([#126](https://github.com/talmolab/sleap-connect/pull/126))

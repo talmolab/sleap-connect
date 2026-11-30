@@ -13,9 +13,11 @@ from [sleap-app](https://app.sleap.ai), with no account or server in between.
 
 ## Quick start
 
-**1. Open Connect in sleap-app.** Open **Connect → Add a worker**, pick where the worker runs, and
-copy the one-liner. It includes a one-time `sleap2...` invite, so the worker pairs itself with the
-app and there's nothing to copy back.
+**1. Open Connect in sleap-app.** In the Connect window, the **Add a worker** card (shown until a
+worker is paired; after that, click **+ Pair worker**) lets you pick where the worker runs and copy
+the one-liner. It includes a one-time `sleap2...` invite, so the worker pairs itself with the app
+and there's no code to copy back. If SLEAP asks you to approve the worker, click **Approve**; the
+worker waits up to 2½ minutes for it.
 
 **2. Run it in your data folder on the GPU machine** (requires [uv](https://docs.astral.sh/uv/)).
 On this computer, or on a machine you reach through an SSH tunnel:
@@ -38,11 +40,12 @@ sleap-app 0.2.
 already running on the GPU keep going, and running `serve` again picks them back up. It shares the
 folder you start it in (and its subfolders) with paired devices for this session only.
 
-- **Without `--pair`**, `serve` prints a one-time `sleap1...` code to paste into **Connect → Add a
+- **Without `--pair`**, `serve` prints a one-time `sleap1...` code to paste into **Connect → + Pair
   worker → Paste a `sleap1` code instead**. `sleap-connect pair` prints a fresh one.
 - **Keep it running after you log out:** add `--background` (`-d`). A background worker stops by
-  itself once its jobs are done (`--until-jobs-done`, the default); use `--idle-timeout 4h`,
-  `--max-lifetime 24h` or `--persistent` instead. Stop it with `sleap-connect stop`.
+  itself once its jobs are done (`--until-jobs-done`, the default); use `--idle-timeout 4h` or
+  `--persistent` instead. `--max-lifetime 24h` adds a hard cap on top of any of these. Stop it with
+  `sleap-connect stop`.
 - **Other commands, same version:** with `uvx`, name the version every time, e.g.
   `uvx --from "sleap-connect>=0.1.0a0" sleap-connect status`. Or install it once (below) and run
   `sleap-connect status`, `sleap-connect stop`, `sleap-connect pair`.
@@ -107,8 +110,9 @@ Every command takes `--help`.
 - **Shared folders.** Paired devices can only browse the folders the worker shares: the ones
   `serve` started with, plus any added with `add-folder`. The worker's own settings folder
   (`~/.sleap-connect`) and credential folders such as `~/.ssh` and `~/.aws` are never shared.
-- **Jobs live on the worker.** Jobs queue and keep running if the app disconnects or the worker
-  stops; the app catches up on progress when it reconnects.
+- **Jobs live on the worker.** Jobs queue on the worker and keep running if the app disconnects;
+  the app catches up on progress when it reconnects. If the worker stops, a job already running on
+  the GPU keeps going, but queued jobs wait until a worker runs on that data folder again.
 
 ## Installation options
 
