@@ -3,97 +3,146 @@
 Remote training and inference for [SLEAP](https://sleap.ai): run `sleap-nn` on a GPU machine
 from [sleap-app](https://app.sleap.ai), with no account or server in between.
 
+> **0.1 speaks connection protocol 2 only.** It works with sleap-app 0.2 and doesn't work with
+> older sleap-app releases or with sleap-connect 0.0.8 and earlier, so upgrade the worker and the
+> app together.
+
 > Formerly `sleap-rtc` (PyPI `sleap-rtc` stops at 0.0.7). The `sleap-rtc` command still works as an
-> alias. An existing `~/.sleap-rtc`
-> folder (paired devices, shared folders, jobs) moves to `~/.sleap-connect` the first time you run `sleap-connect`.
+> alias. An existing `~/.sleap-rtc` folder (paired devices, shared folders, jobs) moves to
+> `~/.sleap-connect` the first time you run `sleap-connect`.
 
 ## Quick start
 
-**1. Open Connect in sleap-app.** In [app.sleap.ai](https://app.sleap.ai) (same machine / SSH tunnel) or the SLEAP desktop app (remote GPU machines anywhere), open **Connect → Add a worker** and copy the one-liner.
+**1. Open Connect in sleap-app.** Open **Connect → Add a worker**, pick where the worker runs, and
+copy the one-liner. It includes a one-time `sleap2...` invite, so the worker pairs itself with the
+app and there's nothing to copy back.
 
-**2. Run it in your data folder on the GPU machine** (requires [uv](https://docs.astral.sh/uv/)):
+**2. Run it in your data folder on the GPU machine** (requires [uv](https://docs.astral.sh/uv/)).
+On this computer, or on a machine you reach through an SSH tunnel:
 
 ```bash
 cd /path/to/your/data
-uvx --python 3.11 --from "sleap-connect[nn]" --torch-backend auto sleap-connect serve --pair sleap2...
+uvx --python 3.11 --from "sleap-connect[nn]>=0.1.0a0" --torch-backend auto sleap-connect serve --local-only --pair sleap2...
 ```
 
-For the **SLP 3.0 / `sleap-nn 0.4` pre-release** (includes `sleap-nn[torch,backbones]>=0.4.0a0` and `sleap-io>=0.10.0a0`):
+On a remote machine anywhere (SLEAP desktop app):
 
 ```bash
-uvx --python 3.11 --from "sleap-connect[nn]>=0.1.0a0" --torch-backend auto sleap-connect serve --pair sleap2...
+uvx --python 3.11 --from "sleap-connect[nn]>=0.1.0a0" --torch-backend auto sleap-connect serve --remote --pair sleap2...
 ```
 
-`serve` automatically shares the folder you run it in (and its subfolders) with paired devices — no interactive prompt — starts the worker, and pairs automatically back to SLEAP with zero copy-back.
+Keep the `>=0.1.0a0`: without it, uv and pip install sleap-connect 0.0.8, which can't talk to
+sleap-app 0.2.
 
-- **Persistent install (optional):** `uv tool install --python 3.11 "sleap-connect[nn]" --torch-backend auto` puts `sleap-connect` directly on your `PATH`.
-- **Check / stop:** `uvx sleap-connect status` and `uvx sleap-connect serve --stop` (or `sleap-connect status` / `sleap-connect serve --stop` if installed with `uv tool install`).
-- **SLURM / non-interactive clusters:** `serve` detects `SLURM_JOB_ID`, `PBS_JOBID`, `LSB_JOBID`, `SGE_TASK_ID`, `RUNAI_JOB_NAME`, and `KUBERNETES_SERVICE_HOST` and stays in the foreground automatically (pass `--background` to override). For parallel multi-node jobs sharing an NFS `$HOME`, pass `--ephemeral` (and optionally `--worker-name "Node 1"`) or set `SLEAP_CONNECT_PAIR=sleap2...` via environment variable.
-- **Manual pairing fallback:** Without `--pair`, `serve` prints a one-time `sleap1...` pairing code to paste into **Connect → Paste a code** (`sleap-connect pair` generates a fresh one).
-- **Optional terminal reminder:** `sleap-connect shell-hook install` is strictly opt-in and adds a one-line notice in new terminals while a worker is running (`shell-hook uninstall` removes it).
+`serve` runs in the foreground: press Ctrl-C to stop the worker. Training and inference jobs
+already running on the GPU keep going, and running `serve` again picks them back up. It shares the
+folder you start it in (and its subfolders) with paired devices for this session only.
 
-The full guide (connection routes, the Connect window, troubleshooting) is in the
+- **Without `--pair`**, `serve` prints a one-time `sleap1...` code to paste into **Connect → Add a
+  worker → Paste a `sleap1` code instead**. `sleap-connect pair` prints a fresh one.
+- **Keep it running after you log out:** add `--background` (`-d`). A background worker stops by
+  itself once its jobs are done (`--until-jobs-done`, the default); use `--idle-timeout 4h`,
+  `--max-lifetime 24h` or `--persistent` instead. Stop it with `sleap-connect stop`.
+- **Other commands, same version:** with `uvx`, name the version every time, e.g.
+  `uvx --from "sleap-connect>=0.1.0a0" sleap-connect status`. Or install it once (below) and run
+  `sleap-connect status`, `sleap-connect stop`, `sleap-connect pair`.
+- **SLURM and other clusters:** the foreground default is what a batch job needs. For several
+  jobs sharing one NFS `$HOME`, add `--ephemeral` (a separate runtime folder per job, in
+  `$SLURM_TMPDIR` when set, that keeps your paired devices) and optionally `--worker-name "Node 1"`.
+  `serve` also reads the invite from `SLEAP_CONNECT_PAIR=sleap2...`, or from stdin with
+  `--pair-stdin`, which keeps it out of `ps` and shell history.
+- **Optional terminal reminder:** `sleap-connect shell-hook install` adds a one-line notice to new
+  terminals while a worker is running (`shell-hook uninstall` removes it).
+
+The full guide (the Connect window, connection routes, troubleshooting) is in the
 [sleap-app docs](https://app.sleap.ai/docs/main/guides/remote-compute/).
+
+## Who can connect
+
+`serve` takes at most one of these flags:
+
+| Flag | Who can reach the worker |
+|---|---|
+| `--local-only` (default) | Only this machine: a WebSocket on `127.0.0.1:9631` and result downloads on `127.0.0.1:9632`. iroh is off. Use this for sleap-app on the same computer, or through an SSH tunnel. |
+| `--lan` | Also devices on your network or VPN, over [iroh](https://iroh.computer) (QUIC, end-to-end encrypted), direct connections only, no relay. |
+| `--remote` | Devices anywhere, over iroh: direct when possible, otherwise through SLEAP's relays (`us.relay.sleap.ai`, `eu.relay.sleap.ai`). Relays only see encrypted traffic. |
+
+The WebSocket and result-download ports always listen on loopback only; `--lan` and `--remote` add
+iroh, they don't open those ports to the network. To reach a `--local-only` worker on another
+machine, forward both ports with the same numbers:
+
+```bash
+ssh -L 9631:127.0.0.1:9631 -L 9632:127.0.0.1:9632 <user>@<worker>
+```
+
+Change the ports with `--port` (result downloads use `--port` + 1 unless you set `--blob-port`).
+`--relay-url` uses your own iroh relays instead of SLEAP's. IT admins can forbid relays on a machine
+with `SLEAP_CONNECT_DISABLE_RELAY=1` or `disable_relay = true` in `/etc/sleap-connect/policy.toml`.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `sleap-connect serve [FOLDER]` | Start (or reuse) the worker, automatically sharing FOLDER (default: the current folder). Pass `--pair sleap2...` (or `$SLEAP_CONNECT_PAIR`) for automatic pairing, `--ephemeral` / `--worker-name` for multi-node SLURM jobs, `--stop` to stop it, `--foreground` / `--background` to control detachment, `--local-only` for SSH-tunneled / loopback-only access. |
-| `sleap-connect status` | Show whether the worker is running: PID, uptime, address, shared folders, paired devices, jobs. |
-| `sleap-connect pair` | Print a new one-time `sleap1...` pairing code. Warns if the code can't connect, e.g. no worker is running. |
-| `sleap-connect folders` | List the folders shared with paired devices. |
-| `sleap-connect add-folder [FOLDER]` | Share another folder (relative paths are fine). |
+| `sleap-connect serve [FOLDERS]...` | Start the worker, sharing FOLDERS (default: the current folder) for this session. `--share PATH[:LABEL]` adds more, `--save-folders` keeps them shared. If a worker is already running, prints its status; `--reuse` / `--replace` reuse or restart it. |
+| `sleap-connect stop` | Stop the worker. Running GPU jobs keep going unless you pass `--cancel-jobs`. `--all` stops every worker on this machine. |
+| `sleap-connect status` | Show whether the worker is running and what it's doing. |
+| `sleap-connect pair` | Print a new one-time `sleap1...` pairing code (valid 5 minutes, `--ttl`). Warns if no worker is running to answer it. |
+| `sleap-connect clients` | List paired devices. `clients remove NAME` unpairs one (by name or ID prefix); `--all` unpairs every device and cancels unused codes. |
+| `sleap-connect jobs` | List recent jobs. `jobs queue`, `jobs show ID`, `jobs logs ID -f`, `jobs stop ID` (stop training early, keep the best model), `jobs cancel ID`. |
+| `sleap-connect folders` | List the persistently shared folders. |
+| `sleap-connect add-folder [FOLDER]` | Share a folder persistently (relative paths are fine). |
 | `sleap-connect remove-folder FOLDER` | Stop sharing a folder (by path or label). |
-| `sleap-connect clients` | List paired devices: name, app, when paired, last seen. |
-| `sleap-connect clients remove NAME` | Unpair a device (by name or ID prefix). `--all` unpairs every device and cancels unused pairing codes. |
 | `sleap-connect doctor` | Check this machine is ready to run a worker: Python, dependencies, GPU, sleap-nn. |
-| `sleap-connect shell-hook install` | Opt-in: add a one-line new-terminal reminder while a worker runs (`uninstall` removes it). |
-| `sleap-connect legacy …` | The older signaling-server workflow (accounts, rooms, `train`/`track`), being retired. The old top-level names still work. |
+| `sleap-connect shell-hook install` | Opt-in: a one-line new-terminal reminder while a worker runs (`uninstall`, `status`). |
+
+Every command takes `--help`.
 
 ## How it works
 
-- **The worker is the server.** `serve` listens for the app directly: a WebSocket on port 9631,
-  result downloads on 9632, and an [iroh](https://iroh.computer) endpoint. There's no signaling
-  server, room, or login.
-- **Pairing decides who gets in.** A pairing code carries the worker's ID, its addresses and a
-  one-time secret. The app claims it once; after that the worker trusts that device's key, and
-  every connection proves it. Remove a device with `sleap-connect clients remove`.
-- **Two ways to connect.** On the same network or over a VPN such as Tailscale, the app connects
-  to `ws://<worker>:9631`. The desktop app can also connect over iroh, which goes through a relay
-  first and then switches to a direct connection when it can, so it works across networks.
-  Relays only see encrypted traffic.
-- **Behind a tunnel (`serve --local-only`).** For a worker you reach through an SSH tunnel or a
-  port forward (e.g. on Run:ai), `--local-only` listens on `127.0.0.1` instead of every network
-  interface and turns iroh off, so nothing on the network can connect. Forward both ports with
-  the same numbers (`ssh -L 9631:127.0.0.1:9631 -L 9632:127.0.0.1:9632 <you>@<worker>`); the
-  pairing code then points at `ws://127.0.0.1:9631`, which the tunnel carries to the worker.
-- **Shared folders.** Paired devices can only browse the folders the worker shares: the one
-  `serve` started in, plus any added with `add-folder`. The worker's own settings folder
-  (`~/.sleap-connect`) is never shared.
+- **The worker is the server.** There's no signaling server, room or login: sleap-app connects to
+  the worker itself, as described under [Who can connect](#who-can-connect).
+- **Pairing decides who gets in.** A `sleap2...` invite from the app, or a `sleap1...` code from the
+  worker, is claimed once. After that the worker trusts that device's key and every connection
+  proves it. Remove a device with `sleap-connect clients remove`.
+- **Shared folders.** Paired devices can only browse the folders the worker shares: the ones
+  `serve` started with, plus any added with `add-folder`. The worker's own settings folder
+  (`~/.sleap-connect`) and credential folders such as `~/.ssh` and `~/.aws` are never shared.
 - **Jobs live on the worker.** Jobs queue and keep running if the app disconnects or the worker
-  restarts; the app catches up on progress when it reconnects.
+  stops; the app catches up on progress when it reconnects.
 
 ## Installation options
 
-Pick a PyTorch build explicitly instead of `--torch-backend auto`:
+Install once to put `sleap-connect` on your `PATH`:
+
+```bash
+uv tool install --python 3.11 "sleap-connect[nn]>=0.1.0a0" --torch-backend auto
+```
+
+Or pick a PyTorch build instead of `--torch-backend auto`:
 
 ```bash
 # CUDA GPU (here CUDA 12.8)
-uv tool install --python 3.11 "sleap-connect[nn]" --torch-backend cu128
+uv tool install --python 3.11 "sleap-connect[nn]>=0.1.0a0" --torch-backend cu128
 
 # CPU only
-uv tool install --python 3.11 "sleap-connect[nn]" --torch-backend cpu
+uv tool install --python 3.11 "sleap-connect[nn]>=0.1.0a0" --torch-backend cpu
 ```
 
-Already have sleap-nn installed on its own (`uv tool install sleap-nn`)? Install the worker without the
-extra, `uv tool install sleap-connect`, and it runs the `sleap-nn` on your PATH. One installed with the
-worker is used first.
-
-The latest development version, from `main`:
+With pip, in an environment you manage (Python 3.11 or newer):
 
 ```bash
-uv tool install --python 3.11 "sleap-connect[nn] @ git+https://github.com/talmolab/sleap-connect" \
+pip install "sleap-connect[nn]>=0.1.0a0"
+```
+
+The `nn` extra installs sleap-nn 0.4 and sleap-io 0.10 with the worker. Already have sleap-nn
+installed on its own (`uv tool install sleap-nn`)? Install the worker without the extra,
+`uv tool install "sleap-connect>=0.1.0a0"`, and it runs the `sleap-nn` on your PATH (this release is
+built for sleap-nn 0.4). One installed with the worker is used first.
+
+The development version of this release, from the `release/0.1` branch:
+
+```bash
+uv tool install --python 3.11 "sleap-connect[nn] @ git+https://github.com/talmolab/sleap-connect@release/0.1" \
   --torch-backend auto
 ```
 
@@ -103,57 +152,10 @@ devices, shared folders and jobs are kept. On a fresh Linux container, sleap-nn 
 also need system libraries: `apt-get install -y libegl1 libgl1 libfontconfig1` (`sleap-connect
 doctor` names the one that's missing).
 
-## Legacy: rooms, dashboard and SLEAP GUI
-
-The older workflow connects through a signaling server with GitHub login and rooms, over WebRTC.
-It's still used by the [dashboard](https://talmolab.github.io/sleap-rtc/dashboard/index.html), the
-SLEAP GUI's Remote Training dialog, and the `sleap-connect legacy train` / `sleap-connect legacy track` commands. It
-will be retired; sleap-app uses the pairing workflow above.
-
-<details>
-<summary>Legacy setup</summary>
-
-**Dashboard**
-
-1. **Login** — Go to the [dashboard](https://talmolab.github.io/sleap-rtc/dashboard/index.html) and log in with GitHub.
-2. **Create a room** — Click **Rooms** → **Create Room**.
-3. **Generate an account key** — Go to **Account Keys** and create one. Copy it for the worker.
-4. **Deploy a worker** — On your GPU machine:
-
-   ```bash
-   sleap-connect legacy login
-   sleap-connect legacy config add-mount /path/to/your/data
-   sleap-connect legacy worker --room <room-id>
-   ```
-
-5. **Submit a job** — In the dashboard, click **Submit Job** on your room card, select the worker, upload a config, and submit.
-
-**CLI**
-
-```bash
-sleap-connect legacy login                       # GitHub login (opens browser)
-sleap-connect legacy config add-mount /path/to/your/data
-sleap-connect legacy worker --room <room-id>     # on the GPU machine
-sleap-connect legacy train --room <room-id> ...  # from your machine
-sleap-connect legacy track --room <room-id> ...
-```
-
-**Docker**
-
-```bash
-docker run --gpus all \
-  -e SLEAP_RTC_ACCOUNT_KEY=<your-account-key> \
-  -v /path/to/data:/app/shared_data \
-  ghcr.io/talmolab/sleap-rtc:latest \
-  worker --room <room-id>
-```
-
-</details>
-
 ## Links
 
 - [SLEAP](https://sleap.ai) — pose estimation framework
 - [sleap-nn](https://nn.sleap.ai) — neural network backend
 - [sleap-app](https://app.sleap.ai) — SLEAP in the browser and on the desktop
 - [Remote compute guide](https://app.sleap.ai/docs/main/guides/remote-compute/) — pairing, connection routes, troubleshooting
-- [Dashboard](https://talmolab.github.io/sleap-rtc/dashboard/index.html) — legacy rooms and jobs
+- [Changelog](CHANGELOG.md) and [GitHub releases](https://github.com/talmolab/sleap-connect/releases)
