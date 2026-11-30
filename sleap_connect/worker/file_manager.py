@@ -8,6 +8,8 @@ import time
 from pathlib import Path
 from typing import List, Optional
 
+from sleap_connect.path_containment import within_any
+
 # Lazily imported on first SLP video inspection so starting the CLI/worker
 # never loads OpenCV / PyAV dylibs (avoids startup cost and macOS objc warnings).
 SLEAP_IO_AVAILABLE: Optional[bool] = None
@@ -123,15 +125,7 @@ class FileManager:
         except (OSError, ValueError):
             return False
 
-        for mount in self.mounts:
-            mount_path = Path(mount.path).resolve()
-            try:
-                resolved.relative_to(mount_path)
-                return True
-            except ValueError:
-                continue
-
-        return False
+        return within_any(resolved, [mount.path for mount in self.mounts])
 
     def _is_wildcard_pattern(self, pattern: str) -> bool:
         """Check if pattern contains wildcard characters.

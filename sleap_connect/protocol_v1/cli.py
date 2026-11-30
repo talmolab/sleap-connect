@@ -1455,6 +1455,51 @@ def _parse_pair_invite(raw: str):
     return dc_replace(invite, expires_at=capped)
 
 
+# Slack on top of the running worker's own invite budget (network + approval) for
+# the loopback round trip, so the CLI never gives up while the worker still waits.
+_CLAIM_INVITE_RPC_MARGIN_SECS = 15.0
+
+
+def _claim_invite_rpc_timeout() -> float:
+    """How long to wait for a running worker's `admin.claim_invite` to answer."""
+    from sleap_connect.protocol_v1 import pair_invite
+
+    return (
+        pair_invite.DEFAULT_INVITE_TIMEOUT_SECS
+        + pair_invite.DEFAULT_INVITE_APPROVAL_TIMEOUT_SECS
+        + _CLAIM_INVITE_RPC_MARGIN_SECS
+    )
+
+
+def _echo_waiting_for_approval(invite) -> None:
+    """Tell the user (on stderr) to approve in SLEAP.
+
+    The running worker reports its own progress to its log, not this terminal.
+    """
+    from sleap_connect.protocol_v1 import pair_invite
+
+    budget = min(
+        pair_invite.DEFAULT_INVITE_APPROVAL_TIMEOUT_SECS,
+        max(0.0, invite.expires_at - time.time()),
+    )
+    click.echo(
+        "Waiting for you to approve this worker in SLEAP (click Approve on the "
+        f"pairing card; up to {pair_invite._format_secs(budget)})...",
+        err=True,
+    )
+
+
+def _claim_invite_rpc_timeout_message(rpc_timeout: float) -> str:
+    from sleap_connect.protocol_v1.pair_invite import _format_secs
+
+    return (
+        "The running worker didn't report back within "
+        f"{_format_secs(rpc_timeout)}. If SLEAP now lists this worker, pairing "
+        "worked; otherwise run the command again and click Approve on the "
+        "pairing card in SLEAP."
+    )
+
+
 async def _complete_pair_invite_async(
     invite,
     data_dir: Path,
@@ -1508,20 +1553,31 @@ async def _complete_pair_invite_async(
                 from sleap_connect.protocol_v1.pair_code import encode_pair_invite
                 from sleap_connect.protocol_v1.pair_invite import PairedClientInfo
 
-                replies = await _call_worker(
-                    data_dir,
-                    [
-                        (
-                            "admin.claim_invite",
-                            {
-                                "code": encode_pair_invite(invite),
-                                "addrs": addrs,
-                                "worker_name": worker_name,
-                            },
-                        )
-                    ],
-                    timeout=65.0,
-                )
+                rpc_timeout = _claim_invite_rpc_timeout()
+                _echo_waiting_for_approval(invite)
+                try:
+                    replies = await asyncio.wait_for(
+                        _call_worker(
+                            data_dir,
+                            [
+                                (
+                                    "admin.claim_invite",
+                                    {
+                                        "code": encode_pair_invite(invite),
+                                        "addrs": addrs,
+                                        "worker_name": worker_name,
+                                    },
+                                )
+                            ],
+                            # The outer wait_for owns the deadline and its message.
+                            timeout=rpc_timeout + 5.0,
+                        ),
+                        rpc_timeout,
+                    )
+                except asyncio.TimeoutError:
+                    raise PairInviteError(
+                        _claim_invite_rpc_timeout_message(rpc_timeout)
+                    ) from None
                 reply = replies[0]
                 if reply.error:
                     raise PairInviteError(
