@@ -375,8 +375,11 @@ class TestInviteApprovalDeadline:
         assert trust_store.is_trusted(client_node_id) is True
         assert pending.is_pending(secret) is False
         assert captured["ack"] == {"v": 2, "type": "invite.ok"}
-        # Default progress sink prints so the terminal doesn't look hung.
-        assert "approve this worker in SLEAP" in capsys.readouterr().out
+        # Default progress sink prints so the terminal doesn't look hung, on
+        # stderr so it can't corrupt machine-readable stdout.
+        streams = capsys.readouterr()
+        assert "approve this worker in SLEAP" in streams.err
+        assert "approve this worker in SLEAP" not in streams.out
 
     async def test_progress_reminders_while_waiting(self, tmp_path):
         secret = _b64url_encode(b"progress-1234567")

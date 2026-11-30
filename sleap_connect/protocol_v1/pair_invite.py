@@ -106,7 +106,7 @@ async def claim_invite_over_iroh(
       covers waiting for SLEAP's reply, which needs a human to click Approve.
       It never runs past `invite.expires_at`.
 
-    While waiting for approval, `on_progress` (default: print to stdout) is
+    While waiting for approval, `on_progress` (default: print to stderr) is
     called with a human-readable line, then again every `progress_interval`
     seconds so the terminal does not look hung.
     """
@@ -297,6 +297,7 @@ async def claim_invite_over_iroh(
         if reply_version != PAIR_INVITE_WIRE_VERSION:
             await _send_error_and_finish(
                 send,
+                recv,
                 f"protocol version mismatch (expected v{PAIR_INVITE_WIRE_VERSION}, got {reply_version!r}); please upgrade sleap-app",
             )
             raise PairInviteError(
@@ -316,7 +317,7 @@ async def claim_invite_over_iroh(
         agent = reply.get("agent") if isinstance(reply.get("agent"), dict) else {}
 
         if not isinstance(client_node_id, str) or not isinstance(client_sig, str):
-            await _send_error_and_finish(send, "missing client credentials")
+            await _send_error_and_finish(send, recv, "missing client credentials")
             raise PairInviteError("SLEAP reply missing client credentials")
 
         try:
@@ -332,7 +333,7 @@ async def claim_invite_over_iroh(
             sig_ok = False
 
         if not sig_ok:
-            await _send_error_and_finish(send, "invalid client signature")
+            await _send_error_and_finish(send, recv, "invalid client signature")
             raise PairInviteError("SLEAP client signature verification failed")
 
         if pending_pairings is not None:
@@ -383,11 +384,14 @@ def _format_secs(secs: float) -> str:
 
 
 def _echo_progress(message: str) -> None:
-    """Default `on_progress`: one line on stdout; never breaks pairing."""
+    """Default `on_progress`: one line on stderr; never breaks pairing.
+
+    Never stdout, which may carry machine-readable output.
+    """
     try:
         import click
 
-        click.echo(message)
+        click.echo(message, err=True)
     except Exception:
         pass
 
@@ -477,7 +481,7 @@ def _approval_expired_message() -> str:
     )
 
 
-async def _send_error_and_finish(send: Any, reason: str) -> None:
+async def _send_error_and_finish(send: Any, recv: Any, reason: str) -> None:
     try:
         await write_frame(
             send,
@@ -490,6 +494,14 @@ async def _send_error_and_finish(send: Any, reason: str) -> None:
             ),
         )
         await send.finish()
+        # Like the success path: give SLEAP a moment to read the error and close,
+        # so tearing down our endpoint can't drop the frame in flight.
+        try:
+            await asyncio.wait_for(
+                read_frame(recv, max_size=PRE_AUTH_MAX_FRAME_BYTES), timeout=2.0
+            )
+        except (asyncio.TimeoutError, Exception):
+            pass
     except Exception:
         pass
 
