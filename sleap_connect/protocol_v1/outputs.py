@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 from sleap_connect.jobs.spec import TrainJobSpec
+from sleap_connect.path_containment import is_within
 from sleap_connect.protocol_v1.blobs import chunk_hashes_commitment
 
 OUTPUTS_RECORD = "outputs.json"
@@ -137,12 +138,10 @@ def predictions_path(
         )
         pred_dir = out_root / "predictions"
         candidate = (pred_dir / f"{stem}.{timestamp(now)}.predictions.slp").resolve()
-        try:
-            candidate.relative_to(out_root)
-        except ValueError as e:
+        if not is_within(candidate, out_root):
             raise ValueError(
                 f"Resolved predictions path {candidate} escapes output_dir {out_root}"
-            ) from e
+            )
         return candidate
     safe_data_name = sanitize_basename(data.name, fallback="predictions")
     filename = f"{safe_data_name}.{timestamp(now)}.predictions.slp"

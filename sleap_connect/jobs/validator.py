@@ -13,6 +13,7 @@ from typing import List, Optional, Union
 import yaml
 
 from sleap_connect.jobs.spec import TrainJobSpec, TrackJobSpec
+from sleap_connect.path_containment import within_any
 
 
 @dataclass
@@ -316,15 +317,7 @@ class JobValidator:
         except (OSError, ValueError):
             return False
 
-        for mount in self.mounts:
-            mount_path = Path(mount.path).resolve()
-            try:
-                resolved.relative_to(mount_path)
-                return True
-            except ValueError:
-                continue
-
-        return False
+        return within_any(resolved, [mount.path for mount in self.mounts])
 
     def _validate_numeric(
         self, field: str, value: Union[int, float]
