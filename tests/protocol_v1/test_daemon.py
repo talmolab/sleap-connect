@@ -590,7 +590,7 @@ class TestDaemonize:
     def test_stop_with_nothing_running(self, tmp_path):
         result = _run_cli("stop", "--data-dir", str(tmp_path))
         assert result.returncode == 1
-        assert "No worker is running" in result.stderr
+        assert "No worker is running" in result.stdout
 
 
 @posix_only

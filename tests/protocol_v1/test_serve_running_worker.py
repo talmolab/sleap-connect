@@ -10,11 +10,13 @@ terminal; the real-TTY run is in the PR description.
 import base64
 import json
 import os
+import re
 import subprocess
 import sys
 import time
 from pathlib import Path
 
+import psutil
 import pytest
 from click.testing import CliRunner
 
@@ -23,11 +25,11 @@ from sleap_connect.protocol_v1 import daemon
 from sleap_connect.protocol_v1.runner import open_shared_folders
 
 _FAKE_WORKER = """
-import json, sys, time
+import json, os, sys, time
 from pathlib import Path
 from sleap_connect.protocol_v1 import daemon
 daemon.acquire_pidfile(Path(sys.argv[1]), json.loads(sys.argv[2]))
-print("ready", flush=True)
+print(os.getpid(), flush=True)
 time.sleep(600)
 """
 
@@ -37,6 +39,9 @@ def fake_worker():
     procs = []
 
     def start(data_dir: Path, **details) -> subprocess.Popen:
+        """Start a stand-in worker. `.worker_pid` is the pid in its pidfile: on
+        Windows a venv's python.exe is a launcher, so that isn't `Popen.pid`.
+        """
         data_dir.mkdir(parents=True, exist_ok=True)
         details.setdefault("background", True)
         proc = subprocess.Popen(
@@ -45,11 +50,15 @@ def fake_worker():
             text=True,
         )
         procs.append(proc)
-        assert proc.stdout.readline().strip() == "ready"
+        proc.worker_pid = int(proc.stdout.readline())
         return proc
 
     yield start
     for proc in procs:
+        try:
+            psutil.Process(proc.worker_pid).kill()
+        except (psutil.NoSuchProcess, AttributeError):
+            pass
         if proc.poll() is None:
             proc.kill()
         proc.wait(timeout=10)
@@ -107,10 +116,10 @@ class TestServeWithoutATerminal:
         result = _serve(data_dir, str(tmp_path))
 
         assert result.exit_code == v1_cli.EXIT_ALREADY_RUNNING == 3, result.output
-        assert f"pid {worker.pid}" in result.stdout
+        assert f"pid {worker.worker_pid}" in result.stdout
         assert "--reuse" in result.stderr and "--replace" in result.stderr
         assert worker.poll() is None
-        assert daemon.read_running(data_dir).pid == worker.pid
+        assert daemon.read_running(data_dir).pid == worker.worker_pid
 
     def test_help_documents_the_exit_status(self):
         result = CliRunner().invoke(v1_cli.serve, ["--help"])
@@ -120,7 +129,9 @@ class TestServeWithoutATerminal:
     def test_reuse_and_replace_together_is_a_usage_error(self, tmp_path):
         result = _serve(tmp_path, "--reuse", "--replace")
         assert result.exit_code == 2
-        assert "Cannot combine --reuse and --replace" in result.output
+        # rich-click may colour the flags and box the message.
+        plain = " ".join(re.sub(r"\x1b\[[0-9;]*m", "", result.output).split())
+        assert "Cannot combine --reuse and --replace" in plain
 
     def test_reuse_keeps_the_worker_and_prints_a_pairing_code(
         self, tmp_path, fake_worker
@@ -176,7 +187,7 @@ class TestServeWithoutATerminal:
 
         assert result.exit_code == 0, result.output
         assert _gone(worker)
-        assert f"Stopped worker (pid {worker.pid})" in result.stdout
+        assert f"Stopped worker (pid {worker.worker_pid})" in result.stdout
         assert len(foreground_serve) == 1
 
     def test_pair_reuses_the_worker_without_asking(
@@ -243,7 +254,7 @@ class TestServeAsks:
         assert result.exit_code == 0, result.output
         assert _gone(worker)
         assert len(foreground_serve) == 1
-        assert f"Stopped worker (pid {worker.pid})" in result.stdout
+        assert f"Stopped worker (pid {worker.worker_pid})" in result.stdout
 
     def test_s_stops_the_worker_and_exits_0(
         self, tmp_path, fake_worker, tty, foreground_serve
@@ -255,7 +266,7 @@ class TestServeAsks:
 
         assert result.exit_code == 0, result.output
         assert _gone(worker)
-        assert f"Stopped worker (pid {worker.pid})" in result.stdout
+        assert f"Stopped worker (pid {worker.worker_pid})" in result.stdout
         assert foreground_serve == []
         assert daemon.read_running(data_dir) is None
 
@@ -274,7 +285,7 @@ class TestServeAsks:
         assert "Nothing changed." in result.stderr
         assert worker.poll() is None
         assert foreground_serve == []
-        assert daemon.read_running(data_dir).pid == worker.pid
+        assert daemon.read_running(data_dir).pid == worker.worker_pid
 
     def test_ctrl_c_at_the_question_changes_nothing_and_exits_3(
         self, tmp_path, fake_worker, tty, monkeypatch
@@ -348,7 +359,7 @@ class TestStopExitCodes:
     def test_nothing_running_exits_1(self, tmp_path):
         result = self._stop("--data-dir", str(tmp_path))
         assert result.exit_code == 1
-        assert "No worker is running" in result.stderr
+        assert "No worker is running" in result.stdout
 
     def test_a_stale_pidfile_counts_as_nothing_running(self, tmp_path):
         # A pid that's gone: read_running prunes it.

@@ -522,12 +522,16 @@ EXIT_ALREADY_RUNNING = 3
 
 
 def _ask_about_running_worker(
-    data_dir: Path, running: daemon.ServeProcess, *, is_background: bool
+    data_dir: Path,
+    running: daemon.ServeProcess,
+    is_background: bool,
+    force_stale: bool,
 ) -> str:
     """Show the worker running on `data_dir`, then ask what to do about it.
 
-    Returns "reuse", "replace" or "stop". Without a TTY, or when the user backs
-    out (Enter, EOF, Ctrl-C), changes nothing and exits `EXIT_ALREADY_RUNNING`.
+    Returns "reuse" or "replace". For [s] it stops the worker and exits 0.
+    Without a TTY, or when the user backs out (Enter, EOF, Ctrl-C), it changes
+    nothing and exits `EXIT_ALREADY_RUNNING`.
     """
     _print_worker_status(data_dir, running, show_footer=False)
     click.echo("")
@@ -552,7 +556,7 @@ def _ask_about_running_worker(
             )
         )
     mode = "background" if is_background else "foreground"
-    choices = {"r": "reuse", "f": "replace", "s": "stop"}
+    choices = {"r": "reuse", "f": "replace"}
     while True:
         try:
             answer = click.prompt(
@@ -564,6 +568,9 @@ def _ask_about_running_worker(
             click.echo("", err=True)
             answer = ""
         answer = answer.strip().lower()
+        if answer == "s":
+            _stop_one(data_dir, cancel_jobs=False, force_stale=force_stale)
+            raise SystemExit(0)
         if answer in choices:
             return choices[answer]
         if not answer:
@@ -934,13 +941,10 @@ def serve(
                 )
 
             asked = not (replace or reuse or invite_obj is not None)
-            if asked:
+            if asked:  # Prompts; exits after [s], or with 3 if it can't ask.
                 choice = _ask_about_running_worker(
-                    data_dir_path, running, is_background=is_background
+                    data_dir_path, running, is_background, force_stale
                 )
-                if choice == "stop":
-                    _stop_one(data_dir_path, cancel_jobs=False, force_stale=force_stale)
-                    return
                 replace, reuse = choice == "replace", choice == "reuse"
 
             if replace:
@@ -1657,7 +1661,7 @@ def _stop_one(
         raise click.ClickException(str(e))
 
     if stopped is None:
-        click.echo(f"No worker is running against {data_dir}.", err=True)
+        click.echo(f"No worker is running against {data_dir}.")
         return False
 
     click.echo(f"Stopped worker (pid {stopped.pid}).")
