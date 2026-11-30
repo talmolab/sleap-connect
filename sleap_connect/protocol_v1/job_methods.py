@@ -43,6 +43,7 @@ from sleap_connect.protocol_v1.blobs import (
     compute_chunk_hashes,
     hash_file,
 )
+from sleap_connect.protocol_v1 import managed
 from sleap_connect.protocol_v1.envelope import Event
 from sleap_connect.protocol_v1.errors import (
     JOB_ACTIVE,
@@ -135,6 +136,7 @@ class JobMethods:
         url_cache_dir: Optional[Path] = None,
         allowed_labels_domains: Optional[Sequence[str]] = None,
         on_job_event: Optional[Callable[[str, str], None]] = None,
+        gpu_hold: Optional[Callable[[], bool]] = None,
     ):
         self.server = server
         self.store = store
@@ -150,6 +152,11 @@ class JobMethods:
             list(allowed_labels_domains) if allowed_labels_domains else None
         )
         self._on_job_event = on_job_event
+        # `serve --managed`: True while SLEAP Desktop runs a job of its own on
+        # this computer's GPU. Queued jobs don't start until it clears.
+        self._gpu_hold = gpu_hold
+        # Jobs at the head of the queue, held back by `_gpu_hold`.
+        self._held: set = set()
         self.file_manager = file_manager
         excluded = [*extra_excluded_dirs, self.url_cache_dir]
         self.path_policy: Optional[JobPathPolicy] = (
@@ -372,6 +379,7 @@ class JobMethods:
         finally:
             self._waiting.remove(job_id)
         try:
+            await self._wait_for_gpu_hold(job_id)
             zmq_ports = self._choose_zmq_ports(spec)
             metrics_consumer = self._make_metrics_consumer(job_id, spec, zmq_ports)
             try:
@@ -384,6 +392,41 @@ class JobMethods:
                     await self._stop_metrics_consumer(job_id, metrics_consumer)
         finally:
             self.queue.release()
+
+    async def _wait_for_gpu_hold(self, job_id: str) -> None:
+        """Keep the next job queued while a local job holds this computer's GPU.
+
+        Re-checks every `managed.GPU_HOLD_POLL_SECS`, so the job starts soon
+        after the hold clears. A cancel ends the wait (and then the job).
+        """
+        if self._gpu_hold is None:
+            return
+        announced = False
+        try:
+            while job_id not in self._cancel_requested:
+                try:
+                    held = await asyncio.to_thread(self._gpu_hold)
+                except Exception:
+                    held = False
+                if not held:
+                    return
+                if not announced:
+                    announced = True
+                    self._held.add(job_id)
+                    await self._emit(
+                        job_id,
+                        "job.status",
+                        {"state": "queued", "detail": managed.GPU_HOLD_DETAIL},
+                    )
+                    self._notify_job_event(
+                        job_id, "is waiting: a local job is using this computer's GPU"
+                    )
+                await asyncio.sleep(managed.GPU_HOLD_POLL_SECS)
+        finally:
+            self._held.discard(job_id)
+
+    def _queue_detail(self, job_id: str) -> Optional[str]:
+        return managed.GPU_HOLD_DETAIL if job_id in self._held else None
 
     async def _run_job_inner(
         self,
@@ -1315,6 +1358,7 @@ class JobMethods:
             **_record_to_dict(record),
             **summary,
             "queue_position": self.queue_position(record.job_id),
+            "queue_detail": self._queue_detail(record.job_id),
         }
 
     async def list_jobs(self, params: dict, conn: Connection) -> dict:
@@ -1342,6 +1386,9 @@ class JobMethods:
                     "submitted_by": r.submitted_by,
                     "error": r.error,
                     "queue_position": self.queue_position(r.job_id),
+                    # Why a queued job isn't running yet, when it isn't just
+                    # its place in line (e.g. a local job holds the GPU).
+                    "queue_detail": self._queue_detail(r.job_id),
                     # The trained model's folder name (sleap-nn run name, e.g.
                     # "260922_015758.centroid.n=19"), so a client can label a
                     # finished training job without a jobs.status per row.

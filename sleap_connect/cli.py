@@ -1,7 +1,6 @@
 """Unified CLI for sleap-connect using rich-click."""
 
 import platform
-import sys
 
 import rich_click as click
 
@@ -43,7 +42,42 @@ _STATEFUL_COMMANDS = {
 }
 
 
-@click.group()
+_SUBCOMMAND_ARGS = "sleap_connect.subcommand_args"
+
+
+class _TopGroup(click.RichGroup):
+    """Keeps the subcommand's raw arguments so the group callback can parse
+    them (click clears them before calling it).
+
+    `Group.parse_args` returns the arguments after the subcommand's name on
+    every click 8.x, so this needs no private attribute.
+    """
+
+    def parse_args(self, ctx: click.Context, args):
+        rest = super().parse_args(ctx, args)
+        ctx.meta[_SUBCOMMAND_ARGS] = list(rest)
+        return rest
+
+
+def _subcommand_params(ctx: click.Context) -> dict:
+    """The invoked subcommand's options, parsed the way it will parse them."""
+    name = ctx.invoked_subcommand
+    cmd = ctx.command.get_command(ctx, name) if name else None
+    if cmd is None:
+        return {}
+    try:
+        sub = cmd.make_context(
+            name,
+            list(ctx.meta.get(_SUBCOMMAND_ARGS, [])),
+            parent=ctx,
+            resilient_parsing=True,
+        )
+    except Exception:
+        return {}
+    return sub.params
+
+
+@click.group(cls=_TopGroup)
 @click.pass_context
 def cli(ctx):
     """Run sleap-nn training and inference on this machine for sleap-app.
@@ -62,14 +96,35 @@ def cli(ctx):
     try:
         message = home.migrate_legacy_home()
     except home.LegacyWorkerRunning as e:
-        if (ctx.invoked_subcommand == "serve" and "--stop" in sys.argv) or (
+        sub_params = _subcommand_params(ctx)
+        as_json = bool(sub_params.get("as_json"))
+        if (ctx.invoked_subcommand == "serve" and sub_params.get("stop")) or (
             ctx.invoked_subcommand == "stop"
         ):
+            import json
+
             from sleap_connect.protocol_v1 import daemon
 
-            daemon.stop_running(home.legacy_data_dir())
-            click.echo(f"Stopped the worker started by sleap-rtc (pid {e.pid}).")
+            legacy_dir = home.legacy_data_dir()
+            daemon.stop_running(legacy_dir)
             moved = home.migrate_legacy_home()
+            if ctx.invoked_subcommand == "stop" and as_json:
+                click.echo(
+                    json.dumps(
+                        {
+                            "stopped": [
+                                {
+                                    "data_dir": str(legacy_dir.expanduser().resolve()),
+                                    "pid": e.pid,
+                                    "surviving_jobs": [],
+                                }
+                            ]
+                        },
+                        indent=2,
+                    )
+                )
+                ctx.exit(0)
+            click.echo(f"Stopped the worker started by sleap-rtc (pid {e.pid}).")
             if moved:
                 click.echo(moved)
             click.echo("Start it again with 'sleap-connect serve'.")
@@ -81,6 +136,14 @@ def cli(ctx):
             "'sleap-connect serve'."
         )
         if ctx.invoked_subcommand in _STATEFUL_COMMANDS:
+            if as_json or sub_params.get("managed"):
+                # Plain, like the subcommands' own errors in these modes.
+                import json
+
+                if as_json:
+                    click.echo(json.dumps({"error": warning}))
+                click.echo(f"Error: {warning}", err=True)
+                ctx.exit(1)
             raise click.ClickException(warning)
         click.echo(click.style(warning, fg="yellow"), err=True)
         return

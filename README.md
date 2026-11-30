@@ -100,6 +100,36 @@ with `SLEAP_CONNECT_DISABLE_RELAY=1` or `disable_relay = true` in `/etc/sleap-co
 
 Every command takes `--help`.
 
+### For programs (SLEAP Desktop)
+
+`serve --managed` is how SLEAP Desktop runs a worker for you:
+`serve --foreground --managed --no-auto-share-cwd --ready-file PATH --parent-pid PID --local-only|--lan|--remote [--worker-name NAME] [--share FOLDER]...`.
+
+- It shares only its `--share` folders, never the current folder or the persistently shared ones,
+  and takes each value as a literal path: `/x/proj:v2` is a folder. It refuses a `--share` inside
+  a folder that's never shared (its data folder, `~/.ssh` and similar), and `FOLDERS`, `--mount`,
+  `--serve-folder`, `--ephemeral` and `--stop`.
+- Bad arguments, including flags this version doesn't know, are also one plain `Error: ...` line
+  (exit 2), with `{"error": ...}` on stdout for `--json` commands.
+- It never asks anything and reports errors as one plain line on stderr. It refuses `--pair`,
+  `--reuse`, `--save-folders` and the lifecycle flags (`--idle-timeout`, `--until-jobs-done`,
+  `--max-lifetime`, `--persistent`, `--allow-remote-stop`).
+- With `--parent-pid`, it stops within about 5 seconds of that process exiting. Running jobs keep
+  going, as with `stop`. It refuses a pid that isn't running, its own, 0 or 1. A pid later reused
+  by another process counts as the parent exiting.
+- Its ready file includes `gpu_lock_path`. While that file holds `{"pid": ..., "kind":
+  "training"|"inference", "started_at": ...}` for a live process (and that process started no
+  later than `started_at`), the worker starts no queued jobs. Only a small regular file counts: a
+  symlink, FIFO or device at that path means no hold.
+  Those jobs report `queue_detail` "Waiting for a local job on this computer to finish".
+
+| Command | Exit status |
+|---|---|
+| `serve --managed` | 0 when stopped (including when the parent exited), 1 on an error such as an occupied data folder or a port in use, 2 on a usage error. |
+| `status --json` | 0, printing `{"managed_api": 1, "workers": [...]}` (each with `gpu_hold`, and `parent_pid`: the managed worker's `--parent-pid`, else `null`), even when no worker is running. |
+| `pair --json` | 0 with the ticket; 1 with `{"error": "..."}`. |
+| `stop --json` | 0 with `{"stopped": [...]}`, even when nothing was running (`--all` adds `"skipped"` for workers on another host); 1 if a worker failed to stop (listed under `"failed"`). |
+
 ## How it works
 
 - **The worker is the server.** There's no signaling server, room or login: sleap-app connects to

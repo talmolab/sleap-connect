@@ -89,9 +89,32 @@ class TestPairCommand:
 
         result = runner.invoke(pair, ["--data-dir", str(tmp_path), "--json"])
 
-        assert result.exit_code == 0
-        assert "node_id" in result.output
-        assert "secret" in result.output
+        assert result.exit_code == 0, result.output
+        assert "Pairing ticket" not in result.output
+        payload = json.loads(result.output)
+        assert isinstance(payload["node_id"], str) and payload["node_id"]
+        assert isinstance(payload["secret"], str) and payload["secret"]
+        assert isinstance(payload["expires_at"], (int, float))
+        assert payload["code"].startswith("sleap1")
+        decoded = decode_pair_code(payload["code"])
+        assert decoded.node_id == payload["node_id"]
+        assert decoded.secret == payload["secret"]
+
+    def test_json_flag_suppresses_running_banner(self, tmp_path):
+        from sleap_connect.protocol_v1 import daemon
+
+        other_dir = tmp_path / "other"
+        this_dir = tmp_path / "this"
+        daemon.acquire_pidfile(other_dir, {"port": 9631, "background": True})
+        try:
+            result = CliRunner().invoke(pair, ["--data-dir", str(this_dir), "--json"])
+        finally:
+            daemon.release_pidfile(other_dir)
+
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.output)
+        assert payload["code"].startswith("sleap1")
+        assert "Active worker" not in result.output
 
     def test_creates_an_identity_if_none_exists_yet(self, tmp_path):
         runner = CliRunner()
@@ -132,10 +155,10 @@ class TestPairCommand:
             ],
         )
 
-        json_start = result.output.index("{")
-        json_end = result.output.rindex("}") + 1
-        ticket = json.loads(result.output[json_start:json_end])
+        assert result.exit_code == 0, result.output
+        ticket = json.loads(result.output)
         assert ticket["addrs"] == ["ws://192.168.1.42:9631", "ws://100.64.0.1:9631"]
+        assert decode_pair_code(ticket["code"]).addrs == ticket["addrs"]
 
 
 class TestDoctorSection:
@@ -240,6 +263,184 @@ class TestStatusCommand:
         assert "running in a terminal" in result.output
         assert "serve.log" not in result.output
 
+    def test_json_when_not_running_exits_0_with_empty_workers(self, tmp_path):
+        by_dir = self._run("--data-dir", str(tmp_path), "--json")
+        assert by_dir.exit_code == 0, by_dir.output
+        assert json.loads(by_dir.output) == {"managed_api": 1, "workers": []}
+
+        global_res = self._run("--json")
+        assert global_res.exit_code == 0, global_res.output
+        assert json.loads(global_res.output) == {"managed_api": 1, "workers": []}
+
+    def test_json_emits_full_contract_schema_and_suppresses_banner(self, tmp_path):
+        import asyncio
+        import socket
+
+        from sleap_connect.jobs.spec import TrainJobSpec
+        from sleap_connect.jobs.store import JobStore
+        from sleap_connect.protocol_v1 import daemon
+        from sleap_connect.protocol_v1.identity import WorkerIdentity
+        from sleap_connect.protocol_v1.runner import (
+            open_shared_folders,
+            open_trust_store,
+        )
+
+        data_dir = tmp_path / "managed"
+        other_dir = tmp_path / "other"
+        persisted = tmp_path / "persisted_dir"
+        session_dir = tmp_path / "session_dir"
+        persisted.mkdir()
+        session_dir.mkdir()
+
+        ident = WorkerIdentity(identity_path(data_dir))
+        open_shared_folders(data_dir).add(persisted.resolve())
+        open_trust_store(data_dir).add_trusted(
+            "peer-node-1",
+            {"device_name": "MacBook", "platform": "tauri", "version": "0.2.0"},
+        )
+
+        async def _seed():
+            async with JobStore(data_dir / "jobs.sqlite") as store:
+                await store.create_job("job-1", TrainJobSpec(config_path="/x.yaml"))
+
+        asyncio.run(_seed())
+
+        daemon.acquire_pidfile(other_dir, {"port": 9700, "background": True})
+        daemon.acquire_pidfile(
+            data_dir,
+            {
+                "host": "127.0.0.1",
+                "port": 9631,
+                "blob_port": 9632,
+                "network_scope": "remote",
+                "relay_host": "us.relay.sleap.ai",
+                "mode": "managed",
+                "background": False,
+                "shutdown_policy": "manual",
+                "worker_name": "Studio Mac",
+                "session_folders": [str(session_dir.resolve()), str(persisted.resolve())],
+            },
+        )
+        try:
+            res_json = self._run("--data-dir", str(data_dir), "--json")
+            res_human = self._run("--data-dir", str(data_dir))
+        finally:
+            daemon.release_pidfile(data_dir)
+            daemon.release_pidfile(other_dir)
+
+        assert res_json.exit_code == 0, res_json.output
+        assert "Active worker" not in res_json.output
+        parsed = json.loads(res_json.output)
+        assert len(parsed["workers"]) == 1
+        w = parsed["workers"][0]
+        assert set(w.keys()) == {
+            "data_dir",
+            "pid",
+            "hostname",
+            "different_host",
+            "mode",
+            "background",
+            "started_at",
+            "uptime_secs",
+            "worker_name",
+            "node_id",
+            "network_scope",
+            "relay_host",
+            "port",
+            "blob_port",
+            "shutdown_policy",
+            "shared_folders",
+            "gpu_hold",
+            "parent_pid",
+            "paired_devices",
+            "jobs",
+        }
+        assert w["gpu_hold"] is False
+        assert w["parent_pid"] is None
+        assert w["data_dir"] == str(data_dir.resolve())
+        assert w["pid"] == os.getpid()
+        assert w["hostname"] == socket.gethostname()
+        assert w["different_host"] is False
+        assert w["mode"] == "managed"
+        assert w["background"] is False
+        assert isinstance(w["started_at"], float)
+        assert isinstance(w["uptime_secs"], (int, float)) and w["uptime_secs"] >= 0
+        assert w["worker_name"] == "Studio Mac"
+        assert w["node_id"] == ident.node_id
+        assert w["network_scope"] == "remote"
+        assert w["relay_host"] == "us.relay.sleap.ai"
+        assert w["port"] == 9631
+        assert w["blob_port"] == 9632
+        assert w["shutdown_policy"] == "manual"
+        # A managed worker shares only what it was started with (its session
+        # folders), never shared_folders.json.
+        assert w["shared_folders"] == [
+            str(session_dir.resolve()),
+            str(persisted.resolve()),
+        ]
+        assert len(w["paired_devices"]) == 1
+        dev = w["paired_devices"][0]
+        assert dev["node_id"] == "peer-node-1"
+        assert dev["name"] == "MacBook"
+        assert dev["platform"] == "tauri"
+        assert dev["app_version"] == "0.2.0"
+        assert isinstance(dev["paired_at"], float)
+        assert isinstance(dev["last_seen_at"], float)
+        assert w["jobs"] == {"running": 0, "queued": 1}
+
+        assert res_human.exit_code == 0
+        assert "managed by SLEAP" in res_human.output
+
+    def test_json_mode_fallbacks_and_null_node_id(self, tmp_path):
+        from sleap_connect.protocol_v1 import daemon
+
+        for name, extra, expected_mode in (
+            ("fg", {"background": False}, "foreground"),
+            ("bg", {"background": True}, "background"),
+            ("ep", {"ephemeral": True, "background": False}, "ephemeral"),
+        ):
+            d = tmp_path / name
+            daemon.acquire_pidfile(d, extra)
+            try:
+                res = self._run("--data-dir", str(d), "--json")
+            finally:
+                daemon.release_pidfile(d)
+            assert res.exit_code == 0, res.output
+            w = json.loads(res.output)["workers"][0]
+            assert w["mode"] == expected_mode
+            assert w["node_id"] is None
+
+
+class TestStopCommandJson:
+    def test_stop_json_when_nothing_running_exits_0(self, tmp_path):
+        from sleap_connect.protocol_v1.cli import stop_cmd
+
+        res_one = CliRunner().invoke(
+            stop_cmd, ["--data-dir", str(tmp_path), "--json"]
+        )
+        assert res_one.exit_code == 0, res_one.output
+        assert json.loads(res_one.output) == {"stopped": []}
+
+        res_all = CliRunner().invoke(stop_cmd, ["--all", "--json"])
+        assert res_all.exit_code == 0, res_all.output
+        assert json.loads(res_all.output) == {"stopped": []}
+
+    def test_stop_json_suppresses_running_banner(self, tmp_path):
+        from sleap_connect.protocol_v1 import daemon
+        from sleap_connect.protocol_v1.cli import stop_cmd
+
+        other = tmp_path / "other"
+        target = tmp_path / "target"
+        daemon.acquire_pidfile(other, {"port": 9631, "background": True})
+        try:
+            res = CliRunner().invoke(stop_cmd, ["--data-dir", str(target), "--json"])
+        finally:
+            daemon.release_pidfile(other)
+
+        assert res.exit_code == 0, res.output
+        assert json.loads(res.output) == {"stopped": []}
+        assert "Active worker" not in res.output
+
 
 class TestClientsCommand:
     def test_lists_paired_devices(self, tmp_path):
@@ -267,6 +468,50 @@ class TestClientsCommand:
 
         result = CliRunner().invoke(clients, ["--data-dir", str(tmp_path)])
         assert "No paired devices yet" in result.output
+
+    def test_json_empty_returns_empty_clients_list(self, tmp_path):
+        from sleap_connect.protocol_v1.cli import clients
+        from sleap_connect.protocol_v1.runner import devices_path
+
+        result = CliRunner().invoke(clients, ["--data-dir", str(tmp_path), "--json"])
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.output) == {"clients": []}
+        assert not devices_path(tmp_path).exists()
+
+    def test_json_lists_paired_devices(self, tmp_path):
+        from sleap_connect.protocol_v1.cli import clients
+        from sleap_connect.protocol_v1.runner import open_trust_store
+
+        store = open_trust_store(tmp_path)
+        store.add_trusted(
+            "node-aaaaaaaaaaaa1",
+            {"device_name": "Lab iMac", "platform": "tauri", "version": "0.2.0"},
+        )
+        store.add_trusted(
+            "node-bbbbbbbbbbbb2", {"device_name": "Chrome", "platform": "web"}
+        )
+
+        result = CliRunner().invoke(clients, ["--data-dir", str(tmp_path), "--json"])
+        assert result.exit_code == 0, result.output
+        parsed = json.loads(result.output)
+        assert set(parsed.keys()) == {"clients"}
+        by_id = {c["node_id"]: c for c in parsed["clients"]}
+        assert set(by_id.keys()) == {"node-aaaaaaaaaaaa1", "node-bbbbbbbbbbbb2"}
+        imac = by_id["node-aaaaaaaaaaaa1"]
+        assert set(imac.keys()) == {
+            "node_id",
+            "name",
+            "platform",
+            "app_version",
+            "paired_at",
+            "last_seen_at",
+        }
+        assert imac["name"] == "Lab iMac"
+        assert imac["platform"] == "tauri"
+        assert imac["app_version"] == "0.2.0"
+        assert isinstance(imac["paired_at"], float)
+        assert isinstance(imac["last_seen_at"], float)
+        assert by_id["node-bbbbbbbbbbbb2"]["app_version"] is None
 
 
 class TestClientsRemove:

@@ -305,6 +305,16 @@ class TestServeArgv:
         i = argv.index("--serve-folder")
         assert argv[i + 1] == str(tmp_path / "project")
 
+    def test_passes_no_auto_share_cwd(self, tmp_path):
+        argv = daemon.serve_argv(
+            host="127.0.0.1",
+            port=9000,
+            blob_port=None,
+            data_dir=tmp_path,
+            no_auto_share_cwd=True,
+        )
+        assert "--no-auto-share-cwd" in argv
+
 
 class TestDaemonize:
     """End-to-end, against a real detached `serve` child."""
@@ -897,3 +907,346 @@ class TestNewUxFeatures:
         monkeypatch.setattr(sys, "executable", "/usr/local/bin/python")
         monkeypatch.setattr(v1_cli.shutil, "which", lambda name: "/usr/local/bin/sleap-connect")
         assert v1_cli._cli_prefix() == "sleap-connect"
+
+
+class TestManagedWorker:
+    """End-to-end live subprocess tests for Desktop-managed worker support (Wave 2)."""
+
+    def test_managed_zero_folders_ready_file_status_pair_clients_and_stop_json(
+        self, tmp_path
+    ):
+        import asyncio
+
+        import websockets
+
+        from sleap_connect.auth.keypair import (
+            generate_keypair,
+            pair_claim_payload,
+            public_key_to_b64,
+            sign_nonce,
+        )
+        from sleap_connect.protocol_v1.envelope import Hello, Req, parse_envelope
+        from sleap_connect.protocol_v1.errors import AUTH_FORBIDDEN
+        from sleap_connect.protocol_v1.identity import WorkerIdentity
+        from sleap_connect.protocol_v1.pair_code import decode_pair_code
+        from sleap_connect.protocol_v1.runner import identity_path
+
+        data_dir = tmp_path / "state"
+        cwd_dir = tmp_path / "secret_cwd"
+        cwd_dir.mkdir()
+        cwd_file = cwd_dir / "private.txt"
+        cwd_file.write_text("must-not-be-shared")
+        ready = tmp_path / "ready.json"
+        port, blob_port = _free_port(), _free_port()
+
+        proc = subprocess.Popen(
+            [
+                *_CLI,
+                "serve",
+                "--foreground",
+                "--managed",
+                "--no-auto-share-cwd",
+                "--local-only",
+                "--port",
+                str(port),
+                "--blob-port",
+                str(blob_port),
+                "--data-dir",
+                str(data_dir),
+                "--worker-name",
+                "Desktop Mac",
+                "--no-metrics",
+                "--ready-file",
+                str(ready),
+            ],
+            cwd=cwd_dir,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            assert _wait_for(ready.exists), "managed serve never wrote ready file"
+            ready_info = json.loads(ready.read_text(encoding="utf-8"))
+            expected_node_id = WorkerIdentity(identity_path(data_dir)).node_id
+            # The worker reports its own Python pid. On Windows a venv's
+            # python.exe is a launcher, so that isn't `proc.pid` there.
+            worker_pid = daemon.read_running(data_dir).pid
+            if sys.platform != "win32":
+                assert worker_pid == proc.pid
+            assert ready_info == {
+                "pid": worker_pid,
+                "node_id": expected_node_id,
+                "worker_name": "Desktop Mac",
+                "address": f"ws://127.0.0.1:{port}",
+                "port": port,
+                "blob_port": blob_port,
+                "network_scope": "local",
+                "relay_host": None,
+                "mode": "managed",
+                "shared_folders": [],
+                "gpu_lock_path": str((data_dir / "gpu_hold.json").resolve()),
+            }
+
+            details = daemon.read_details(data_dir)
+            assert details["mode"] == "managed"
+            assert details["background"] is False
+            assert details["shutdown_policy"] == "manual"
+
+            # `status --json` (both global and scoped) emits pure JSON matching contract.
+            st_global = _run_cli("status", "--json")
+            assert st_global.returncode == 0, st_global.stdout + st_global.stderr
+            assert st_global.stderr == ""
+            workers = json.loads(st_global.stdout)["workers"]
+            assert len(workers) == 1
+            w = workers[0]
+            assert w["data_dir"] == str(data_dir.resolve())
+            assert w["pid"] == worker_pid
+            assert w["mode"] == "managed"
+            assert w["background"] is False
+            assert w["worker_name"] == "Desktop Mac"
+            assert w["node_id"] == expected_node_id
+            assert w["network_scope"] == "local"
+            assert w["relay_host"] is None
+            assert w["port"] == port
+            assert w["blob_port"] == blob_port
+            assert w["shutdown_policy"] == "manual"
+            assert w["shared_folders"] == []
+            assert w["paired_devices"] == []
+            assert w["jobs"] == {"running": 0, "queued": 0}
+
+            # `pair --json` emits pure JSON with `code` and `expires_at`.
+            paired_out = _run_cli("pair", "--data-dir", str(data_dir), "--json")
+            assert paired_out.returncode == 0, paired_out.stdout + paired_out.stderr
+            assert paired_out.stderr == ""
+            ticket_json = json.loads(paired_out.stdout)
+            assert ticket_json["node_id"] == expected_node_id
+            assert ticket_json["addrs"] == [f"ws://127.0.0.1:{port}"]
+            assert ticket_json["code"].startswith("sleap1")
+            assert isinstance(ticket_json["expires_at"], (int, float))
+            decoded = decode_pair_code(ticket_json["code"])
+            assert decoded.secret == ticket_json["secret"]
+
+            # Live WebSocket pairing, lifecycle check, remote stop rejection, and FS jailing.
+            async def _exercise_ws():
+                priv, pub = generate_keypair()
+                client_id = public_key_to_b64(pub)
+                async with websockets.connect(f"ws://127.0.0.1:{port}") as ws:
+                    await ws.send(
+                        Hello(
+                            proto={"min": 2, "max": 2},
+                            agent={
+                                "name": "sleap-app",
+                                "device_name": "Remote MacBook",
+                                "version": "0.2.0",
+                                "platform": "tauri",
+                            },
+                            node_id=client_id,
+                            nonce="client-nonce-1",
+                        ).to_json()
+                    )
+                    server_hello = parse_envelope(await ws.recv())
+                    sig = sign_nonce(
+                        priv,
+                        pair_claim_payload(server_hello.nonce, ticket_json["secret"]),
+                    )
+                    await ws.send(
+                        Req(
+                            id=1,
+                            method="pair.claim",
+                            params={
+                                "secret": ticket_json["secret"],
+                                "node_id": client_id,
+                                "sig": sig,
+                            },
+                        ).to_json()
+                    )
+                    assert parse_envelope(await ws.recv()).result == {}
+
+                    await ws.send(Req(id=2, method="worker.info", params={}).to_json())
+                    info_res = parse_envelope(await ws.recv()).result
+                    assert info_res["lifecycle"]["mode"] == "managed"
+                    assert info_res["lifecycle"]["shutdown_policy"] == "manual"
+                    assert info_res["lifecycle"]["remote_stop_allowed"] is False
+
+                    # Remote paired client CANNOT kill a managed worker!
+                    await ws.send(
+                        Req(
+                            id=3,
+                            method="worker.shutdown",
+                            params={"cancel_jobs": False},
+                        ).to_json()
+                    )
+                    shut_res = parse_envelope(await ws.recv())
+                    assert shut_res.error is not None
+                    assert shut_res.error["code"] == AUTH_FORBIDDEN
+
+                    # Zero shared folders + CWD is strictly jailed!
+                    await ws.send(Req(id=4, method="fs.mounts", params={}).to_json())
+                    mounts_res = parse_envelope(await ws.recv()).result
+                    assert mounts_res == {"mounts": [], "serve_folder": None}
+
+                    await ws.send(
+                        Req(
+                            id=5, method="fs.stat", params={"path": str(cwd_file)}
+                        ).to_json()
+                    )
+                    stat_res = parse_envelope(await ws.recv()).result
+                    assert stat_res["error_code"] == "PATH_NOT_ALLOWED"
+                return client_id
+
+            client_id = asyncio.run(_exercise_ws())
+
+            # `clients --json` returns the newly paired client as pure JSON.
+            clients_out = _run_cli("clients", "--data-dir", str(data_dir), "--json")
+            assert clients_out.returncode == 0, clients_out.stdout + clients_out.stderr
+            assert clients_out.stderr == ""
+            clients_data = json.loads(clients_out.stdout)
+            assert len(clients_data["clients"]) == 1
+            assert clients_data["clients"][0]["node_id"] == client_id
+            assert clients_data["clients"][0]["name"] == "Remote MacBook"
+            assert clients_data["clients"][0]["platform"] == "tauri"
+            assert clients_data["clients"][0]["app_version"] == "0.2.0"
+
+            # `stop --cancel-jobs --json` stops via local-admin RPC cleanly
+            # even though remote_stop_allowed is False and parent hasn't reaped yet.
+            stopped = _run_cli(
+                "stop", "--cancel-jobs", "--data-dir", str(data_dir), "--json"
+            )
+            assert stopped.returncode == 0, stopped.stdout + stopped.stderr
+            assert stopped.stderr == ""
+            assert json.loads(stopped.stdout) == {
+                "stopped": [
+                    {
+                        "data_dir": str(data_dir.resolve()),
+                        "pid": worker_pid,
+                        "surviving_jobs": [],
+                    }
+                ]
+            }
+            output, _ = proc.communicate(timeout=30)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+        assert proc.returncode == 0, output
+        assert "Traceback" not in output
+        assert "Managed worker ready:" in output
+        assert "Sharing: none" in output
+        assert "Managed worker stopped." in output
+        # No large ASCII sleap1 box or CLI backgrounding tip in managed mode!
+        assert "sleap1" not in output
+        assert "--background" not in output
+        assert daemon.read_running(data_dir) is None
+
+    def test_managed_with_explicit_share_folders_and_os_ports(self, tmp_path):
+        from sleap_connect.protocol_v1.runner import open_shared_folders
+
+        data_dir = tmp_path / "state"
+        cwd_dir = tmp_path / "cwd_ignored"
+        folder_a = tmp_path / "exp_a"
+        folder_b = tmp_path / "exp_b"
+        for d in (cwd_dir, folder_a, folder_b):
+            d.mkdir()
+        ready = tmp_path / "ready.json"
+
+        proc = subprocess.Popen(
+            [
+                *_CLI,
+                "serve",
+                "--foreground",
+                "--managed",
+                "--no-auto-share-cwd",
+                "--local-only",
+                "--port",
+                "0",
+                "--blob-port",
+                "0",
+                "--data-dir",
+                str(data_dir),
+                "--share",
+                str(folder_a),
+                "--share",
+                # --managed takes --share values as literal paths (no :LABEL).
+                str(folder_b),
+                "--no-metrics",
+                "--ready-file",
+                str(ready),
+            ],
+            cwd=cwd_dir,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            assert _wait_for(ready.exists), "managed serve never wrote ready file"
+            info = json.loads(ready.read_text(encoding="utf-8"))
+            assert info["mode"] == "managed"
+            assert info["port"] > 0 and info["blob_port"] > 0
+            assert info["address"] == f"ws://127.0.0.1:{info['port']}"
+            expected_folders = [str(folder_a.resolve()), str(folder_b.resolve())]
+            assert info["shared_folders"] == expected_folders
+            assert str(cwd_dir.resolve()) not in info["shared_folders"]
+            # Session-only: shared_folders.json remains untouched.
+            assert open_shared_folders(data_dir).list() == []
+
+            st = _run_cli("status", "--data-dir", str(data_dir), "--json")
+            assert st.returncode == 0, st.stdout + st.stderr
+            w = json.loads(st.stdout)["workers"][0]
+            assert w["shared_folders"] == expected_folders
+            assert w["port"] == info["port"]
+            assert w["blob_port"] == info["blob_port"]
+
+            if sys.platform != "win32":
+                proc.send_signal(signal.SIGTERM)
+            else:
+                _run_cli("stop", "--data-dir", str(data_dir), "--json")
+            output, _ = proc.communicate(timeout=30)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+        assert proc.returncode == 0, output
+        assert daemon.read_running(data_dir) is None
+
+    def test_managed_rejects_background_and_fails_when_data_dir_occupied(self, tmp_path):
+        data_dir = tmp_path / "state"
+        bad = _run_cli(
+            "serve", "--managed", "--background", "--data-dir", str(data_dir)
+        )
+        assert bad.returncode == 2
+        assert "--managed" in _plain(bad.stderr)
+
+        # Start a regular background CLI worker first, then verify `--managed`
+        # fails non-zero instead of silently exiting 0 or writing ready_file!
+        started = _run_cli(*_serve_args(data_dir, _free_port()))
+        assert started.returncode == 0, started.stdout + started.stderr
+        try:
+            ready2 = tmp_path / "should_not_exist.json"
+            conflict = _run_cli(
+                "serve",
+                "--foreground",
+                "--managed",
+                "--no-auto-share-cwd",
+                "--local-only",
+                "--port",
+                str(_free_port()),
+                "--blob-port",
+                str(_free_port()),
+                "--data-dir",
+                str(data_dir),
+                "--no-metrics",
+                "--ready-file",
+                str(ready2),
+            )
+            assert conflict.returncode != 0
+            assert "already running" in conflict.stderr.lower()
+            assert not ready2.exists()
+        finally:
+            stopped = _run_cli("stop", "--data-dir", str(data_dir), "--json")
+            assert stopped.returncode == 0, stopped.stdout + stopped.stderr
+            stopped_data = json.loads(stopped.stdout)["stopped"]
+            assert len(stopped_data) == 1
+            assert stopped_data[0]["data_dir"] == str(data_dir.resolve())
+            assert stopped_data[0]["surviving_jobs"] == []

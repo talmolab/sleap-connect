@@ -101,6 +101,21 @@ class TestFileManager:
         assert fm.get_mounts() == [{"path": str(tmp_path.resolve()), "label": "lab"}]
         assert fm.serve_folder == str(serve)  # inside a shared folder counts
 
+    def test_zero_folders_with_serve_folder_none_works_cleanly(self, tmp_path):
+        store = _store(tmp_path)
+        sample = tmp_path / "sample.txt"
+        sample.write_text("hi")
+        fm = SharedFolderFileManager(
+            store, tmp_path / "data", serve_folder=None, session_folders=()
+        )
+        assert fm.all_shared_folders() == []
+        assert fm.get_mounts() == []
+        assert fm.serve_folder is None
+        assert fm._is_path_allowed(tmp_path) is False
+        assert fm.stat_path(str(sample))["error_code"] == "PATH_NOT_ALLOWED"
+        assert fm.list_directory(str(tmp_path))["error_code"] == "ACCESS_DENIED"
+        assert fm.read_file(str(sample))["error_code"] == "ACCESS_DENIED"
+
 
 def _confirm_cmd(store, path):
     @click.command()
