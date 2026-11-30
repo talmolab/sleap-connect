@@ -324,21 +324,22 @@ def test_hardlink_of_excluded_file_into_shared_folder(world):
     _assert_denied(world, alias)
 
 
-def test_nonexistent_excluded_root_variants_denied(world):
+def test_nonexistent_excluded_root_variants_denied(world, tmp_path):
     """A not-yet-existing excluded dir (e.g. `~/.kube` on a fresh machine)
     can't be compared by identity; a job must still not create it under a
     variant spelling that a case-insensitive filesystem would map onto it.
-    On a case-sensitive filesystem this errs toward blocking (documented).
+
+    Only the *missing* part of an excluded root is compared loosely: on a
+    case-sensitive filesystem that errs toward blocking (`~/.KUBE` is refused
+    while `~/.kube` doesn't exist), but an *existing* folder spelled with
+    other case (`Worker-Data` vs the real `worker-data`) is a different
+    folder there and stays allowed.
     """
     home, policy = world["home"], world["policy"]
     shutil.rmtree(home / ".kube")
     shutil.rmtree(world["data_dir"] / "url_cache")
-    for out in (
-        home / ".kube" / "config",
-        home / ".KUBE" / "config",
-        home / "Worker-Data" / "URL_CACHE" / "evil.slp",
-        home / "worker-data" / "url_cache" / "evil.slp",
-    ):
+
+    def denied(out):
         assert not policy.allows(str(out)), out
         with pytest.raises(ProtocolError):
             policy.check(
@@ -348,6 +349,22 @@ def test_nonexistent_excluded_root_variants_denied(world):
                     output_dir=str(out),
                 )
             )
+
+    for out in (
+        home / ".kube" / "config",
+        home / ".KUBE" / "config",
+        home / ".Kube." / "config",
+        home / "worker-data" / "url_cache" / "evil.slp",
+        home / "worker-data" / "URL_CACHE" / "evil.slp",
+    ):
+        denied(out)
+
+    # `Worker-Data` (existing `worker-data`, other case) + missing `URL_CACHE`.
+    other_case = home / "Worker-Data" / "URL_CACHE" / "evil.slp"
+    if _case_insensitive(tmp_path):
+        denied(other_case)
+    else:
+        assert policy.allows(str(other_case))
 
 
 def test_legitimate_folders_still_allowed(world):

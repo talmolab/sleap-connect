@@ -89,10 +89,10 @@ class _Target:
         """`(depth, stat)` for the path and each existing ancestor, deepest first."""
         if self._chain is None:
             chain = []
-            for anc in (self.path, *self.path.parents):
-                st = _stat(anc)
+            for ancestor in (self.path, *self.path.parents):
+                st = _stat(ancestor)
                 if st is not None:
-                    chain.append((len(anc.parts), st))
+                    chain.append((len(ancestor.parts), st))
             self._chain = chain
         return self._chain
 
