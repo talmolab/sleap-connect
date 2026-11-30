@@ -67,3 +67,50 @@ def test_detect_hardware_never_raises_without_a_gpu():
     hw = worker_info._detect_hardware()
     assert set(_FAKE_HARDWARE) <= set(hw)
     assert isinstance(hw["gpu_count"], int)
+
+
+async def test_managed_lifecycle_serializes_and_blocks_remote_stop(monkeypatch):
+    from types import SimpleNamespace
+
+    import pytest
+
+    from sleap_connect.protocol_v1.errors import AUTH_FORBIDDEN, ProtocolError
+    from sleap_connect.protocol_v1.worker_info import WorkerLifecycle
+
+    monkeypatch.setattr(worker_info, "_detect_hardware", lambda: dict(_FAKE_HARDWARE))
+    shutdown_calls = []
+
+    async def _on_shutdown(cancel_jobs: bool) -> int:
+        shutdown_calls.append(cancel_jobs)
+        return 0
+
+    lc = WorkerLifecycle(
+        mode="managed",
+        shutdown_policy="manual",
+        network_scope="local",
+    )
+    methods = WorkerInfoMethods(
+        ProtocolV1Server(node_id="n"),
+        JobQueue(max_concurrent=1),
+        worker_name="Desktop Mac",
+        lifecycle=lc,
+        on_shutdown_requested=_on_shutdown,
+    )
+
+    remote_conn = SimpleNamespace(peer_node_id="client-1", is_local_admin=False)
+    info = await methods.info({}, conn=remote_conn)
+    assert info["lifecycle"]["mode"] == "managed"
+    assert info["lifecycle"]["shutdown_policy"] == "manual"
+    assert info["lifecycle"]["remote_stop_allowed"] is False
+
+    # Remote paired clients must NOT be allowed to stop a Desktop-managed worker.
+    with pytest.raises(ProtocolError) as exc:
+        await methods.shutdown({"cancel_jobs": False}, conn=remote_conn)
+    assert exc.value.code == AUTH_FORBIDDEN
+    assert shutdown_calls == []
+
+    # Local admin (e.g. `sleap-connect stop --cancel-jobs`) is still allowed.
+    local_admin = SimpleNamespace(peer_node_id="__local_admin__", is_local_admin=True)
+    res = await methods.shutdown({"cancel_jobs": True}, conn=local_admin)
+    assert res == {"stopping": True, "surviving_jobs": 0}
+    assert shutdown_calls == [True]

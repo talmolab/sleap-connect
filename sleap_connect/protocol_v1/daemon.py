@@ -335,6 +335,7 @@ def serve_argv(
     base_data_dir: Optional[Path] = None,
     session_folders: Sequence[str] = (),
     save_folders: bool = False,
+    no_auto_share_cwd: bool = False,
     relay_urls: Sequence[str] = (),
     relay_token: Optional[str] = None,
     allow_labels_domains: Sequence[str] = (),
@@ -355,6 +356,8 @@ def serve_argv(
         argv += ["--share", folder]
     if save_folders:
         argv.append("--save-folders")
+    if no_auto_share_cwd:
+        argv.append("--no-auto-share-cwd")
     if serve_folder is not None:
         argv += ["--serve-folder", str(serve_folder)]
     if worker_name is not None:
@@ -516,6 +519,32 @@ def _try_graceful_rpc_shutdown(data_dir: Path, *, cancel_jobs: bool) -> bool:
         return False
 
 
+def _wait_for_exit(
+    proc: psutil.Process, running: ServeProcess, timeout: float
+) -> bool:
+    """Wait up to `timeout` seconds for `proc` to exit (treating zombies as exited).
+
+    When a foreground/managed worker is spawned as a child of a supervisor (e.g.
+    Desktop `sleap-app`) and stopped by a separate `sleap-connect stop` process,
+    the exited worker stays in `STATUS_ZOMBIE` until its parent reaps it;
+    `psutil.Process.wait()` alone would hang until timeout on POSIX.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        if not is_alive(running.pid, running.started_at):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            proc.wait(timeout=min(_POLL_INTERVAL_SECS, remaining))
+            return True
+        except psutil.TimeoutExpired:
+            continue
+        except psutil.NoSuchProcess:
+            return True
+
+
 def stop_running(
     data_dir: Path,
     timeout: float = DEFAULT_STOP_TIMEOUT_SECS,
@@ -545,11 +574,8 @@ def stop_running(
     # Graceful RPC shutdown for --cancel-jobs or Windows.
     if cancel_jobs or sys.platform == "win32":
         if _try_graceful_rpc_shutdown(data_dir, cancel_jobs=cancel_jobs):
-            try:
-                proc.wait(timeout=min(timeout, 5.0))
+            if _wait_for_exit(proc, running, min(timeout, 5.0)):
                 return running
-            except psutil.TimeoutExpired:
-                pass
 
     if sys.platform == "win32":
         try:
@@ -562,12 +588,10 @@ def stop_running(
         except ProcessLookupError:
             return running
 
-    try:
-        proc.wait(timeout=timeout)
-    except psutil.TimeoutExpired:
+    if not _wait_for_exit(proc, running, timeout):
         raise TimeoutError(
             f"the worker (pid {running.pid}) did not exit within {timeout:.0f}s"
-        ) from None
+        )
 
     if sys.platform == "win32":
         from sleap_connect.protocol_v1.iroh_live import iroh_live_path, remove_iroh_live

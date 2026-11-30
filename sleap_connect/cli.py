@@ -65,11 +65,30 @@ def cli(ctx):
         if (ctx.invoked_subcommand == "serve" and "--stop" in sys.argv) or (
             ctx.invoked_subcommand == "stop"
         ):
+            import json
+
             from sleap_connect.protocol_v1 import daemon
 
-            daemon.stop_running(home.legacy_data_dir())
-            click.echo(f"Stopped the worker started by sleap-rtc (pid {e.pid}).")
+            legacy_dir = home.legacy_data_dir()
+            daemon.stop_running(legacy_dir)
             moved = home.migrate_legacy_home()
+            if ctx.invoked_subcommand == "stop" and "--json" in sys.argv:
+                click.echo(
+                    json.dumps(
+                        {
+                            "stopped": [
+                                {
+                                    "data_dir": str(legacy_dir.expanduser().resolve()),
+                                    "pid": e.pid,
+                                    "surviving_jobs": [],
+                                }
+                            ]
+                        },
+                        indent=2,
+                    )
+                )
+                ctx.exit(0)
+            click.echo(f"Stopped the worker started by sleap-rtc (pid {e.pid}).")
             if moved:
                 click.echo(moved)
             click.echo("Start it again with 'sleap-connect serve'.")

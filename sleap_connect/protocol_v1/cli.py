@@ -31,7 +31,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import textwrap
 import threading
 import time
 from pathlib import Path
@@ -73,7 +72,10 @@ from sleap_connect.protocol_v1.shared_folders import (
     parse_mount,
     resolve_folder,
 )
-from sleap_connect.protocol_v1.worker_info import WorkerLifecycle
+from sleap_connect.protocol_v1.worker_info import (
+    WorkerLifecycle,
+    relay_host_from_url,
+)
 
 DEFAULT_HOST = "127.0.0.1"
 LOCAL_ONLY_HOST = "127.0.0.1"
@@ -285,8 +287,12 @@ def _format_scope_short(network_scope: str, relay_host: Optional[str] = None) ->
 
 
 def _format_policy_short(
-    shutdown_policy: str, idle_timeout_secs: Optional[float] = None
+    shutdown_policy: str,
+    idle_timeout_secs: Optional[float] = None,
+    mode: Optional[str] = None,
 ) -> str:
+    if mode == "managed":
+        return "managed by SLEAP"
     if shutdown_policy == "until_jobs_done":
         return "after jobs finish"
     if shutdown_policy == "idle_timeout":
@@ -334,7 +340,9 @@ def _print_running_banner(
         idle_secs = details.get("idle_timeout_secs")
         rhost = details.get("relay_host")
         scope_label = _format_scope_short(scope, rhost)
-        policy_label = _format_policy_short(policy, idle_secs)
+        policy_label = _format_policy_short(
+            policy, idle_secs, mode=details.get("mode")
+        )
         host_tag = f" on {p.hostname}" if daemon.is_different_host(p) else ""
         up = _duration(time.time() - p.started_at)
         has_store = devices_path(d).exists() or trust_store_path(d).exists()
@@ -591,6 +599,11 @@ def _cancel_running_jobs_sync(data_dir: Path, job_ids: Sequence[str]) -> int:
     is_flag=True,
     help="Persist this session's shared folders into shared_folders.json.",
 )
+@click.option(
+    "--no-auto-share-cwd",
+    is_flag=True,
+    help="Do not automatically share the current working directory.",
+)
 @click.option("--yes", "-y", is_flag=True, hidden=True)
 @click.option("--serve-folder", default=None, hidden=True)
 @click.option("--trust-store-dir", default=None, hidden=True)
@@ -605,6 +618,11 @@ def _cancel_running_jobs_sync(data_dir: Path, job_ids: Sequence[str]) -> int:
     "--foreground",
     is_flag=True,
     help="Run attached to this terminal (default). Press Ctrl-C to stop.",
+)
+@click.option(
+    "--managed",
+    is_flag=True,
+    help="Run supervised by SLEAP Desktop (foreground, manual lifecycle, remote stop disabled).",
 )
 @click.option(
     "-d",
@@ -699,12 +717,14 @@ def serve(
     shares: tuple,
     mounts: tuple,
     save_folders: bool,
+    no_auto_share_cwd: bool,
     yes: bool,
     serve_folder: Optional[str],
     trust_store_dir: Optional[str],
     iroh: Optional[bool],
     metrics: bool,
     foreground: bool,
+    managed: bool,
     background: bool,
     daemonize: bool,
     until_jobs_done: bool,
@@ -749,14 +769,20 @@ def serve(
         raise click.UsageError("Cannot combine --reuse and --replace.")
 
     is_background = bool(background or daemonize)
+    if managed and is_background:
+        raise click.UsageError(
+            "Cannot combine --managed with --background/--daemonize."
+        )
     if foreground and is_background:
         raise click.UsageError(
             "Cannot combine --foreground with --background/--daemonize."
         )
 
+    is_daemon_child = (ready_file is not None) and (not managed)
+
     if pair_stdin and pair_invite:
         raise click.UsageError("Cannot combine --pair and --pair-stdin.")
-    if pair_stdin and ready_file is None:
+    if pair_stdin and not is_daemon_child:
         raw_stdin = sys.stdin.read().strip()
         if not raw_stdin:
             raise click.UsageError("--pair-stdin was set, but stdin was empty.")
@@ -768,8 +794,9 @@ def serve(
     use_iroh = network_scope in ("lan", "remote")
     effective_local_only = network_scope == "local"
 
-    # Resolve session folders (CWD by default if no positional folders/serve_folder).
+    # Resolve session folders (CWD by default unless --no-auto-share-cwd).
     session_specs: List[Tuple[Path, Optional[str]]] = []
+    serve_folder_path: Optional[Path] = None
     if folders:
         for raw_f in folders:
             p = resolve_folder(raw_f)
@@ -784,7 +811,7 @@ def serve(
                 f"not a folder: {serve_folder_path}", param_hint="--serve-folder"
             )
         session_specs.append((serve_folder_path, None))
-    else:
+    elif not no_auto_share_cwd:
         serve_folder_path = Path.cwd().resolve()
         session_specs.append((serve_folder_path, None))
 
@@ -796,13 +823,13 @@ def serve(
         session_specs.append((resolved, m_label))
 
     invite_obj = None
-    if pair_invite and ready_file is None:
+    if pair_invite and not is_daemon_child:
         invite_obj = _parse_pair_invite(pair_invite)
 
     effective_worker_name = _default_worker_name(worker_name, ephemeral)
 
     # Scheduler environments stay foreground unless --background explicitly passed.
-    if not is_background and not foreground and ready_file is None:
+    if not is_background and not foreground and not managed and not is_daemon_child:
         scheduler = _detect_scheduler()
         if scheduler is not None:
             sched_name, _job_id = scheduler
@@ -812,21 +839,21 @@ def serve(
             )
 
     # Only refresh shell-hook notice scripts if the user has installed them (M1).
-    if ready_file is None:
+    if not is_daemon_child and not managed:
         try:
             shell_hook.refresh_notice_scripts_if_installed()
         except OSError:
             pass
 
     # Scan global registry and print banner of any other running background workers.
-    if ready_file is None:
+    if not is_daemon_child and not managed:
         _print_running_banner(
             exclude_data_dir=None if ephemeral else base_data_dir,
             force_stale=force_stale,
         )
 
     cleanup_runtime_dir = False
-    if ephemeral and ready_file is None:
+    if ephemeral and not is_daemon_child:
         data_dir_path = _create_ephemeral_data_dir(base_data_dir)
         trust_store_dir_path = base_data_dir
         cleanup_runtime_dir = True
@@ -839,66 +866,82 @@ def serve(
         )
 
     # Handle already-running worker on the same `--data-dir` cleanly (no stdin prompt).
-    if not ephemeral and ready_file is None:
-        running = daemon.read_running(data_dir_path, force_stale=force_stale)
-        if running is not None:
-            if daemon.is_different_host(running):
-                raise click.ClickException(
-                    _already_running_message(
-                        daemon.DifferentHostRunningError(running), data_dir_path
-                    )
+    if not ephemeral and not is_daemon_child:
+        if managed:
+            if replace and daemon.read_running(data_dir_path, force_stale=force_stale):
+                _stop_one(
+                    data_dir_path,
+                    cancel_jobs=False,
+                    force_stale=force_stale,
+                    quiet=True,
                 )
-
-            if replace:
-                _stop_one(data_dir_path, cancel_jobs=False, force_stale=force_stale)
-            elif invite_obj is not None or reuse:
-                _print_worker_status(data_dir_path, running, show_footer=False)
-                # Never silently append CWD to shared_folders.json on daemon reuse!
-                if save_folders:
-                    shared = open_shared_folders(data_dir_path)
-                    for spath, slabel in session_specs:
-                        shared.add(spath, slabel)
-                if invite_obj is not None:
-                    if invite_obj.has_local_ws:
-                        from sleap_connect.protocol_v1.pairing import PendingPairings
-
-                        PendingPairings(path=pairing_path(data_dir_path)).register(
-                            invite_obj.secret, invite_obj.expires_at
+        else:
+            running = daemon.read_running(data_dir_path, force_stale=force_stale)
+            if running is not None:
+                if daemon.is_different_host(running):
+                    raise click.ClickException(
+                        _already_running_message(
+                            daemon.DifferentHostRunningError(running), data_dir_path
                         )
-                    running_details = daemon.read_details(data_dir_path)
-                    _complete_pair_invite_sync(
-                        invite_obj,
-                        data_dir_path,
-                        trust_store_dir=trust_store_dir_path,
-                        worker_name=effective_worker_name,
-                        ephemeral=False,
-                        local_only=bool(
-                            running_details.get("network_scope") == "local"
-                            or running_details.get("local_only", False)
-                        ),
-                        relay_token=relay_token,
                     )
-                else:
-                    click.echo("")
-                    _print_startup_pair_code(data_dir_path)
-                return
-            else:
-                prefix = _cli_prefix()
-                arg = _data_dir_arg(data_dir_path)
-                _print_worker_status(data_dir_path, running, show_footer=False)
-                click.echo("")
-                click.echo(f"  Stop it:                  {prefix} stop{arg}")
-                click.echo(f"  Restart with new flags:   {prefix} serve --replace{arg}")
-                click.echo(f"  Get a pairing code:       {prefix} pair{arg}")
-                return
 
-    shutdown_policy, idle_timeout_secs, max_lifetime_secs = _resolve_shutdown_policy(
-        is_background=is_background or (ready_file is not None),
-        until_jobs_done=until_jobs_done,
-        idle_timeout=idle_timeout,
-        max_lifetime=max_lifetime,
-        persistent=persistent,
-    )
+                if replace:
+                    _stop_one(data_dir_path, cancel_jobs=False, force_stale=force_stale)
+                elif invite_obj is not None or reuse:
+                    _print_worker_status(data_dir_path, running, show_footer=False)
+                    # Never silently append CWD to shared_folders.json on daemon reuse!
+                    if save_folders:
+                        shared = open_shared_folders(data_dir_path)
+                        for spath, slabel in session_specs:
+                            shared.add(spath, slabel)
+                    if invite_obj is not None:
+                        if invite_obj.has_local_ws:
+                            from sleap_connect.protocol_v1.pairing import (
+                                PendingPairings,
+                            )
+
+                            PendingPairings(path=pairing_path(data_dir_path)).register(
+                                invite_obj.secret, invite_obj.expires_at
+                            )
+                        running_details = daemon.read_details(data_dir_path)
+                        _complete_pair_invite_sync(
+                            invite_obj,
+                            data_dir_path,
+                            trust_store_dir=trust_store_dir_path,
+                            worker_name=effective_worker_name,
+                            ephemeral=False,
+                            local_only=bool(
+                                running_details.get("network_scope") == "local"
+                                or running_details.get("local_only", False)
+                            ),
+                            relay_token=relay_token,
+                        )
+                    else:
+                        click.echo("")
+                        _print_startup_pair_code(data_dir_path)
+                    return
+                else:
+                    prefix = _cli_prefix()
+                    arg = _data_dir_arg(data_dir_path)
+                    _print_worker_status(data_dir_path, running, show_footer=False)
+                    click.echo("")
+                    click.echo(f"  Stop it:                  {prefix} stop{arg}")
+                    click.echo(f"  Restart with new flags:   {prefix} serve --replace{arg}")
+                    click.echo(f"  Get a pairing code:       {prefix} pair{arg}")
+                    return
+
+    if managed:
+        shutdown_policy, idle_timeout_secs, max_lifetime_secs = "manual", None, None
+    else:
+        shutdown_policy, idle_timeout_secs, max_lifetime_secs = (
+            _resolve_shutdown_policy(
+                is_background=is_background or is_daemon_child,
+                until_jobs_done=until_jobs_done,
+                idle_timeout=idle_timeout,
+                max_lifetime=max_lifetime,
+                persistent=persistent,
+            )
+        )
 
     # Build session-only SharedFolder objects (only persist if `--save-folders`).
     shared_store = open_shared_folders(data_dir_path)
@@ -910,7 +953,7 @@ def serve(
         if spath in seen_session_paths:
             continue
         seen_session_paths.add(spath)
-        if ready_file is None:
+        if not is_daemon_child:
             _warn_broad_folder(spath)
         if save_folders:
             added = shared_store.add(spath, slabel)
@@ -929,7 +972,7 @@ def serve(
             invite_obj.secret, invite_obj.expires_at
         )
 
-    if is_background and ready_file is None:
+    if is_background and not is_daemon_child:
         sleap_nn_result = _start_sleap_nn_check()
         share_args = [f"{p}:{lbl}" if lbl else str(p) for p, lbl in session_specs]
         child_argv = daemon.serve_argv(
@@ -947,6 +990,7 @@ def serve(
             base_data_dir=trust_store_dir_path if ephemeral else None,
             session_folders=share_args,
             save_folders=save_folders,
+            no_auto_share_cwd=no_auto_share_cwd,
             relay_urls=relay_urls,
             relay_token=relay_token,
             allow_labels_domains=allow_labels_domains,
@@ -975,10 +1019,15 @@ def serve(
         return
 
     lifecycle_mode = (
-        "ephemeral"
-        if ephemeral
-        else ("background" if ready_file is not None else "foreground")
+        "managed"
+        if managed
+        else (
+            "ephemeral"
+            if ephemeral
+            else ("background" if is_daemon_child else "foreground")
+        )
     )
+    effective_allow_remote_stop = False if managed else allow_remote_stop
     now = time.time()
     lifecycle = WorkerLifecycle(
         mode=lifecycle_mode,
@@ -992,27 +1041,32 @@ def serve(
             now + max_lifetime_secs if max_lifetime_secs is not None else None
         ),
         network_scope=network_scope,
-        allow_remote_stop=allow_remote_stop,
+        allow_remote_stop=effective_allow_remote_stop,
     )
+
+    pid_details = {
+        "host": effective_host,
+        "port": port,
+        "blob_port": blob_port,
+        "iroh": use_iroh,
+        "local_only": effective_local_only,
+        "network_scope": network_scope,
+        "mode": lifecycle_mode,
+        "background": is_daemon_child,
+        "shutdown_policy": shutdown_policy,
+        "idle_timeout_secs": idle_timeout_secs,
+        "max_lifetime_secs": max_lifetime_secs,
+        "worker_name": effective_worker_name,
+        "ephemeral": ephemeral,
+        "session_folders": [f.path for f in session_folder_objs],
+    }
+    if trust_store_dir_path.resolve() != data_dir_path.resolve():
+        pid_details["trust_store_dir"] = str(trust_store_dir_path.resolve())
 
     try:
         daemon.acquire_pidfile(
             data_dir_path,
-            {
-                "host": effective_host,
-                "port": port,
-                "blob_port": blob_port,
-                "iroh": use_iroh,
-                "local_only": effective_local_only,
-                "network_scope": network_scope,
-                "background": ready_file is not None,
-                "shutdown_policy": shutdown_policy,
-                "idle_timeout_secs": idle_timeout_secs,
-                "max_lifetime_secs": max_lifetime_secs,
-                "worker_name": effective_worker_name,
-                "ephemeral": ephemeral,
-                "session_folders": [f.path for f in session_folder_objs],
-            },
+            pid_details,
             force_stale=force_stale,
         )
     except daemon.AlreadyRunningError as e:
@@ -1030,6 +1084,7 @@ def serve(
                 network_scope=network_scope,
                 enable_metrics=metrics,
                 ready_file=Path(ready_file) if ready_file else None,
+                managed=managed,
                 worker_name=effective_worker_name,
                 ephemeral=ephemeral,
                 trust_store_dir=trust_store_dir_path,
@@ -1044,11 +1099,11 @@ def serve(
         )
     finally:
         daemon.release_pidfile(data_dir_path)
-        if cleanup_runtime_dir or (ephemeral and ready_file is not None):
+        if cleanup_runtime_dir or (ephemeral and is_daemon_child):
             shutil.rmtree(data_dir_path, ignore_errors=True)
 
     # Immediate, clean Ctrl-C exit (no blocking sleep, always emits trailing newline).
-    if interrupted and ready_file is None:
+    if interrupted and not is_daemon_child and not managed:
         live_jobs = (
             _active_running_jobs_sync(data_dir_path) if not cleanup_runtime_dir else []
         )
@@ -1373,8 +1428,12 @@ def _format_policy_line(
     shutdown_policy: str,
     idle_timeout_secs: Optional[float],
     max_lifetime_secs: Optional[float],
+    *,
+    mode: Optional[str] = None,
 ) -> str:
-    if shutdown_policy == "until_jobs_done":
+    if mode == "managed" and shutdown_policy == "manual":
+        base = "Managed by SLEAP (stops when sharing is turned off or app quits)"
+    elif shutdown_policy == "until_jobs_done":
         base = "Auto-stops after jobs finish (30m before first job, 15m after last)"
     elif shutdown_policy == "idle_timeout" and idle_timeout_secs is not None:
         base = f"Auto-stops after {_duration(idle_timeout_secs)} idle"
@@ -1549,9 +1608,13 @@ def _quote_arg(arg: str) -> str:
 
 
 def _stop_one(
-    data_dir: Path, *, cancel_jobs: bool = False, force_stale: bool = False
-) -> bool:
-    """Stop one worker against `data_dir`. Returns True if a worker was stopped."""
+    data_dir: Path,
+    *,
+    cancel_jobs: bool = False,
+    force_stale: bool = False,
+    quiet: bool = False,
+) -> Optional[dict]:
+    """Stop one worker against `data_dir`. Returns result dict if stopped, else None."""
     live_before = _active_running_jobs_sync(data_dir)
     try:
         stopped = daemon.stop_running(
@@ -1567,22 +1630,30 @@ def _stop_one(
         raise click.ClickException(str(e))
 
     if stopped is None:
-        click.echo(f"No worker is running against {data_dir}.")
-        return False
+        if not quiet:
+            click.echo(f"No worker is running against {data_dir}.")
+        return None
 
-    click.echo(f"Stopped worker (pid {stopped.pid}).")
-    if live_before and not cancel_jobs:
-        live_after = _active_running_jobs_sync(data_dir)
-        if live_after:
+    surviving_jobs: List[str] = []
+    if live_before:
+        surviving_jobs = _active_running_jobs_sync(data_dir)
+
+    if not quiet:
+        click.echo(f"Stopped worker (pid {stopped.pid}).")
+        if surviving_jobs and not cancel_jobs:
             click.echo(
                 click.style(
-                    f"  {_glyph('⚠', '!')} {len(live_after)} detached job(s) still running on GPU: "
-                    f"{', '.join(live_after)}. Reattach with '{_cli_prefix()} serve' or "
+                    f"  {_glyph('⚠', '!')} {len(surviving_jobs)} detached job(s) still running on GPU: "
+                    f"{', '.join(surviving_jobs)}. Reattach with '{_cli_prefix()} serve' or "
                     "stop with --cancel-jobs next time.",
                     fg="yellow",
                 )
             )
-    return True
+    return {
+        "data_dir": str(data_dir.expanduser().resolve()),
+        "pid": stopped.pid,
+        "surviving_jobs": surviving_jobs,
+    }
 
 
 @click.command(name="stop")
@@ -1607,11 +1678,18 @@ def _stop_one(
     default=None,
     help=f"Worker data directory. [default: {DEFAULT_DATA_DIR}]",
 )
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help="Print stopped worker info as JSON.",
+)
 def stop_cmd(
     stop_all: bool,
     cancel_jobs: bool,
     force_stale: bool,
     data_dir: Optional[str],
+    as_json: bool,
 ):
     """Stop a running sleap-connect worker.
 
@@ -1625,6 +1703,19 @@ def stop_cmd(
         if not any(d.expanduser().resolve() == default.resolve() for d, _ in found):
             if (r := daemon.read_running(default, force_stale=force_stale)) is not None:
                 found.append((default, r))
+        if as_json:
+            stopped_items = []
+            for path, _proc in found:
+                res = _stop_one(
+                    path,
+                    cancel_jobs=cancel_jobs,
+                    force_stale=force_stale,
+                    quiet=True,
+                )
+                if res is not None:
+                    stopped_items.append(res)
+            click.echo(json.dumps({"stopped": stopped_items}, indent=2))
+            return
         if not found:
             click.echo("No running workers found.")
             return
@@ -1633,6 +1724,13 @@ def stop_cmd(
         return
 
     target = _data_dir(data_dir)
+    if as_json:
+        res = _stop_one(
+            target, cancel_jobs=cancel_jobs, force_stale=force_stale, quiet=True
+        )
+        stopped_items = [res] if res is not None else []
+        click.echo(json.dumps({"stopped": stopped_items}, indent=2))
+        return
     _print_running_banner(exclude_data_dir=target, force_stale=force_stale)
     _stop_one(target, cancel_jobs=cancel_jobs, force_stale=force_stale)
 
@@ -1756,6 +1854,7 @@ async def _serve_async(
     network_scope: str = "local",
     enable_metrics: bool = True,
     ready_file: Optional[Path] = None,
+    managed: bool = False,
     worker_name: Optional[str] = None,
     ephemeral: bool = False,
     trust_store_dir: Optional[Path] = None,
@@ -1769,11 +1868,21 @@ async def _serve_async(
 ) -> bool:
     """Run the worker server loop. Returns True if stopped via KeyboardInterrupt/SIGINT."""
     interrupted = False
-    is_foreground = ready_file is None
+    is_foreground = managed or (ready_file is None)
+
+    def _emit_log(msg: str) -> None:
+        click.echo(msg)
+        if managed:
+            sys.stdout.flush()
 
     # Start sleap-nn check in parallel with server/iroh startup so its status or
-    # warning prints BEFORE `Listening. Press Ctrl-C to stop.`.
-    sleap_nn_wait = _start_sleap_nn_check() if is_foreground else (lambda: None)
+    # warning prints BEFORE `Listening. Press Ctrl-C to stop.` (skipped before
+    # ready-file in `--managed` mode so Desktop startup is never blocked on torch).
+    sleap_nn_wait = (
+        _start_sleap_nn_check()
+        if (is_foreground and not managed)
+        else (lambda: None)
+    )
 
     def _on_sigterm() -> None:
         if worker_ref:
@@ -1813,7 +1922,7 @@ async def _serve_async(
 
     def _log_job_event(job_id: str, msg: str) -> None:
         if is_foreground:
-            click.echo(f"[{time.strftime('%H:%M')}] Job {job_id} {msg}")
+            _emit_log(f"[{time.strftime('%H:%M')}] Job {job_id} {msg}")
 
     worker = await start_worker_server(
         host=host,
@@ -1844,13 +1953,13 @@ async def _serve_async(
         def _on_auth(conn) -> None:
             agent = conn.peer_agent or {}
             name = agent.get("device_name") or (conn.peer_node_id or "")[:12]
-            click.echo(
+            _emit_log(
                 f'[{time.strftime("%H:%M")}] Connected: "{name}" via {conn.transport_kind}'
             )
 
         def _on_disc(conn) -> None:
             if conn.authenticated and not conn.is_local_admin:
-                click.echo(
+                _emit_log(
                     f"[{time.strftime('%H:%M')}] Disconnected "
                     f"({worker.server.active_clients_count} active client"
                     f"{'s' if worker.server.active_clients_count != 1 else ''})"
@@ -1862,124 +1971,194 @@ async def _serve_async(
     watchdog_task = None
     try:
         port = worker.ws_server.sockets[0].getsockname()[1]
+        live_relay_host = worker.lifecycle.relay_host
+        if worker.iroh_endpoint is not None:
+            try:
+                live_url = worker.iroh_endpoint.addr().relay_url()
+                if live_url:
+                    live_relay_host = relay_host_from_url(live_url) or live_relay_host
+            except Exception:
+                pass
         daemon.update_details(
             data_dir,
             {
                 "port": port,
                 "blob_port": worker.blob_port,
                 "network_scope": worker.network_scope,
-                "relay_host": worker.lifecycle.relay_host,
+                "relay_host": live_relay_host,
                 "node_id": worker.identity.node_id,
             },
         )
         address = f"ws://{_url_host({'host': host})}:{port}"
         prefix = _cli_prefix()
 
-        # Startup Exposure & Trust Banner.
-        lw = 11
         fp = _short_fingerprint(worker.identity.node_id)
         display_name = worker_name or socket.gethostname()
         name_val = f"{display_name} ({fp})" if fp else display_name
         if ephemeral:
             name_val += " (ephemeral)"
-        max_life_secs = (
-            worker.lifecycle.max_lifetime_at - worker.lifecycle.started_at
-            if worker.lifecycle.max_lifetime_at
-            else None
-        )
-        click.echo(click.style("sleap-connect worker", bold=True))
-        click.echo(f"  {'Name:':<{lw}} {name_val}")
-        click.echo(
-            f"  {'Access:':<{lw}} "
-            f"{_format_access_line(worker.network_scope, port, worker.lifecycle.relay_host, host)}"
-        )
-        click.echo(
-            f"  {'Policy:':<{lw}} "
-            f"{_format_policy_line(worker.lifecycle.shutdown_policy, worker.lifecycle.idle_timeout_secs, max_life_secs)}"
-        )
-        if not _is_default_data_dir(data_dir):
-            click.echo(f"  {'Data dir:':<{lw}} {shell_hook.display(worker.data_dir)}")
+        active_shared = [f.path for f in file_manager.all_shared_folders()]
 
-        saved_paths = [f.path for f in shared_store.list()]
-        session_paths = [f.path for f in session_folders]
-        _print_sharing_rows(saved_paths, session_paths, label_width=lw)
-
-        devices = worker.trust_store.list_devices()
-        if devices:
-            names = ", ".join(d.name or d.node_id[:12] for d in devices)
-            click.echo(
-                f"  {'Paired:':<{lw}} {len(devices)} ({names}) · manage: '{prefix} clients'"
+        if managed:
+            access_summary = _format_access_line(
+                worker.network_scope, port, live_relay_host, host
             )
+            _emit_log(
+                f"[{time.strftime('%H:%M')}] Managed worker ready: {name_val} · {access_summary}"
+            )
+            if active_shared:
+                _emit_log(
+                    f"[{time.strftime('%H:%M')}] Sharing {len(active_shared)} folder"
+                    f"{'s' if len(active_shared) != 1 else ''}: {', '.join(active_shared)}"
+                )
+            else:
+                _emit_log(f"[{time.strftime('%H:%M')}] Sharing: none")
+            if worker.reattach_outcomes:
+                items = ", ".join(
+                    f"{jid}={outcome}"
+                    for jid, outcome in worker.reattach_outcomes.items()
+                )
+                _emit_log(f"[{time.strftime('%H:%M')}] Reattached jobs: {items}")
+            if worker.requeued_job_ids:
+                n = len(worker.requeued_job_ids)
+                _emit_log(
+                    f"[{time.strftime('%H:%M')}] Re-queued {n} waiting job"
+                    f"{'s' if n != 1 else ''}"
+                )
         else:
-            click.echo(
-                f"  {'Paired:':<{lw}} "
-                + click.style("0 devices (none yet)", fg="yellow")
+            # Startup Exposure & Trust Banner.
+            lw = 11
+            max_life_secs = (
+                worker.lifecycle.max_lifetime_at - worker.lifecycle.started_at
+                if worker.lifecycle.max_lifetime_at
+                else None
             )
-
-        if worker.reattach_outcomes:
-            click.echo("")
-            click.echo(click.style("Reattached from a previous run:", bold=True))
-            for job_id, outcome in worker.reattach_outcomes.items():
-                click.echo(f"  {job_id}: {outcome}")
-
-        if worker.requeued_job_ids:
-            n = len(worker.requeued_job_ids)
-            click.echo("")
+            click.echo(click.style("sleap-connect worker", bold=True))
+            click.echo(f"  {'Name:':<{lw}} {name_val}")
             click.echo(
-                f"Re-queued {n} job{'s' if n != 1 else ''} left waiting by the previous run."
+                f"  {'Access:':<{lw}} "
+                f"{_format_access_line(worker.network_scope, port, live_relay_host, host)}"
             )
+            click.echo(
+                f"  {'Policy:':<{lw}} "
+                f"{_format_policy_line(worker.lifecycle.shutdown_policy, worker.lifecycle.idle_timeout_secs, max_life_secs)}"
+            )
+            if not _is_default_data_dir(data_dir):
+                click.echo(f"  {'Data dir:':<{lw}} {shell_hook.display(worker.data_dir)}")
 
-        if is_foreground:
-            if invite is not None:
-                click.echo("")
-                await _complete_pair_invite_async(
-                    invite,
-                    data_dir,
-                    trust_store_dir=trust_store_dir or data_dir,
-                    worker_name=worker_name or socket.gethostname(),
-                    ephemeral=ephemeral,
-                    local_only=(worker.network_scope == "local"),
-                    iroh_endpoint=worker.iroh_endpoint,
-                    relay_token=relay_token,
-                )
-            else:
-                click.echo("")
-                _print_startup_pair_code(data_dir)
+            saved_paths = [f.path for f in shared_store.list()]
+            session_paths = [f.path for f in session_folders]
+            _print_sharing_rows(saved_paths, session_paths, label_width=lw)
 
-            click.echo("")
-            if _is_ssh_session():
+            devices = worker.trust_store.list_devices()
+            if devices:
+                names = ", ".join(d.name or d.node_id[:12] for d in devices)
                 click.echo(
-                    click.style(
-                        "Tip: To keep running if SSH disconnects, use tmux or add "
-                        "--background (auto-stops after jobs finish, or add --idle-timeout 4h).",
-                        dim=True,
-                    )
+                    f"  {'Paired:':<{lw}} {len(devices)} ({names}) · manage: '{prefix} clients'"
                 )
             else:
                 click.echo(
-                    click.style(
-                        "Tip: To keep running after closing this terminal, add "
-                        "--background (auto-stops after jobs finish, or add --idle-timeout 4h).",
-                        dim=True,
-                    )
+                    f"  {'Paired:':<{lw}} "
+                    + click.style("0 devices (none yet)", fg="yellow")
                 )
 
-            # Wait for the parallel sleap-nn check and print BEFORE Listening.
-            _print_sleap_nn_check(await asyncio.to_thread(sleap_nn_wait))
+            if worker.reattach_outcomes:
+                click.echo("")
+                click.echo(click.style("Reattached from a previous run:", bold=True))
+                for job_id, outcome in worker.reattach_outcomes.items():
+                    click.echo(f"  {job_id}: {outcome}")
 
-        click.echo("")
-        click.echo("Listening. Press Ctrl-C to stop.")
+            if worker.requeued_job_ids:
+                n = len(worker.requeued_job_ids)
+                click.echo("")
+                click.echo(
+                    f"Re-queued {n} job{'s' if n != 1 else ''} left waiting by the previous run."
+                )
+
+            if is_foreground:
+                if invite is not None:
+                    click.echo("")
+                    await _complete_pair_invite_async(
+                        invite,
+                        data_dir,
+                        trust_store_dir=trust_store_dir or data_dir,
+                        worker_name=display_name,
+                        ephemeral=ephemeral,
+                        local_only=(worker.network_scope == "local"),
+                        iroh_endpoint=worker.iroh_endpoint,
+                        relay_token=relay_token,
+                    )
+                else:
+                    click.echo("")
+                    _print_startup_pair_code(data_dir)
+
+                click.echo("")
+                if _is_ssh_session():
+                    click.echo(
+                        click.style(
+                            "Tip: To keep running if SSH disconnects, use tmux or add "
+                            "--background (auto-stops after jobs finish, or add --idle-timeout 4h).",
+                            dim=True,
+                        )
+                    )
+                else:
+                    click.echo(
+                        click.style(
+                            "Tip: To keep running after closing this terminal, add "
+                            "--background (auto-stops after jobs finish, or add --idle-timeout 4h).",
+                            dim=True,
+                        )
+                    )
+
+                # Wait for the parallel sleap-nn check and print BEFORE Listening.
+                _print_sleap_nn_check(await asyncio.to_thread(sleap_nn_wait))
+
+            click.echo("")
+            click.echo("Listening. Press Ctrl-C to stop.")
+
         if ready_file is not None:
             daemon.write_ready(
                 ready_file,
                 {
                     "pid": os.getpid(),
                     "node_id": worker.identity.node_id,
+                    "worker_name": display_name,
                     "address": address,
+                    "port": port,
                     "blob_port": worker.blob_port,
                     "network_scope": worker.network_scope,
+                    "relay_host": live_relay_host,
+                    "mode": worker.lifecycle.mode,
+                    "shared_folders": active_shared,
                 },
             )
+
+        if managed and not os.environ.get("SLEAP_CONNECT_SKIP_SLEAP_NN_CHECK"):
+
+            def _bg_sleap_nn_log() -> None:
+                try:
+                    check = check_sleap_nn()
+                    if worker.shutdown_event.is_set():
+                        return
+                    if check.ok:
+                        parts = [f"sleap-nn {check.version or 'unknown'}"]
+                        device = _sleap_nn_device(check)
+                        if device:
+                            parts.append(device)
+                        _emit_log(f"[{time.strftime('%H:%M')}] " + " · ".join(parts))
+                    else:
+                        problem = (
+                            "isn't installed"
+                            if check.path is None
+                            else f"can't start: {check.error}"
+                        )
+                        _emit_log(
+                            f"[{time.strftime('%H:%M')}] Warning: sleap-nn {problem}"
+                        )
+                except Exception:
+                    pass
+
+            threading.Thread(target=_bg_sleap_nn_log, daemon=True).start()
 
         watchdog_task = asyncio.create_task(
             _lifecycle_watchdog(
@@ -2005,6 +2184,8 @@ async def _serve_async(
             except (asyncio.CancelledError, Exception):
                 pass
         await worker.close()
+        if managed:
+            _emit_log(f"[{time.strftime('%H:%M')}] Managed worker stopped.")
     return interrupted
 
 
@@ -2038,23 +2219,20 @@ def pair(addrs: tuple, ttl: int, data_dir: str, as_json: bool):
     from sleap_connect.protocol_v1.pair_code import encode_pair_code
 
     data_dir_path = Path(data_dir).expanduser()
-    _print_running_banner(exclude_data_dir=data_dir_path)
+    if not as_json:
+        _print_running_banner(exclude_data_dir=data_dir_path)
 
     if not addrs:
         addrs = _local_only_addrs(data_dir_path)
     ticket, iroh_section = _mint_ticket(data_dir_path, addrs, ttl)
 
     if as_json:
-        click.echo(click.style("Pairing ticket", bold=True))
-        click.echo(json.dumps(ticket.to_dict(), indent=2))
-        click.echo("")
-        if iroh_section is not None:
-            click.echo("This ticket includes iroh dial info from the running worker.")
-            click.echo("")
-        click.echo(textwrap.dedent(f"""\
-                Give this to the new client — it's single-use and expires in
-                {ttl} seconds.
-                """))
+        payload = {
+            **ticket.to_dict(),
+            "code": encode_pair_code(ticket),
+            "expires_at": ticket.expires_at,
+        }
+        click.echo(json.dumps(payload, indent=2))
         return
 
     click.echo(click.style("Pairing code", bold=True))
@@ -2202,19 +2380,26 @@ def _describe(d) -> str:
 
 @click.group(name="clients", invoke_without_command=True)
 @_DATA_DIR_OPTION
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help="Print paired devices as JSON.",
+)
 @click.pass_context
-def clients(ctx: click.Context, data_dir: Optional[str]):
+def clients(ctx: click.Context, data_dir: Optional[str], as_json: bool):
     """List the devices paired with this worker."""
     ctx.obj = {"data_dir": data_dir}
     if ctx.invoked_subcommand is not None:
         return
     data_dir_path = Path(data_dir or DEFAULT_DATA_DIR).expanduser()
-    if not (
+    has_store = (
         devices_path(data_dir_path).exists() or trust_store_path(data_dir_path).exists()
-    ):
-        click.echo("No paired devices yet. Pair one with 'sleap-connect pair'.")
+    )
+    devices = open_trust_store(data_dir_path).list_devices() if has_store else []
+    if as_json:
+        click.echo(json.dumps({"clients": [d.to_dict() for d in devices]}, indent=2))
         return
-    devices = open_trust_store(data_dir_path).list_devices()
     if not devices:
         click.echo("No paired devices yet. Pair one with 'sleap-connect pair'.")
         return
@@ -2407,6 +2592,93 @@ async def _job_counts(store_path: Path) -> dict:
     return counts
 
 
+def _active_shared_folders(data_dir: Path, details: dict) -> List[str]:
+    """Return deduplicated active shared folder paths (persisted + session)."""
+    saved = [f.path for f in open_shared_folders(data_dir).list()]
+    session = [
+        p for p in (details.get("session_folders") or []) if isinstance(p, str)
+    ]
+    seen = set()
+    out: List[str] = []
+    for p in (*saved, *session):
+        rp = str(Path(p).resolve())
+        if rp not in seen:
+            seen.add(rp)
+            out.append(p)
+    return out
+
+
+def _resolve_worker_node_id(data_dir: Path, details: dict) -> Optional[str]:
+    node_id = details.get("node_id")
+    if isinstance(node_id, str) and node_id:
+        return node_id
+    if identity_path(data_dir).exists():
+        try:
+            from sleap_connect.protocol_v1.identity import WorkerIdentity
+
+            return WorkerIdentity(identity_path(data_dir)).node_id
+        except Exception:
+            return None
+    return None
+
+
+def _worker_status_dict(data_dir: Path, running: daemon.ServeProcess) -> dict:
+    """Serialize a running worker to the Wave 2 `status --json` schema."""
+    details = daemon.read_details(data_dir)
+    mode = details.get("mode") or (
+        "ephemeral"
+        if details.get("ephemeral")
+        else ("background" if details.get("background") else "foreground")
+    )
+    scope = details.get("network_scope") or (
+        "local"
+        if details.get("local_only")
+        else ("remote" if details.get("iroh") else "local")
+    )
+    port = details.get("port")
+    blob_port = details.get("blob_port")
+    if blob_port is None and port is not None:
+        blob_port = port + DEFAULT_BLOB_PORT_OFFSET
+
+    tdir_raw = details.get("trust_store_dir")
+    tdir = (
+        Path(tdir_raw).expanduser()
+        if isinstance(tdir_raw, str) and tdir_raw
+        else data_dir
+    )
+    has_store = devices_path(tdir).exists() or trust_store_path(tdir).exists()
+    devices = open_trust_store(tdir).list_devices() if has_store else []
+
+    store_path = data_dir / "jobs.sqlite"
+    counts = asyncio.run(_job_counts(store_path)) if store_path.exists() else {}
+
+    return {
+        "data_dir": str(data_dir.expanduser().resolve()),
+        "pid": running.pid,
+        "hostname": running.hostname,
+        "different_host": daemon.is_different_host(running),
+        "mode": mode,
+        "background": bool(details.get("background", False)),
+        "started_at": running.started_at,
+        "uptime_secs": round(max(0.0, time.time() - running.started_at), 3),
+        "worker_name": details.get("worker_name")
+        or running.hostname
+        or socket.gethostname(),
+        "node_id": _resolve_worker_node_id(data_dir, details),
+        "network_scope": scope,
+        "relay_host": details.get("relay_host"),
+        "port": port,
+        "blob_port": blob_port,
+        "shutdown_policy": details.get("shutdown_policy") or "manual",
+        "shared_folders": _active_shared_folders(data_dir, details),
+        "paired_devices": [d.to_dict() for d in devices],
+        "jobs": {
+            "running": int(counts.get("running", 0)),
+            "queued": int(counts.get("queued", 0)),
+        },
+    }
+
+
 def _print_worker_status(
     data_dir: Path,
     running: daemon.ServeProcess,
@@ -2417,6 +2689,8 @@ def _print_worker_status(
     details = daemon.read_details(data_dir)
     if daemon.is_different_host(running):
         mode = f"on {running.hostname}"
+    elif details.get("mode") == "managed":
+        mode = "managed by SLEAP"
     else:
         mode = (
             "in the background" if details.get("background", False) else "in a terminal"
@@ -2428,14 +2702,7 @@ def _print_worker_status(
     )
 
     lw = 11
-    node_id = details.get("node_id")
-    if not node_id and identity_path(data_dir).exists():
-        try:
-            from sleap_connect.protocol_v1.identity import WorkerIdentity
-
-            node_id = WorkerIdentity(identity_path(data_dir)).node_id
-        except Exception:
-            node_id = None
+    node_id = _resolve_worker_node_id(data_dir, details)
     fp = _short_fingerprint(node_id)
     if details.get("worker_name") or fp:
         wname = details.get("worker_name") or socket.gethostname()
@@ -2458,7 +2725,7 @@ def _print_worker_status(
     if policy:
         click.echo(
             f"  {'Policy:':<{lw}} "
-            f"{_format_policy_line(policy, details.get('idle_timeout_secs'), details.get('max_lifetime_secs'))}"
+            f"{_format_policy_line(policy, details.get('idle_timeout_secs'), details.get('max_lifetime_secs'), mode=details.get('mode'))}"
         )
     if not _is_default_data_dir(data_dir):
         click.echo(f"  {'Data dir:':<{lw}} {shell_hook.display(data_dir)}")
@@ -2467,8 +2734,14 @@ def _print_worker_status(
     session_paths = list(details.get("session_folders") or [])
     _print_sharing_rows(saved_paths, session_paths, label_width=lw)
 
-    has_store = devices_path(data_dir).exists() or trust_store_path(data_dir).exists()
-    devices = open_trust_store(data_dir).list_devices() if has_store else []
+    tdir_raw = details.get("trust_store_dir")
+    tdir = (
+        Path(tdir_raw).expanduser()
+        if isinstance(tdir_raw, str) and tdir_raw
+        else data_dir
+    )
+    has_store = devices_path(tdir).exists() or trust_store_path(tdir).exists()
+    devices = open_trust_store(tdir).list_devices() if has_store else []
     names = ", ".join(d.name or "(unnamed)" for d in devices)
     click.echo(
         f"  {'Paired:':<{lw}} {f'{len(devices)} ({names})' if devices else '0 devices'}"
@@ -2495,12 +2768,19 @@ def _print_worker_status(
 @click.option(
     "--force-stale", is_flag=True, help="Prune stale remote-host NFS pidfiles."
 )
-def status(data_dir: Optional[str], force_stale: bool):
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help="Print running worker status as JSON.",
+)
+def status(data_dir: Optional[str], force_stale: bool, as_json: bool):
     """Show whether the worker is running, and what it's doing."""
     prefix = _cli_prefix()
     if data_dir is not None:
         path = _data_dir(data_dir)
-        _print_running_banner(exclude_data_dir=path, force_stale=force_stale)
+        if not as_json:
+            _print_running_banner(exclude_data_dir=path, force_stale=force_stale)
         found = (
             [(path, r)]
             if (r := daemon.read_running(path, force_stale=force_stale))
@@ -2512,6 +2792,11 @@ def status(data_dir: Optional[str], force_stale: bool):
         if not any(d.expanduser().resolve() == default.resolve() for d, _ in found):
             if (r := daemon.read_running(default, force_stale=force_stale)) is not None:
                 found.append((default, r))
+
+    if as_json:
+        workers = [_worker_status_dict(path, running) for path, running in found]
+        click.echo(json.dumps({"workers": workers}, indent=2))
+        return
 
     if not found:
         click.echo(

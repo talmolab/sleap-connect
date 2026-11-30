@@ -129,8 +129,8 @@ def relay_host_from_url(url: Optional[str]) -> Optional[str]:
 class WorkerLifecycle:
     """Mutable runtime lifecycle state surfaced in `worker.info.lifecycle`.
 
-    Matches Wave 1 contract section 6:
-    `mode`: `"foreground" | "background" | "ephemeral"`
+    Matches Wave 1 / Wave 2 contract:
+    `mode`: `"foreground" | "background" | "ephemeral" | "managed"`
     `shutdown_policy`: `"manual" | "until_jobs_done" | "idle_timeout" | "persistent"`
     `network_scope`: `"local" | "lan" | "remote"`
     """
@@ -148,7 +148,7 @@ class WorkerLifecycle:
     def is_remote_stop_allowed(
         self, paired_devices_count: int, *, ephemeral: bool = False
     ) -> bool:
-        """Compute `remote_stop_allowed` per Wave 1 contract.
+        """Compute `remote_stop_allowed` per Wave 1 / Wave 2 contract.
 
         True for:
         - Explicit `--allow-remote-stop` (`allow_remote_stop=True`)
@@ -157,11 +157,14 @@ class WorkerLifecycle:
           foreground workers (`shutdown_policy != "persistent"`)
         False for:
         - Explicit `allow_remote_stop=False`
+        - Desktop-supervised `--managed` workers (`mode == "managed"`)
         - Shared multi-client workers (`paired_devices_count > 1`)
         - `--persistent` workers (unless explicitly opted in via `allow_remote_stop=True`)
         """
         if self.allow_remote_stop is not None:
             return bool(self.allow_remote_stop)
+        if self.mode == "managed":
+            return False
         if ephemeral or self.mode == "ephemeral":
             return True
         if self.shutdown_policy == "persistent":
