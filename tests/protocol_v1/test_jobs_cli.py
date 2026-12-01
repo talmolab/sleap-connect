@@ -8,6 +8,7 @@ test_job_methods.py, and a pidfile pointing at it, as `serve` writes.
 
 import asyncio
 import json
+import re
 import sqlite3
 import sys
 import time
@@ -43,8 +44,13 @@ def _invoke(data_dir, *args):
 
 
 def _text(result) -> str:
-    """Output with rich's error-box borders and line wrapping undone."""
-    return " ".join(result.output.replace("│", " ").split())
+    """Output with rich's colors, error-box borders and line wrapping undone.
+
+    Where rich thinks the terminal takes color (CI does), it styles each
+    `--option` in a message, so "--force ID" isn't a plain substring.
+    """
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    return " ".join(plain.replace("│", " ").split())
 
 
 def _set_up_worker(data_dir):
