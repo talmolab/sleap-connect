@@ -1,6 +1,7 @@
 """Tests for command building from job specifications."""
 
 import pytest
+import yaml
 
 from sleap_connect.jobs.spec import TrainJobSpec, TrackJobSpec
 from sleap_connect.jobs.builder import CommandBuilder, DEFAULT_ZMQ_PORTS
@@ -486,3 +487,67 @@ class TestDefaultZmqPorts:
         """Test default port values."""
         assert DEFAULT_ZMQ_PORTS["controller"] == 9000
         assert DEFAULT_ZMQ_PORTS["publish"] == 9001
+
+
+def _model_dir(tmp_path, name, head):
+    """A trained-model folder whose training_config.yaml has one live head."""
+    heads = {
+        "centroid": None,
+        "centered_instance": None,
+        "bbox_centernet": None,
+        "bbox_ssd": None,
+    }
+    heads[head] = {"confmaps": {"sigma": 2.5}}
+    d = tmp_path / name
+    d.mkdir()
+    (d / "training_config.yaml").write_text(
+        yaml.safe_dump({"model_config": {"head_configs": heads}})
+    )
+    return str(d)
+
+
+class TestBuildTrackCommandBoxModels:
+    """Box detectors run with `sleap-nn predict`; `track` refuses them."""
+
+    @pytest.mark.parametrize("head", ["bbox_centernet", "bbox_ssd"])
+    def test_box_detector_alone_uses_predict(self, tmp_path, head):
+        spec = TrackJobSpec(
+            data_path="/d/labels.slp",
+            model_paths=[_model_dir(tmp_path, "det", head)],
+            frame_filter="suggested",
+            batch_size=4,
+        )
+        cmd = CommandBuilder().build_track_command(spec)
+        assert cmd[1] == "predict"
+        # Same flags as `track` would get.
+        assert "--only_suggested_frames" in cmd
+        assert cmd[cmd.index("--batch_size") + 1] == "4"
+
+    def test_top_down_with_boxes_uses_predict(self, tmp_path):
+        spec = TrackJobSpec(
+            data_path="/d/labels.slp",
+            model_paths=[
+                _model_dir(tmp_path, "det", "bbox_centernet"),
+                _model_dir(tmp_path, "ci", "centered_instance"),
+            ],
+        )
+        assert CommandBuilder().build_track_command(spec)[1] == "predict"
+
+    def test_keypoint_models_still_use_track(self, tmp_path):
+        spec = TrackJobSpec(
+            data_path="/d/labels.slp",
+            model_paths=[
+                _model_dir(tmp_path, "c", "centroid"),
+                _model_dir(tmp_path, "ci", "centered_instance"),
+            ],
+        )
+        assert CommandBuilder().build_track_command(spec)[1] == "track"
+
+    def test_unreadable_model_folder_keeps_track(self, tmp_path):
+        (tmp_path / "bad").mkdir()
+        (tmp_path / "bad" / "training_config.yaml").write_text("{not: [valid")
+        spec = TrackJobSpec(
+            data_path="/d/labels.slp",
+            model_paths=[str(tmp_path / "bad"), str(tmp_path / "missing")],
+        )
+        assert CommandBuilder().build_track_command(spec)[1] == "track"

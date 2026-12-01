@@ -7,6 +7,8 @@ handling config path splitting, Hydra overrides, and optional flags.
 from pathlib import Path
 from typing import Dict, List, Optional
 
+import yaml
+
 from sleap_connect.jobs.sleap_nn import sleap_nn_command
 from sleap_connect.jobs.spec import TrainJobSpec, TrackJobSpec
 
@@ -26,6 +28,26 @@ _FRAME_FILTER_FLAGS = {
     "user": "--only_labeled_frames",
     "predicted": "--only_predicted_frames",
 }
+
+
+# sleap-nn's box-detector heads (`BBOX_MODEL_TYPES` in sleap_nn/config/model_config.py).
+BBOX_HEAD_KEYS = ("bbox_centernet", "bbox_ssd")
+
+
+def is_bbox_model_dir(model_path: str) -> bool:
+    """Whether a trained model folder holds a box detector.
+
+    Reads the folder's `training_config.yaml` (what sleap-nn writes next to
+    `best.ckpt`); False if there isn't one or it can't be read, so an
+    unreadable folder keeps the default `track` command.
+    """
+    config = Path(model_path) / "training_config.yaml"
+    try:
+        doc = yaml.safe_load(config.read_text())
+    except (OSError, yaml.YAMLError):
+        return False
+    heads = ((doc or {}).get("model_config") or {}).get("head_configs") or {}
+    return any(heads.get(key) is not None for key in BBOX_HEAD_KEYS)
 
 
 class CommandBuilder:
@@ -161,7 +183,16 @@ class CommandBuilder:
             >>> cmd = builder.build_track_command(spec)
             >>> # ['sleap-nn', 'track', '--data_path', '/vast/data.slp', ...]
         """
-        cmd = [sleap_nn_command(), "track"]
+        # sleap-nn's legacy `track` refuses box detectors, alone or as a
+        # top-down first stage; `predict` (sleap-nn >= 0.2) runs them and
+        # takes every flag below. Only box models switch, so everything else
+        # runs exactly as before.
+        subcommand = (
+            "predict"
+            if any(is_bbox_model_dir(p) for p in spec.model_paths)
+            else "track"
+        )
+        cmd = [sleap_nn_command(), subcommand]
 
         # Required arguments
         cmd.extend(["--data_path", spec.data_path])

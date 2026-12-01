@@ -113,13 +113,13 @@ class TestCheck:
         check = check_sleap_nn()
 
         assert check.path is None and not check.ok
-        assert "sleap-connect[nn]" in check.hint()
+        assert 'sleap-connect[nn]' in check.hint()
 
     def test_python_from_a_long_path_sh_shebang(self, tmp_path):
         command = tmp_path / "sleap-nn"
         command.write_text(
             "#!/bin/sh\n"
-            '\'\'\'exec\' "/very/long/path/bin/python" "$0" "$@"\n'
+            "'''exec' \"/very/long/path/bin/python\" \"$0\" \"$@\"\n"
             "' '''\n"
         )
         assert _python_for(command) == "/very/long/path/bin/python"
