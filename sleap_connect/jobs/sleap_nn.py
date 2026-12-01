@@ -24,6 +24,12 @@ from typing import Optional
 _EXE = "sleap-nn.exe" if sys.platform == "win32" else "sleap-nn"
 _PYTHON = "python.exe" if sys.platform == "win32" else "python"
 
+# The oldest sleap-nn this worker supports fully: box models (the app's "Box
+# Detector" and "Top-Down + Boxes" pipelines) need it. Keep in step with the
+# `nn` extra's floor in pyproject.toml; the app reads the version from
+# `worker.info` and refuses box models on an older worker.
+MIN_SLEAP_NN_VERSION = "0.3.5"
+
 # Importing the training code pulls in torch and friends: slow on a cold
 # start (several seconds), so give it room.
 CHECK_TIMEOUT_SECS = 120
@@ -86,6 +92,20 @@ class SleapNNCheck:
     def ok(self) -> bool:
         return self.path is not None and self.error is None
 
+    @property
+    def outdated(self) -> bool:
+        """Whether it's older than `MIN_SLEAP_NN_VERSION` (False if unknown)."""
+        return is_older_than(self.version, MIN_SLEAP_NN_VERSION)
+
+    def update_hint(self) -> str:
+        """How to update an outdated sleap-nn, in a sentence."""
+        if self.bundled:
+            return (
+                'Update it with the worker: uv tool install "sleap-connect[nn]" '
+                "--torch-backend auto --reinstall"
+            )
+        return "Update it: uv tool upgrade sleap-nn"
+
     def hint(self) -> Optional[str]:
         """What to do about a problem, in a sentence."""
         if self.path is None:
@@ -103,6 +123,27 @@ class SleapNNCheck:
         if self.error:
             return "Reinstall it, or run 'sleap-nn system' to see what's wrong."
         return None
+
+
+def _version_tuple(version: str) -> Optional[tuple]:
+    """(major, minor, patch) from a version string, or None if unparsable."""
+    match = re.match(r"v?(\d+)\.(\d+)(?:\.(\d+))?", version.strip())
+    if not match:
+        return None
+    return tuple(int(g or 0) for g in match.groups())
+
+
+def is_older_than(version: Optional[str], minimum: str) -> bool:
+    """Whether `version` is older than `minimum`; False if either is unknown.
+
+    Only the release numbers count (a pre-release of 0.3.5 is 0.3.5).
+    """
+    if not version:
+        return False
+    have, need = _version_tuple(version), _version_tuple(minimum)
+    if have is None or need is None:
+        return False
+    return have < need
 
 
 def _python_for(command: Path) -> Optional[str]:

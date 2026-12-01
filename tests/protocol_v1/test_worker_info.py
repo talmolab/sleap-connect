@@ -10,7 +10,7 @@ _FAKE_HARDWARE = {
     "gpu_memory_mb": 46068,
     "gpu_count": 2,
     "cuda_version": "13.2",
-    "sleap_nn_version": "0.3.3",
+    "sleap_nn_version": "0.3.5",
 }
 
 
