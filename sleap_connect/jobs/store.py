@@ -21,6 +21,7 @@ topics, per-job monotonic ``seq`` for events-since-N replay).
 
 import asyncio
 import json
+import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +30,8 @@ from typing import Dict, List, Optional, Union
 import aiosqlite
 
 from sleap_connect.jobs.spec import TrackJobSpec, TrainJobSpec, parse_job_spec
+
+DEFAULT_BUSY_TIMEOUT_MS = 5000
 
 JobSpec = Union[TrainJobSpec, TrackJobSpec]
 
@@ -152,16 +155,21 @@ class JobStore:
             ...
     """
 
-    def __init__(self, db_path: Union[str, Path]):
+    def __init__(self, db_path: Union[str, Path], *, read_only: bool = False):
         """Initialize the store.
 
         Args:
             db_path: Path to the SQLite database file. Created if it doesn't
-                exist. Use ":memory:" for an ephemeral in-process store
-                (mainly useful in tests — an in-memory store can't survive a
-                worker restart, which defeats the point in production).
+                exist (unless `read_only=True`). Use ":memory:" for an ephemeral
+                in-process store (mainly useful in tests — an in-memory store
+                can't survive a worker restart, which defeats the point in
+                production).
+            read_only: If True, open an existing database strictly read-only
+                (`?mode=ro`) without creating files, running schema DDL, or
+                taking write locks.
         """
         self._db_path = str(db_path)
+        self._read_only = bool(read_only)
         self._conn: Optional[aiosqlite.Connection] = None
         # Serializes append_event's read-then-write seq assignment per job —
         # see append_event's docstring for why this is needed even though
@@ -169,7 +177,14 @@ class JobStore:
         self._event_locks: Dict[str, asyncio.Lock] = {}
 
     async def connect(self) -> None:
-        """Open the database connection and ensure the schema exists."""
+        """Open the database connection and ensure WAL mode + schema (when writable)."""
+        if self._read_only and self._db_path != ":memory:":
+            uri = Path(self._db_path).resolve().as_uri() + "?mode=ro"
+            self._conn = await aiosqlite.connect(uri, uri=True)
+            self._conn.row_factory = aiosqlite.Row
+            await self._conn.execute(f"PRAGMA busy_timeout={DEFAULT_BUSY_TIMEOUT_MS}")
+            return
+
         if self._db_path != ":memory:":
             from sleap_connect.protocol_v1.security import (
                 ensure_dir_0700,
@@ -179,11 +194,23 @@ class JobStore:
             ensure_dir_0700(Path(self._db_path).parent)
         self._conn = await aiosqlite.connect(self._db_path)
         if self._db_path != ":memory:":
-            from sleap_connect.protocol_v1.security import restrict_file_0600
-
             restrict_file_0600(self._db_path)
         self._conn.row_factory = aiosqlite.Row
-        await self._conn.executescript(_SCHEMA)
+        await self._conn.execute(f"PRAGMA busy_timeout={DEFAULT_BUSY_TIMEOUT_MS}")
+        if self._db_path != ":memory:":
+            await self._conn.execute("PRAGMA journal_mode=WAL")
+
+        # Skip DDL + commit when schema and migrated columns already exist so
+        # re-opening an existing DB doesn't take unnecessary write locks.
+        cursor = await self._conn.execute(
+            "SELECT name FROM sqlite_master "
+            "WHERE type='table' AND name IN ('jobs', 'job_events')"
+        )
+        tables = {row["name"] for row in await cursor.fetchall()}
+        needs_commit = False
+        if tables != {"jobs", "job_events"}:
+            await self._conn.executescript(_SCHEMA)
+            needs_commit = True
         cursor = await self._conn.execute("PRAGMA table_info(jobs)")
         existing = {row["name"] for row in await cursor.fetchall()}
         for name, col_type in _ADDED_COLUMNS:
@@ -191,7 +218,9 @@ class JobStore:
                 await self._conn.execute(
                     f"ALTER TABLE jobs ADD COLUMN {name} {col_type}"
                 )
-        await self._conn.commit()
+                needs_commit = True
+        if needs_commit:
+            await self._conn.commit()
 
     async def close(self) -> None:
         """Close the database connection."""
@@ -256,8 +285,15 @@ class JobStore:
             The JobRecord, or None if no such job exists.
         """
         conn = self._require_conn()
-        cursor = await conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,))
-        row = await cursor.fetchone()
+        try:
+            cursor = await conn.execute(
+                "SELECT * FROM jobs WHERE job_id = ?", (job_id,)
+            )
+            row = await cursor.fetchone()
+        except sqlite3.OperationalError as e:
+            if self._read_only and "no such table" in str(e).lower():
+                return None
+            raise
         if row is None:
             return None
         return self._row_to_record(row)
@@ -269,9 +305,28 @@ class JobStore:
             A list of JobRecords.
         """
         conn = self._require_conn()
-        cursor = await conn.execute("SELECT * FROM jobs ORDER BY created_at DESC")
-        rows = await cursor.fetchall()
+        try:
+            cursor = await conn.execute("SELECT * FROM jobs ORDER BY created_at DESC")
+            rows = await cursor.fetchall()
+        except sqlite3.OperationalError as e:
+            if self._read_only and "no such table" in str(e).lower():
+                return []
+            raise
         return [self._row_to_record(row) for row in rows]
+
+    async def count_by_state(self) -> Dict[str, int]:
+        """Return `{state: count}` across all jobs without deserializing specs."""
+        conn = self._require_conn()
+        try:
+            cursor = await conn.execute(
+                "SELECT state, COUNT(*) AS cnt FROM jobs GROUP BY state"
+            )
+            rows = await cursor.fetchall()
+        except sqlite3.OperationalError as e:
+            if self._read_only and "no such table" in str(e).lower():
+                return {}
+            raise
+        return {row["state"]: int(row["cnt"]) for row in rows}
 
     async def update_state(
         self,
@@ -500,6 +555,9 @@ class JobStore:
 
     @staticmethod
     def _row_to_record(row: aiosqlite.Row) -> JobRecord:
+        keys = set(row.keys())
+        zmq_raw = row["zmq_ports_json"] if "zmq_ports_json" in keys else None
+        submitted_by = row["submitted_by"] if "submitted_by" in keys else None
         return JobRecord(
             job_id=row["job_id"],
             spec=parse_job_spec(row["spec_json"]),
@@ -511,8 +569,6 @@ class JobStore:
             pid=row["pid"],
             process_started_at=row["process_started_at"],
             log_path=row["log_path"],
-            zmq_ports=(
-                json.loads(row["zmq_ports_json"]) if row["zmq_ports_json"] else None
-            ),
-            submitted_by=row["submitted_by"],
+            zmq_ports=json.loads(zmq_raw) if zmq_raw else None,
+            submitted_by=submitted_by,
         )

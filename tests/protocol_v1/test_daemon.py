@@ -897,11 +897,18 @@ class TestNewUxFeatures:
             _run_cli("serve", "--stop", "--data-dir", str(data_dir))
 
     def test_cli_prefix_detects_uvx_cache(self, monkeypatch):
+        from sleap_connect.jobs import sleap_nn as sleap_nn_module
         from sleap_connect.protocol_v1 import cli as v1_cli
 
         monkeypatch.setattr(
             sys, "executable", "/Users/u/.cache/uv/archive-v0/abc/bin/python"
         )
+        # Running a prerelease pins the floor so `uvx` doesn't pull stable 0.0.8.
+        monkeypatch.setattr(sleap_nn_module, "sleap_connect_version", lambda: "0.1.0a0")
+        assert v1_cli._cli_prefix() == 'uvx --from "sleap-connect>=0.1.0a0" sleap-connect'
+
+        # Running a stable release keeps the short `uvx sleap-connect` prefix.
+        monkeypatch.setattr(sleap_nn_module, "sleap_connect_version", lambda: "0.1.0")
         assert v1_cli._cli_prefix() == "uvx sleap-connect"
 
         monkeypatch.setattr(sys, "executable", "/usr/local/bin/python")

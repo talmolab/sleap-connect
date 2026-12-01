@@ -121,7 +121,23 @@ class TestBlobStreamCoexistsWithControlStream:
         client_ep = await iroh.Endpoint.bind(iroh.EndpointOptions(preset=_MINIMAL()))
         conn = await client_ep.connect(endpoint.addr(), ALPN)
         try:
-            await conn.open_bi()  # unauthenticated control stream
+            # Complete hello on the control stream and keep it open (without
+            # authenticating) so QUIC delivers the control stream first and the
+            # server's blob-stream acceptor handles `blob_bi` deterministically.
+            _priv, pub = generate_keypair()
+            control_bi = await conn.open_bi()
+            control = IrohStreamTransport(conn, control_bi)
+            await control.send(
+                Hello(
+                    proto={"min": 2, "max": 2},
+                    agent={"name": "test", "version": "0", "platform": "test"},
+                    node_id=public_key_to_b64(pub),
+                    nonce="unauth-client-nonce",
+                ).to_json()
+            )
+            server_hello = parse_envelope(await control.recv())
+            assert isinstance(server_hello, Hello)
+
             blob_bi = await conn.open_bi()
             await write_frame(blob_bi.send(), json.dumps({"sha256": sha256}))
             reply = json.loads(await read_frame(blob_bi.recv()))

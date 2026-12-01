@@ -17,6 +17,7 @@ import json
 import logging
 import re
 import secrets
+import time
 from http import HTTPStatus
 from pathlib import Path
 from typing import (
@@ -71,6 +72,7 @@ PRE_AUTH_MAX_FRAME_BYTES = 64 * 1024  # 64 KiB
 MAX_IROH_BLOB_READ_BYTES = 16 * 1024 * 1024
 
 DEFAULT_HELLO_TIMEOUT_SECS = 10.0
+DEFAULT_AUTH_TIMEOUT_SECS = 15.0
 DEFAULT_MAX_CONNECTIONS = 64
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -136,10 +138,14 @@ class Connection:
         *,
         transport_kind: str = "ws",
         is_loopback: bool = False,
+        remote_peer_id: Optional[str] = None,
+        remote_host: Optional[str] = None,
     ):
         self.transport = transport
         self.transport_kind = transport_kind
         self.is_loopback = is_loopback
+        self.remote_peer_id = remote_peer_id
+        self.remote_host = remote_host
         self.is_local_admin: bool = False
         self.subscribed_job_ids: Set[str] = set()
         self.own_nonce: Optional[str] = None
@@ -226,6 +232,8 @@ class ProtocolV1Server:
         *,
         allow_dev_origin: Optional[bool] = None,
         hello_timeout: float = DEFAULT_HELLO_TIMEOUT_SECS,
+        auth_timeout: Optional[float] = DEFAULT_AUTH_TIMEOUT_SECS,
+        loopback_auth_timeout: Optional[float] = None,
         max_connections: int = DEFAULT_MAX_CONNECTIONS,
         path_policy: Optional[object] = None,
     ):
@@ -239,6 +247,8 @@ class ProtocolV1Server:
         self._sign_nonce = sign_nonce
         self._allow_dev_origin = allow_dev_origin
         self._hello_timeout = hello_timeout
+        self._auth_timeout = auth_timeout
+        self._loopback_auth_timeout = loopback_auth_timeout
         self._max_connections = max_connections
         self._path_policy = path_policy
         self._post_auth_max_size = DEFAULT_WS_MAX_SIZE
@@ -399,12 +409,25 @@ class ProtocolV1Server:
                 pass
             return
 
+        remote_peer_id: Optional[str] = None
+        try:
+            remote_id = iroh_conn.remote_id()
+            if remote_id is not None:
+                remote_peer_id = f"iroh:{remote_id}"
+        except Exception:
+            remote_peer_id = None
+
         transport = IrohStreamTransport(
             iroh_conn,
             bi,
             max_size=min(self._post_auth_max_size, PRE_AUTH_MAX_FRAME_BYTES),
         )
-        conn = Connection(transport, transport_kind="iroh", is_loopback=False)
+        conn = Connection(
+            transport,
+            transport_kind="iroh",
+            is_loopback=False,
+            remote_peer_id=remote_peer_id,
+        )
 
         blob_task = asyncio.create_task(self._accept_iroh_blob_streams(iroh_conn, conn))
         try:
@@ -595,7 +618,10 @@ class ProtocolV1Server:
         )
         is_loopback = is_loopback_host(remote_host)
         conn = Connection(
-            WsStreamTransport(ws), transport_kind="ws", is_loopback=is_loopback
+            WsStreamTransport(ws),
+            transport_kind="ws",
+            is_loopback=is_loopback,
+            remote_host=remote_host or None,
         )
         await self._run_connection_obj(conn)
 
@@ -617,9 +643,33 @@ class ProtocolV1Server:
                 return
             if not hello_ok:
                 return
+            # Enforce the post-hello auth deadline on non-loopback connections
+            # (e.g. remote iroh). Loopback WS is exempt by default so sleap-app's
+            # local invite approval card can hold an unauthenticated loopback WS
+            # open until the user clicks Approve or Decline.
+            effective_auth_timeout = (
+                self._loopback_auth_timeout if conn.is_loopback else self._auth_timeout
+            )
+            auth_deadline = (
+                time.monotonic() + effective_auth_timeout
+                if effective_auth_timeout is not None
+                else None
+            )
             while True:
                 try:
-                    raw = await transport.recv()
+                    if not conn.authenticated and auth_deadline is not None:
+                        remaining = auth_deadline - time.monotonic()
+                        if remaining <= 0:
+                            await transport.close(code=4002, reason="auth timeout")
+                            return
+                        raw = await asyncio.wait_for(
+                            transport.recv(), timeout=remaining
+                        )
+                    else:
+                        raw = await transport.recv()
+                except asyncio.TimeoutError:
+                    await transport.close(code=4002, reason="auth timeout")
+                    return
                 except TransportClosed:
                     return
                 if (
@@ -631,6 +681,13 @@ class ProtocolV1Server:
                     )
                     return
                 await self._handle_frame(conn, raw)
+                if conn.close_after_reply:
+                    return
+                if conn.authenticated:
+                    auth_deadline = None
+                elif auth_deadline is not None and time.monotonic() >= auth_deadline:
+                    await transport.close(code=4002, reason="auth timeout")
+                    return
         finally:
             self._active_connections.discard(conn)
             self.events.unsubscribe_all(conn)

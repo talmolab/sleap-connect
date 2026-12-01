@@ -19,8 +19,9 @@ import secrets
 import sys
 import threading
 import time
+from collections import OrderedDict, deque
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+from typing import Deque, Dict, List, Optional, Sequence, Tuple, Union
 from urllib.parse import urlsplit
 
 from sleap_connect.config import PolicyConfig, load_policy
@@ -403,3 +404,81 @@ class BlobTokenManager:
         if not hmac.compare_digest(mac_str, expected_mac):
             return None
         return peer_node_id
+
+
+DEFAULT_MAX_RATE_LIMIT_BUCKETS = 1024
+
+
+class PeerFailureRateLimiter:
+    """Bounded per-peer sliding-window failure rate limiter.
+
+    Tracks failed attempts independently per peer key so a single misbehaving
+    peer cannot lock out other peers or local admin commands, while capping
+    tracked buckets to prevent unbounded memory growth under ephemeral-peer
+    floods.
+    """
+
+    def __init__(
+        self,
+        max_failures: int = 20,
+        window_secs: float = 60.0,
+        max_buckets: int = DEFAULT_MAX_RATE_LIMIT_BUCKETS,
+    ):
+        self._max = max_failures
+        self._window = float(window_secs)
+        self._max_buckets = max(1, int(max_buckets))
+        self._buckets: "OrderedDict[str, Deque[float]]" = OrderedDict()
+
+    @property
+    def bucket_count(self) -> int:
+        """Number of currently tracked peer buckets."""
+        return len(self._buckets)
+
+    def _prune_bucket(self, key: str, now: float) -> Optional[Deque[float]]:
+        bucket = self._buckets.get(key)
+        if bucket is None:
+            return None
+        cutoff = now - self._window
+        while bucket and bucket[0] < cutoff:
+            bucket.popleft()
+        if not bucket:
+            self._buckets.pop(key, None)
+            return None
+        return bucket
+
+    def _evict_if_full(self, now: float) -> None:
+        if len(self._buckets) < self._max_buckets:
+            return
+        cutoff = now - self._window
+        expired_keys = []
+        for k, q in self._buckets.items():
+            while q and q[0] < cutoff:
+                q.popleft()
+            if not q:
+                expired_keys.append(k)
+        for k in expired_keys:
+            self._buckets.pop(k, None)
+        while len(self._buckets) >= self._max_buckets:
+            self._buckets.popitem(last=False)
+
+    def is_allowed(self, key: str) -> bool:
+        """Return whether `key` is currently below the failure limit."""
+        if self._max <= 0:
+            return False
+        now = time.monotonic()
+        bucket = self._prune_bucket(key, now)
+        return bucket is None or len(bucket) < self._max
+
+    def record_failure(self, key: str) -> None:
+        """Record a failed attempt for `key` within the sliding window."""
+        if self._max <= 0:
+            return
+        now = time.monotonic()
+        bucket = self._prune_bucket(key, now)
+        if bucket is None:
+            self._evict_if_full(now)
+            bucket = deque(maxlen=self._max)
+            self._buckets[key] = bucket
+        else:
+            self._buckets.move_to_end(key)
+        bucket.append(now)

@@ -140,17 +140,35 @@ _SAFE_ENV_EXACT = frozenset(
         "LOCALAPPDATA",
         "APPDATA",
         "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMW6432",
+        "USERNAME",
+        "COMPUTERNAME",
         "SYSTEMDRIVE",
         "NUMBER_OF_PROCESSORS",
         "PROCESSOR_ARCHITECTURE",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
         "WANDB_MODE",
         "WANDB_PROJECT",
         "WANDB_ENTITY",
         "WANDB_DIR",
+        "WANDB_BASE_URL",
         "HF_HOME",
+        "HF_HUB_OFFLINE",
+        "HF_ENDPOINT",
+        "HF_HUB_CACHE",
         "TRANSFORMERS_CACHE",
         "TORCH_HOME",
         "MPLCONFIGDIR",
+        "KMP_DUPLICATE_LIB_OK",
+        "HIP_VISIBLE_DEVICES",
+        "ROCR_VISIBLE_DEVICES",
     }
 )
 _SAFE_ENV_PREFIXES = (
@@ -172,6 +190,37 @@ _SAFE_ENV_PREFIXES = (
     "SLURM_",
     "PBS_",
 )
+# Sensitive credentials blocked even when they match a broad allowlisted prefix
+# (e.g. `UV_PUBLISH_TOKEN`, `UV_INDEX_*_PASSWORD`, `UV_AUTH_*`).
+_BLOCKED_ENV_EXACT = frozenset(
+    {
+        "UV_PUBLISH_TOKEN",
+        "UV_PUBLISH_PASSWORD",
+        "UV_PUBLISH_USERNAME",
+        "UV_GITHUB_TOKEN",
+    }
+)
+_BLOCKED_ENV_PREFIXES = (
+    "UV_AUTH_",
+    "UV_PUBLISH_",
+)
+_BLOCKED_ENV_SUFFIXES = (
+    "_TOKEN",
+    "_PASSWORD",
+    "_PASSWD",
+    "_SECRET",
+    "_API_KEY",
+    "_PRIVATE_KEY",
+    "_CREDENTIALS",
+)
+
+
+def _is_blocked_env_key(upper: str) -> bool:
+    return (
+        upper in _BLOCKED_ENV_EXACT
+        or any(upper.startswith(prefix) for prefix in _BLOCKED_ENV_PREFIXES)
+        or any(upper.endswith(suffix) for suffix in _BLOCKED_ENV_SUFFIXES)
+    )
 
 
 def scrub_job_env(base_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
@@ -180,6 +229,8 @@ def scrub_job_env(base_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     safe: Dict[str, str] = {}
     for key, value in source.items():
         upper = key.upper()
+        if _is_blocked_env_key(upper):
+            continue
         if upper in _SAFE_ENV_EXACT or any(
             upper.startswith(prefix) for prefix in _SAFE_ENV_PREFIXES
         ):

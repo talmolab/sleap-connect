@@ -1217,3 +1217,89 @@ class TestJobsCliShowsTheHold:
         phrase = "waiting for a local job on this computer to finish"
         for text in (listed_text, queue_text, shown_text):
             assert (phrase in text) is hold
+
+
+class TestStatusJsonSqliteHardening:
+    """`status --json` reads `jobs.sqlite` read-only (safe under write locks) and
+    never emits raw tracebacks on unexpected sqlite/runtime exceptions.
+    """
+
+    def test_status_json_reads_counts_during_concurrent_write_lock(self, tmp_path):
+        import sqlite3
+
+        db = tmp_path / "jobs.sqlite"
+
+        async def _seed():
+            async with JobStore(db) as s:
+                await s.create_job("j-run", TrainJobSpec(config_path="/x.yaml"))
+                await s.update_state("j-run", "running")
+                await s.create_job("j-q", TrainJobSpec(config_path="/x.yaml"))
+
+        asyncio.run(_seed())
+        daemon.acquire_pidfile(tmp_path, {"mode": "managed"})
+        writer = sqlite3.connect(db)
+        try:
+            writer.execute("PRAGMA busy_timeout=5000")
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute(
+                "INSERT INTO jobs (job_id, spec_json, state, created_at, updated_at) "
+                "VALUES ('j-uncommitted', ?, 'queued', 0, 0)",
+                (TrainJobSpec(config_path="/x.yaml").to_json(),),
+            )
+            res = CliRunner().invoke(
+                v1_cli.status, ["--data-dir", str(tmp_path), "--json"]
+            )
+        finally:
+            writer.rollback()
+            writer.close()
+            daemon.release_pidfile(tmp_path)
+
+        assert res.exit_code == 0, res.output
+        assert "Traceback" not in res.stdout and "Traceback" not in res.stderr
+        payload = json.loads(res.stdout)
+        assert payload["managed_api"] == managed.MANAGED_API_VERSION
+        assert payload["workers"][0]["jobs"] == {"running": 1, "queued": 1}
+
+    def test_status_json_handles_empty_jobs_db_without_mutating_it(self, tmp_path):
+        db = tmp_path / "jobs.sqlite"
+        db.touch()
+        daemon.acquire_pidfile(tmp_path, {"mode": "managed"})
+        try:
+            res = CliRunner().invoke(
+                v1_cli.status, ["--data-dir", str(tmp_path), "--json"]
+            )
+        finally:
+            daemon.release_pidfile(tmp_path)
+
+        assert res.exit_code == 0, res.output
+        payload = json.loads(res.stdout)
+        assert payload["workers"][0]["jobs"] == {"running": 0, "queued": 0}
+        assert db.stat().st_size == 0
+
+    def test_status_json_emits_pure_json_on_unexpected_sqlite_error(
+        self, tmp_path, monkeypatch
+    ):
+        import sqlite3
+
+        daemon.acquire_pidfile(tmp_path, {"mode": "managed"})
+
+        async def _boom(_store_path):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(v1_cli, "_job_counts", _boom)
+        try:
+            (tmp_path / "jobs.sqlite").touch()
+            res = CliRunner().invoke(
+                v1_cli.status, ["--data-dir", str(tmp_path), "--json"]
+            )
+        finally:
+            daemon.release_pidfile(tmp_path)
+
+        assert res.exit_code == 1
+        assert "Traceback" not in res.stdout
+        assert "Traceback" not in res.stderr
+        payload = json.loads(res.stdout)
+        assert "error" in payload
+        assert "database is locked" in payload["error"]
+        stderr_lines = res.stderr.strip().splitlines()
+        assert len(stderr_lines) == 1 and stderr_lines[0].startswith("Error: ")

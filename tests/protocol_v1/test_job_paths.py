@@ -172,6 +172,160 @@ class TestConfigContents:
         )
         policy.check(Train(config_contents=[teacher_in]))
 
+    def test_sleap_nn_04_coordinate_losses_autoencoder_is_checked(self, layout):
+        shared, outside, *_, policy = layout
+        ae_out = (
+            "trainer_config:\n"
+            "  coordinate_losses:\n"
+            f"    autoencoder: {outside}/ae.npz\n"
+        )
+        err = _refused(policy, Train(config_contents=[ae_out]))
+        assert err.data["field"] == "trainer_config.coordinate_losses.autoencoder"
+
+        ae_in = (
+            "trainer_config:\n"
+            "  coordinate_losses:\n"
+            f"    autoencoder: {shared}/ae.npz\n"
+        )
+        policy.check(Train(config_contents=[ae_in]))
+
+    @pytest.mark.parametrize(
+        "hub_id",
+        [
+            "facebook/dinov2-small",
+            "facebook/dinov2-base",
+            "facebook/dinov3-vits16-pretrain-lvd1689m",
+            "facebook/convnextv2-nano-22k-224",
+            "timm/vit_small_patch14_dinov2.lvd142m",
+            "hf-hub:timm/vit_small_patch14_dinov2.lvd142m",
+            "vit_small_patch14_dinov2.lvd142m",
+        ],
+    )
+    def test_sleap_nn_04_hub_model_ids_are_not_flagged_as_local_paths(
+        self, layout, hub_id
+    ):
+        *_, policy = layout
+        cfg = (
+            "model_config:\n"
+            "  backbone_config:\n"
+            "    dinov2_windowed:\n"
+            f"      weights: {hub_id}\n"
+            "    pretrained:\n"
+            f"      model_name: {hub_id}\n"
+            "trainer_config:\n"
+            "  gram_anchoring:\n"
+            f"    teacher_model_name: {hub_id}\n"
+        )
+        policy.check(Train(config_contents=[cfg]))
+
+    def test_sleap_nn_04_local_model_paths_are_checked(self, layout, monkeypatch):
+        shared, outside, *_, policy = layout
+
+        # 1) dinov2_windowed.weights (absolute, local-dir, relative)
+        for bad in (
+            f"{outside}/dinov2",
+            f"local-dir:{outside}/dinov2",
+            "../outside/dinov2",
+            "~/secret-dinov2",
+        ):
+            cfg = (
+                "model_config:\n"
+                "  backbone_config:\n"
+                "    dinov2_windowed:\n"
+                f"      weights: {bad}\n"
+            )
+            err = _refused(policy, Train(config_contents=[cfg]))
+            assert (
+                err.data["field"]
+                == "model_config.backbone_config.dinov2_windowed.weights"
+            )
+
+        policy.check(
+            Train(
+                config_contents=[
+                    "model_config:\n"
+                    "  backbone_config:\n"
+                    "    dinov2_windowed:\n"
+                    f"      weights: {shared}/dinov2\n"
+                ]
+            )
+        )
+
+        # 2) pretrained.model_name (absolute, local-dir, existing two-segment relative dir)
+        for bad in (
+            f"{outside}/pretrained",
+            f"local-dir:{outside}/pretrained",
+            "./local_pretrained",
+        ):
+            cfg = (
+                "model_config:\n"
+                "  backbone_config:\n"
+                "    pretrained:\n"
+                f"      model_name: {bad}\n"
+            )
+            err = _refused(policy, Train(config_contents=[cfg]))
+            assert (
+                err.data["field"]
+                == "model_config.backbone_config.pretrained.model_name"
+            )
+
+        # Even a two-segment `org/repo`-shaped name is checked if it exists on disk!
+        (outside / "org" / "repo").mkdir(parents=True)
+        monkeypatch.chdir(outside)
+        err_rel = _refused(
+            policy,
+            Train(
+                config_contents=[
+                    "model_config:\n"
+                    "  backbone_config:\n"
+                    "    pretrained:\n"
+                    "      model_name: org/repo\n"
+                ]
+            ),
+        )
+        assert (
+            err_rel.data["field"]
+            == "model_config.backbone_config.pretrained.model_name"
+        )
+
+        policy.check(
+            Train(
+                config_contents=[
+                    "model_config:\n"
+                    "  backbone_config:\n"
+                    "    pretrained:\n"
+                    f"      model_name: {shared}/pretrained\n"
+                ]
+            )
+        )
+
+        # 3) gram_anchoring.teacher_model_name
+        for bad in (
+            f"{outside}/teacher",
+            f"local-dir:{outside}/teacher",
+            "a/b/c",
+        ):
+            cfg = (
+                "trainer_config:\n"
+                "  gram_anchoring:\n"
+                f"    teacher_model_name: {bad}\n"
+            )
+            err = _refused(policy, Train(config_contents=[cfg]))
+            assert (
+                err.data["field"]
+                == "trainer_config.gram_anchoring.teacher_model_name"
+            )
+
+        policy.check(
+            Train(
+                config_contents=[
+                    "trainer_config:\n"
+                    "  gram_anchoring:\n"
+                    f"    teacher_model_name: {shared}/teacher\n"
+                ]
+            )
+        )
+
     def test_path_mappings_apply_before_checking(self, layout):
         shared, *_, policy = layout
         cfg = self._cfg(test_file_path="/Volumes/lab/t.mp4")

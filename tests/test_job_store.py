@@ -306,3 +306,56 @@ class TestZmqPorts:
             await store.create_job("new-job", spec)
             await store.set_zmq_ports("new-job", {"controller": 9200, "publish": 9201})
             assert (await store.get_job("new-job")).zmq_ports["publish"] == 9201
+
+
+class TestWalAndReadOnlyMode:
+    """Tests for WAL journal mode, busy_timeout, and read-only queries."""
+
+    async def test_connect_enables_wal_and_busy_timeout(self, tmp_path):
+        db = tmp_path / "jobs.sqlite"
+        async with JobStore(db) as store:
+            cur_mode = await store._conn.execute("PRAGMA journal_mode")
+            (mode,) = await cur_mode.fetchone()
+            cur_busy = await store._conn.execute("PRAGMA busy_timeout")
+            (busy_ms,) = await cur_busy.fetchone()
+        assert mode.lower() == "wal"
+        assert busy_ms == 5000
+
+    async def test_read_only_count_succeeds_during_concurrent_write_lock(
+        self, tmp_path, spec
+    ):
+        import sqlite3
+
+        db = tmp_path / "jobs.sqlite"
+        async with JobStore(db) as store:
+            await store.create_job("job-run", spec)
+            await store.update_state("job-run", "running")
+            await store.create_job("job-q", spec)
+
+        # Hold an open write transaction in a separate connection.
+        writer = sqlite3.connect(db)
+        try:
+            writer.execute("PRAGMA busy_timeout=5000")
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute(
+                "INSERT INTO jobs (job_id, spec_json, state, created_at, updated_at) "
+                "VALUES ('job-uncommitted', ?, 'queued', 0, 0)",
+                (spec.to_json(),),
+            )
+            async with JobStore(db, read_only=True) as ro:
+                counts = await ro.count_by_state()
+                jobs = await ro.list_jobs()
+            assert counts == {"running": 1, "queued": 1}
+            assert len(jobs) == 2
+        finally:
+            writer.rollback()
+            writer.close()
+
+    async def test_read_only_handles_empty_db_without_writing_schema(self, tmp_path):
+        db = tmp_path / "empty.sqlite"
+        db.touch()
+        async with JobStore(db, read_only=True) as ro:
+            assert await ro.count_by_state() == {}
+            assert await ro.list_jobs() == []
+            assert await ro.get_job("missing") is None
+        assert db.stat().st_size == 0

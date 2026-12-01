@@ -8,13 +8,14 @@ import os
 import secrets
 import sys
 import time
-from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Deque, Dict, Iterator, List, Optional, Union
+from typing import Dict, Iterator, List, Optional, Union
 
 from sleap_connect.protocol_v1.security import (
+    DEFAULT_MAX_RATE_LIMIT_BUCKETS,
+    PeerFailureRateLimiter,
     atomic_write_secret,
     ensure_dir_0700,
     restrict_file_0600,
@@ -102,13 +103,18 @@ class PendingPairings:
         *,
         max_failed_claims: int = DEFAULT_MAX_FAILED_CLAIMS,
         claim_window_secs: float = DEFAULT_CLAIM_WINDOW_SECS,
+        max_rate_limit_buckets: int = DEFAULT_MAX_RATE_LIMIT_BUCKETS,
     ):
         self._ttl_secs = ttl_secs
         self._path = Path(path) if path is not None else None
         self._secrets: Dict[str, float] = self._load() if self._path else {}
         self._max_failed_claims = max_failed_claims
         self._claim_window_secs = claim_window_secs
-        self._failed_claims: Deque[float] = deque()
+        self._rate_limiter = PeerFailureRateLimiter(
+            max_failures=max_failed_claims,
+            window_secs=claim_window_secs,
+            max_buckets=max_rate_limit_buckets,
+        )
 
     def create(
         self, node_id: str, addrs: List[str], iroh: Optional[dict] = None
@@ -179,19 +185,11 @@ class PendingPairings:
             self._prune_expired()
             return self._find_constant_time(secret) is not None
 
-    def _check_rate_limit(self) -> bool:
-        now = time.monotonic()
-        cutoff = now - self._claim_window_secs
-        while self._failed_claims and self._failed_claims[0] < cutoff:
-            self._failed_claims.popleft()
-        return len(self._failed_claims) < self._max_failed_claims
+    def _check_rate_limit(self, peer_key: str) -> bool:
+        return self._rate_limiter.is_allowed(peer_key)
 
-    def _record_failed_claim(self) -> None:
-        now = time.monotonic()
-        cutoff = now - self._claim_window_secs
-        while self._failed_claims and self._failed_claims[0] < cutoff:
-            self._failed_claims.popleft()
-        self._failed_claims.append(now)
+    def _record_failed_claim(self, peer_key: str) -> None:
+        self._rate_limiter.record_failure(peer_key)
 
     def _find_constant_time(self, candidate: str) -> Optional[str]:
         """Look up `candidate` across `self._secrets` using `hmac.compare_digest`."""
@@ -203,13 +201,16 @@ class PendingPairings:
                 matched = key
         return matched
 
-    def claim(self, secret: str) -> bool:
+    def claim(self, secret: str, *, peer_key: Optional[str] = None) -> bool:
         """Consume a pairing secret if valid and unexpired (file-locked, constant-time).
 
         Only rewrites the backing file when an entry is actually mutated (never
-        rewrites on unknown secret guesses).
+        rewrites on unknown secret guesses). Failed claim attempts are tracked
+        per `peer_key` (falling back to a default bucket when omitted) so one
+        misbehaving remote peer cannot lock out other peers.
         """
-        if not self._check_rate_limit():
+        bucket = peer_key if peer_key is not None else "__default__"
+        if not self._check_rate_limit(bucket):
             return False
 
         with _file_lock(self._path):
@@ -218,7 +219,7 @@ class PendingPairings:
 
             match_key = self._find_constant_time(secret)
             if match_key is None:
-                self._record_failed_claim()
+                self._record_failed_claim(bucket)
                 return False
 
             expires_at = self._secrets.pop(match_key, None)
@@ -226,7 +227,7 @@ class PendingPairings:
                 self._save()
 
         if expires_at is None or time.time() > expires_at:
-            self._record_failed_claim()
+            self._record_failed_claim(bucket)
             return False
         return True
 

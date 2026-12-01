@@ -12,6 +12,7 @@ say, a system library it needs (libEGL for skia) is missing — so `serve`
 and `doctor` can say so before a job fails on it.
 """
 
+import importlib.metadata
 import json
 import re
 import shutil
@@ -143,6 +144,41 @@ def compare_pep440(a: Optional[str], b: Optional[str]) -> Optional[int]:
     return -1 if ka < kb else (1 if ka > kb else 0)
 
 
+def is_prerelease_version(version: Optional[str]) -> bool:
+    """Whether `version` is a PEP 440 prerelease (alpha, beta, rc, or dev)."""
+    parsed = parse_pep440(version)
+    if parsed is None:
+        return False
+    # stage: -1=dev, 0=a, 1=b, 2=rc, 3=final, 4=post; dev_key[0]==0 means .devN suffix.
+    return parsed[1] < 3 or parsed[3][0] == 0
+
+
+def sleap_connect_version() -> Optional[str]:
+    """Return the installed `sleap-connect` (or `sleap-rtc`) version, or None."""
+    for dist_name in ("sleap-connect", "sleap-rtc"):
+        try:
+            return importlib.metadata.version(dist_name)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+    return None
+
+
+def sleap_connect_package_spec(
+    extra: Optional[str] = None, *, version: Optional[str] = None
+) -> str:
+    """Package requirement for user-facing `uvx` / `uv tool install` hints.
+
+    Includes `>=<version>` when running a prerelease (e.g. `0.1.0a0`) so `uv`
+    resolves the prerelease line instead of an older stable PyPI version.
+    """
+    ver = sleap_connect_version() if version is None else version
+    pkg = f"sleap-connect[{extra}]" if extra else "sleap-connect"
+    if ver and is_prerelease_version(ver):
+        public_ver = ver.strip().split("+", 1)[0]
+        return f"{pkg}>={public_ver}"
+    return pkg
+
+
 def sleap_nn_supports_predict(version: Optional[str] = None) -> bool:
     """Whether `sleap-nn` supports the unified `predict` subcommand (>= 0.3.2).
 
@@ -248,8 +284,9 @@ class SleapNNCheck:
     def hint(self) -> Optional[str]:
         """What to do about a problem, in a sentence."""
         if self.path is None:
+            spec = sleap_connect_package_spec("nn")
             return (
-                'Install it with the worker: uv tool install "sleap-connect[nn]" '
+                f'Install it with the worker: uv tool install "{spec}" '
                 "--torch-backend auto --reinstall"
             )
         if self.error and "cannot open shared object file" in self.error:
