@@ -6,7 +6,9 @@ they work whether or not the worker is running. `jobs stop` and `jobs
 cancel` need the running worker (it owns the job processes and the queue):
 they connect to it as a local client, authenticating with the worker's
 own identity key, which the worker trusts without pairing (see
-`AuthMethods._is_self`).
+`AuthMethods._is_self`). `jobs cancel --force` / `--stale` are the way out
+when the worker is down or hung: they kill the job's processes and update
+the job store directly.
 """
 
 import asyncio
@@ -19,6 +21,7 @@ from typing import Dict, List, Optional, Tuple
 
 import rich_click as click
 
+from sleap_connect.jobs.process import is_alive, kill_job
 from sleap_connect.jobs.spec import TrackJobSpec, TrainJobSpec
 from sleap_connect.jobs.store import TERMINAL_STATES, JobRecord, JobStore
 from sleap_connect.protocol_v1 import daemon
@@ -620,9 +623,10 @@ def _worker_address(data_dir: Path) -> str:
     """The running worker's WS address, from its pidfile."""
     if daemon.read_running(data_dir) is None:
         raise WorkerNotRunning(
-            f"No worker is running against {data_dir}, so there's nothing to stop "
-            "or cancel: jobs only run while it does. Start it with "
-            f"'sleap-connect serve{_data_dir_arg(data_dir)}'."
+            f"No worker is running against {data_dir}. Start it with "
+            f"'sleap-connect serve{_data_dir_arg(data_dir)}', or end a job left "
+            f"running with 'sleap-connect jobs cancel --force ID"
+            f"{_data_dir_arg(data_dir)}'."
         )
     details = daemon.read_details(data_dir)
     host = details.get("host") or "127.0.0.1"
@@ -763,6 +767,59 @@ def _end_jobs(data_dir: Path, records: List[JobRecord], mode: str) -> None:
         raise SystemExit(1)
 
 
+def _process_running(record: JobRecord) -> bool:
+    return (
+        record.pid is not None
+        and record.process_started_at is not None
+        and is_alive(record.pid, record.process_started_at)
+    )
+
+
+async def _record_end(data_dir: Path, job_id: str, state: str, detail: str) -> None:
+    async with JobStore(job_store_path(data_dir)) as store:
+        await store.update_state(job_id, state, error=detail)
+        await store.append_event(
+            job_id, "job.status", {"state": state, "detail": detail}
+        )
+
+
+def _force_end_jobs(
+    data_dir: Path, records: List[JobRecord], worker_running: bool = False
+) -> None:
+    """End `records` without the worker: kill each job's processes, then
+    record it as canceled (or failed, if nothing of it was still running).
+    """
+    for r in records:
+        if r.state in TERMINAL_STATES:
+            click.echo(f"Job {r.job_id} already {r.state}.")
+            continue
+        if r.state == "queued" and worker_running:
+            # Marking it here wouldn't take it out of the worker's queue.
+            click.echo(
+                f"Job {r.job_id} is waiting in the running worker's queue; cancel "
+                f"it with 'sleap-connect jobs cancel {r.job_id}'."
+            )
+            continue
+        killed = 0
+        if r.pid is not None and r.process_started_at is not None:
+            killed = kill_job(r.pid, r.process_started_at)
+        if killed:
+            state, detail = "canceled", "canceled with --force"
+        elif r.state == "queued":
+            state, detail = "canceled", "canceled before it started"
+        else:
+            state, detail = (
+                "failed",
+                "job's process was no longer running (the worker crashed or "
+                "was stopped mid-job)",
+            )
+        asyncio.run(_record_end(data_dir, r.job_id, state, detail))
+        if state == "failed":
+            click.echo(f"Job {r.job_id} failed: its process was already gone.")
+        else:
+            click.echo(f"Job {r.job_id} canceled.")
+
+
 # --- `jobs stop` / `jobs cancel` ---------------------------------------------
 
 
@@ -793,6 +850,18 @@ def jobs_stop(ctx: click.Context, job_id: str, data_dir: Optional[str]):
     is_flag=True,
     help="Cancel every job waiting in the queue (not the running one).",
 )
+@click.option(
+    "--force",
+    is_flag=True,
+    help="Don't go through the worker: kill the jobs' processes and mark them "
+    "ended. For a job stuck running after the worker crashed or hung.",
+)
+@click.option(
+    "--stale",
+    is_flag=True,
+    help="Force-cancel every job still recorded as running while the worker "
+    "isn't running.",
+)
 @click.option("--yes", "-y", is_flag=True, help="Don't ask for confirmation.")
 @_DATA_DIR_OPTION
 @click.pass_context
@@ -800,23 +869,58 @@ def jobs_cancel(
     ctx: click.Context,
     job_ids: tuple,
     queued: bool,
+    force: bool,
+    stale: bool,
     yes: bool,
     data_dir: Optional[str],
 ):
     """Cancel jobs: end a running one now, or take waiting ones off the queue.
 
     A canceled training job keeps nothing; to keep the best model so far, use
-    'sleap-connect jobs stop'. Needs the worker running. JOB_IDS may be unique
-    prefixes.
+    'sleap-connect jobs stop'. Needs the worker running, except with --force or
+    --stale, which end jobs the worker can't (it crashed or hangs, and a job is
+    stuck running). JOB_IDS may be unique prefixes.
 
     Examples:
         sleap-connect jobs cancel job_Xy12
         sleap-connect jobs cancel --queued
+        sleap-connect jobs cancel --force job_Xy12
+        sleap-connect jobs cancel --stale
     """
     data_dir_path = _parent_data_dir(ctx, data_dir)
-    if queued == bool(job_ids):
-        raise click.UsageError("Name the jobs to cancel, or pass --queued.")
+    if sum((bool(job_ids), queued, stale)) != 1:
+        raise click.UsageError("Name the jobs to cancel, or pass --queued or --stale.")
+    if force and not job_ids:
+        raise click.UsageError("--force needs the IDs of the jobs to cancel.")
     records = _load_jobs(data_dir_path)
+
+    if stale:
+        if daemon.read_running(data_dir_path) is not None:
+            raise click.ClickException(
+                "The worker is running, so its jobs aren't stale. Cancel one with "
+                "'sleap-connect jobs cancel ID', or, if the worker doesn't respond, "
+                "'sleap-connect jobs cancel --force ID'."
+            )
+        chosen = [r for r in _queue(records) if r.state == "running"]
+        if not chosen:
+            click.echo("No jobs are stuck running.")
+            return
+        if not yes:
+            listing = "\n".join(
+                f"  {r.job_id}  {_kind(r)}  {_model(r)}  "
+                + ("process still running" if _process_running(r) else "process gone")
+                for r in chosen
+            )
+            n = len(chosen)
+            if not click.confirm(
+                f"The worker isn't running. Cancel {n} job{'s' if n != 1 else ''} "
+                f"left running?\n{listing}\n",
+                default=False,
+            ):
+                click.echo("Nothing canceled.")
+                return
+        _force_end_jobs(data_dir_path, chosen)
+        return
 
     if queued:
         chosen = [r for r in _queue(records) if r.state == "queued"]
@@ -843,4 +947,17 @@ def jobs_cancel(
             record = _find_job(records, target)
             if record not in chosen:
                 chosen.append(record)
+    if force:
+        worker_running = daemon.read_running(data_dir_path) is not None
+        if worker_running:
+            click.echo(
+                click.style(
+                    "The worker is running; if it still answers, 'sleap-connect "
+                    "jobs cancel' without --force is cleaner.",
+                    fg="yellow",
+                ),
+                err=True,
+            )
+        _force_end_jobs(data_dir_path, chosen, worker_running)
+        return
     _end_jobs(data_dir_path, chosen, "cancel")

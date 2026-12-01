@@ -541,3 +541,107 @@ asyncio.run(main())  # exits with that task still pending, like serve shutting d
                     proc.kill()
             except psutil.NoSuchProcess:
                 pass
+
+
+# A job whose main process exits on SIGTERM but leaves a child that ignores
+# it (like a data-loader or DDP worker slow to shut down). Logs the child's
+# PID once the child has installed its handler.
+_JOB_WITH_STUBBORN_CHILD = (
+    "import subprocess, sys, time\n"
+    "child = subprocess.Popen([sys.executable, '-c', "
+    "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+    'print("ready", flush=True); time.sleep(60)\'], stdout=subprocess.PIPE)\n'
+    "child.stdout.readline()\n"
+    "print('child', child.pid, flush=True)\n"
+    "time.sleep(60)\n"
+)
+
+
+async def _spawn_job_with_stubborn_child(store, spec, tmp_path):
+    """Spawn it as the worker does; returns (process, the child's PID)."""
+    import time
+
+    await store.create_job("job-1", spec)
+    log_path = tmp_path / "job-1.log"
+    process = await spawn_detached(
+        [sys.executable, "-c", _JOB_WITH_STUBBORN_CHILD],
+        job_id="job-1",
+        store=store,
+        log_path=log_path,
+    )
+    deadline = time.monotonic() + 10
+    while "child" not in (log_path.read_text() if log_path.exists() else ""):
+        assert time.monotonic() < deadline, "job never started its child"
+        await asyncio.sleep(0.05)
+    return process, int(log_path.read_text().split("child", 1)[1].split()[0])
+
+
+def _running(pid) -> bool:
+    import psutil
+
+    try:
+        return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return False
+
+
+def _kill(pid) -> None:
+    import psutil
+
+    try:
+        psutil.Process(pid).kill()
+    except psutil.NoSuchProcess:
+        pass
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+class TestCancelReachesTheWholeJob:
+    async def test_cancel_kills_a_child_left_after_the_job_exits(
+        self, store, spec, tmp_path, monkeypatch
+    ):
+        """The wrapper exits as soon as the job's main process does; the
+        SIGKILL escalation used to give up then, leaving the child running
+        (and holding the GPU) while the job showed as canceled.
+        """
+        import sleap_connect.jobs.process as process_module
+
+        monkeypatch.setattr(process_module, "_CANCEL_GRACE_SECS", 0.5)
+        process, child = await _spawn_job_with_stubborn_child(store, spec, tmp_path)
+        try:
+            process_module.send_cancel_signal(process.pid)
+            assert await asyncio.wait_for(process.wait(), 5) == -signal.SIGTERM
+            await asyncio.sleep(1.5)
+
+            assert not _running(child)
+        finally:
+            _kill(child)
+
+    async def test_kill_job_ends_every_process_without_a_worker(
+        self, store, spec, tmp_path, monkeypatch
+    ):
+        import sleap_connect.jobs.process as process_module
+
+        monkeypatch.setattr(process_module, "_CANCEL_GRACE_SECS", 0.5)
+        process, child = await _spawn_job_with_stubborn_child(store, spec, tmp_path)
+        record = await store.get_job("job-1")
+        try:
+            killed = await asyncio.to_thread(
+                process_module.kill_job, record.pid, record.process_started_at
+            )
+            await asyncio.wait_for(process.wait(), 5)
+
+            assert killed == 3  # wrapper, job, child
+            assert not _running(child)
+        finally:
+            _kill(child)
+
+    def test_a_reused_pid_is_not_the_job(self):
+        import psutil
+
+        import sleap_connect.jobs.process as process_module
+
+        # Our own PID, recorded as started long before this process was.
+        started_at = psutil.Process().create_time() - 3600
+
+        assert process_module.job_processes(os.getpid(), started_at) == []
+        assert process_module.kill_job(os.getpid(), started_at) == 0
