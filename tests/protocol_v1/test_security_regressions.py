@@ -1602,6 +1602,7 @@ class TestAlphaAuthAndDeadlineHardening:
             sign_nonce=identity.sign,
             hello_timeout=2.0,
             auth_timeout=0.4,
+            loopback_auth_timeout=0.4,
             max_connections=1,
         )
         AuthMethods(srv, identity, trust, pending)
@@ -1701,3 +1702,184 @@ class TestAlphaAuthAndDeadlineHardening:
             serve_task.cancel()
             ws_server.close()
             await ws_server.wait_closed()
+
+    async def test_loopback_ws_is_exempt_from_default_auth_timeout_for_local_pairing_approval(
+        self, tmp_path
+    ):
+        """Loopback WS stays open past `auth_timeout` by default (for local `sleap2` approval),
+        while remote iroh still enforces `auth_timeout` and frees its slot.
+        """
+        identity = WorkerIdentity(tmp_path / "identity.json")
+        trust = TrustStore(tmp_path / "devices.sqlite")
+        pending = PendingPairings()
+        priv, node_id = _gen_client()
+        ticket = pending.create(identity.node_id, [])
+
+        # Default loopback_auth_timeout=None exempts loopback WS; remote iroh enforces 0.25s.
+        srv = ProtocolV1Server(
+            node_id=identity.node_id,
+            sign_nonce=identity.sign,
+            hello_timeout=2.0,
+            auth_timeout=0.25,
+            max_connections=4,
+        )
+        AuthMethods(srv, identity, trust, pending)
+
+        async def _echo(params, conn):
+            return {"ok": True}
+
+        srv.register("test.echo", _echo)
+
+        ws_server = await srv.serve("127.0.0.1", 0)
+        port = ws_server.sockets[0].getsockname()[1]
+
+        server_ep = await iroh.Endpoint.bind(
+            iroh.EndpointOptions(preset=iroh.preset_minimal(), alpns=[ALPN])
+        )
+        for _ in range(100):
+            if server_ep.addr().direct_addresses():
+                break
+            await asyncio.sleep(0.02)
+        serve_task = asyncio.create_task(srv.serve_iroh(server_ep))
+        client_ep = await iroh.Endpoint.bind(
+            iroh.EndpointOptions(preset=iroh.preset_minimal())
+        )
+        try:
+            # 1) Loopback WS completes hello and waits past auth_timeout=0.25s
+            #    (simulating human approval of the local sleap2 card), then pairs cleanly.
+            ws_local, h_local = await _ws_hello(port, node_id)
+            await asyncio.sleep(0.45)
+            sig = sign_nonce(priv, pair_claim_payload(h_local.nonce, ticket.secret))
+            pair_res = await _ws_call(
+                ws_local,
+                1,
+                "pair.claim",
+                {"secret": ticket.secret, "node_id": node_id, "sig": sig},
+            )
+            assert pair_res.result == {}
+            assert (await _ws_call(ws_local, 2, "test.echo")).result == {"ok": True}
+            await ws_local.close()
+
+            # 2) On the exact same server, remote iroh enforces auth_timeout=0.25s.
+            iroh_conn = await client_ep.connect(server_ep.addr(), ALPN)
+            iroh_tr = IrohStreamTransport(iroh_conn, await iroh_conn.open_bi())
+            await iroh_tr.send(
+                Hello(
+                    proto={"min": 2, "max": 2},
+                    agent={},
+                    node_id=node_id,
+                    nonce="iroh-still-enforced",
+                ).to_json()
+            )
+            _ = parse_envelope(await iroh_tr.recv())
+            from sleap_connect.protocol_v1.server import TransportClosed
+
+            with pytest.raises(TransportClosed):
+                await asyncio.wait_for(iroh_tr.recv(), timeout=2.0)
+            for _ in range(50):
+                if len(srv._active_connections) == 0:
+                    break
+                await asyncio.sleep(0.02)
+            assert len(srv._active_connections) == 0
+        finally:
+            await client_ep.close()
+            await server_ep.close()
+            serve_task.cancel()
+            ws_server.close()
+            await ws_server.wait_closed()
+
+    async def test_clients_leave_and_revocation_after_auth_timeout_close_once_with_4001_only(
+        self, tmp_path
+    ):
+        """After authentication disarms `auth_deadline`, `clients.leave` or unpair revocation
+        past the original timeout closes once with `(4001, 'auth.untrusted')`, never `4002`.
+        """
+        from sleap_connect.protocol_v1.server import Connection, TransportClosed
+
+        class _SpyTransport:
+            def __init__(self):
+                self.inbound: asyncio.Queue[str | None] = asyncio.Queue()
+                self.outbound: asyncio.Queue[str] = asyncio.Queue()
+                self.close_calls: list[tuple[int, str]] = []
+
+            async def send(self, data: str) -> None:
+                await self.outbound.put(data)
+
+            async def recv(self) -> str:
+                item = await self.inbound.get()
+                if item is None:
+                    raise TransportClosed()
+                return item
+
+            async def close(self, code: int = 1000, reason: str = "") -> None:
+                self.close_calls.append((code, reason))
+                await self.inbound.put(None)
+
+        identity = WorkerIdentity(tmp_path / "identity.json")
+        trust = TrustStore(tmp_path / "devices.sqlite")
+        pending = PendingPairings()
+        srv = ProtocolV1Server(
+            node_id=identity.node_id,
+            sign_nonce=identity.sign,
+            hello_timeout=2.0,
+            auth_timeout=0.15,
+        )
+        AuthMethods(srv, identity, trust, pending)
+
+        async def _echo(params, conn):
+            return {"ok": True}
+
+        srv.register("test.echo", _echo)
+
+        async def _run_scenario(mode: str) -> None:
+            priv, node_id = _gen_client()
+            trust.add_trusted(node_id)
+            spy = _SpyTransport()
+            conn = Connection(spy, transport_kind="iroh", is_loopback=False)
+            runner_task = asyncio.create_task(srv._run_connection_obj(conn))
+            try:
+                await spy.inbound.put(
+                    Hello(
+                        proto={"min": 2, "max": 2},
+                        agent={},
+                        node_id=node_id,
+                        nonce=f"nonce-{mode}",
+                    ).to_json()
+                )
+                server_hello = parse_envelope(
+                    await asyncio.wait_for(spy.outbound.get(), timeout=2.0)
+                )
+                sig = sign_nonce(priv, client_auth_payload(server_hello.nonce))
+                await spy.inbound.put(
+                    Req(id=1, method="auth.prove", params={"sig": sig}).to_json()
+                )
+                auth_reply = parse_envelope(
+                    await asyncio.wait_for(spy.outbound.get(), timeout=2.0)
+                )
+                assert auth_reply.result == {}
+
+                # Sleep well past auth_timeout=0.15s before leaving / revoking.
+                await asyncio.sleep(0.25)
+
+                if mode == "leave":
+                    await spy.inbound.put(Req(id=2, method="clients.leave").to_json())
+                    leave_reply = parse_envelope(
+                        await asyncio.wait_for(spy.outbound.get(), timeout=2.0)
+                    )
+                    assert leave_reply.result == {"removed": True}
+                else:
+                    trust.remove([node_id])
+                    await spy.inbound.put(Req(id=2, method="test.echo").to_json())
+                    rev_reply = parse_envelope(
+                        await asyncio.wait_for(spy.outbound.get(), timeout=2.0)
+                    )
+                    assert rev_reply.error["code"] == "auth.untrusted"
+
+                await asyncio.wait_for(runner_task, timeout=2.0)
+                assert spy.close_calls == [(4001, "auth.untrusted")]
+            finally:
+                if not runner_task.done():
+                    runner_task.cancel()
+
+        await _run_scenario("leave")
+        await _run_scenario("revoke")

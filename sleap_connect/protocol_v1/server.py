@@ -233,6 +233,7 @@ class ProtocolV1Server:
         allow_dev_origin: Optional[bool] = None,
         hello_timeout: float = DEFAULT_HELLO_TIMEOUT_SECS,
         auth_timeout: Optional[float] = DEFAULT_AUTH_TIMEOUT_SECS,
+        loopback_auth_timeout: Optional[float] = None,
         max_connections: int = DEFAULT_MAX_CONNECTIONS,
         path_policy: Optional[object] = None,
     ):
@@ -247,6 +248,7 @@ class ProtocolV1Server:
         self._allow_dev_origin = allow_dev_origin
         self._hello_timeout = hello_timeout
         self._auth_timeout = auth_timeout
+        self._loopback_auth_timeout = loopback_auth_timeout
         self._max_connections = max_connections
         self._path_policy = path_policy
         self._post_auth_max_size = DEFAULT_WS_MAX_SIZE
@@ -641,9 +643,16 @@ class ProtocolV1Server:
                 return
             if not hello_ok:
                 return
+            # Enforce the post-hello auth deadline on non-loopback connections
+            # (e.g. remote iroh). Loopback WS is exempt by default so sleap-app's
+            # local invite approval card can hold an unauthenticated loopback WS
+            # open until the user clicks Approve or Decline.
+            effective_auth_timeout = (
+                self._loopback_auth_timeout if conn.is_loopback else self._auth_timeout
+            )
             auth_deadline = (
-                time.monotonic() + self._auth_timeout
-                if self._auth_timeout is not None
+                time.monotonic() + effective_auth_timeout
+                if effective_auth_timeout is not None
                 else None
             )
             while True:
@@ -672,11 +681,11 @@ class ProtocolV1Server:
                     )
                     return
                 await self._handle_frame(conn, raw)
-                if (
-                    not conn.authenticated
-                    and auth_deadline is not None
-                    and time.monotonic() >= auth_deadline
-                ):
+                if conn.close_after_reply:
+                    return
+                if conn.authenticated:
+                    auth_deadline = None
+                elif auth_deadline is not None and time.monotonic() >= auth_deadline:
                     await transport.close(code=4002, reason="auth timeout")
                     return
         finally:
