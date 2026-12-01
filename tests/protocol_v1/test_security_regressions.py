@@ -440,25 +440,98 @@ class TestC2HydraYamlAndEnvHardening:
             "CUDA_VISIBLE_DEVICES": "0,1",
             "SLURM_JOB_ID": "42",
             "VIRTUAL_ENV": "/opt/venv",
+            "UV_CACHE_DIR": "/tmp/uv-cache",
+            "UV_PYTHON": "3.11",
+            # Newly allowlisted proxy / TLS / HF / W&B / OpenMP / ROCm / Windows vars
+            "HTTP_PROXY": "http://proxy.corp:8080",
+            "HTTPS_PROXY": "http://proxy.corp:8443",
+            "NO_PROXY": "localhost,127.0.0.1",
+            "http_proxy": "http://proxy.corp:8080",
+            "https_proxy": "http://proxy.corp:8443",
+            "no_proxy": "localhost,127.0.0.1",
+            "SSL_CERT_FILE": "/etc/ssl/corp.pem",
+            "REQUESTS_CA_BUNDLE": "/etc/ssl/corp.pem",
+            "CURL_CA_BUNDLE": "/etc/ssl/corp.pem",
+            "HF_HUB_OFFLINE": "1",
+            "HF_ENDPOINT": "https://hf-mirror.internal",
+            "HF_HUB_CACHE": "/cache/hf/hub",
+            "HF_HOME": "/cache/hf",
+            "WANDB_BASE_URL": "https://wandb.internal",
+            "KMP_DUPLICATE_LIB_OK": "TRUE",
+            "HIP_VISIBLE_DEVICES": "0",
+            "ROCR_VISIBLE_DEVICES": "0,1",
+            "USERNAME": "researcher",
+            "ProgramFiles": r"C:\Program Files",
+            "ProgramFiles(x86)": r"C:\Program Files (x86)",
+            "ProgramW6432": r"C:\Program Files",
+            "COMPUTERNAME": "GPU-WORKSTATION",
+            # Secrets that MUST stay stripped (including sensitive UV_* vars)
             "AWS_SECRET_ACCESS_KEY": "super-secret",
             "HF_TOKEN": "hf_secret",
             "WANDB_API_KEY": "wandb_secret",
             "SLEAP_CONNECT_PAIR": "sleap2secret",
             "GITHUB_TOKEN": "ghp_secret",
+            "UV_PUBLISH_TOKEN": "pypi-secret-token",
+            "UV_PUBLISH_PASSWORD": "pypi-password",
+            "UV_PUBLISH_USERNAME": "__token__",
+            "UV_INDEX_PRIVATE_PASSWORD": "corp-index-password",
+            "UV_INDEX_CORP_TOKEN": "corp-index-token",
+            "UV_AUTH_TOKEN": "uv-auth-secret",
+            "UV_AUTH_HELPER": "/usr/local/bin/secret-helper",
+            "UV_GITHUB_TOKEN": "ghp_uv_secret",
+            "CONDA_TOKEN": "conda-secret",
         }
         clean = scrub_job_env(dirty)
-        assert clean["PATH"] == "/usr/bin"
-        assert clean["CUDA_VISIBLE_DEVICES"] == "0,1"
-        assert clean["SLURM_JOB_ID"] == "42"
-        assert clean["VIRTUAL_ENV"] == "/opt/venv"
+        for allowed_key in (
+            "PATH",
+            "HOME",
+            "CUDA_VISIBLE_DEVICES",
+            "SLURM_JOB_ID",
+            "VIRTUAL_ENV",
+            "UV_CACHE_DIR",
+            "UV_PYTHON",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "no_proxy",
+            "SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
+            "HF_HUB_OFFLINE",
+            "HF_ENDPOINT",
+            "HF_HUB_CACHE",
+            "HF_HOME",
+            "WANDB_BASE_URL",
+            "KMP_DUPLICATE_LIB_OK",
+            "HIP_VISIBLE_DEVICES",
+            "ROCR_VISIBLE_DEVICES",
+            "USERNAME",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramW6432",
+            "COMPUTERNAME",
+        ):
+            assert clean[allowed_key] == dirty[allowed_key], allowed_key
+
         for secret_key in (
             "AWS_SECRET_ACCESS_KEY",
             "HF_TOKEN",
             "WANDB_API_KEY",
             "SLEAP_CONNECT_PAIR",
             "GITHUB_TOKEN",
+            "UV_PUBLISH_TOKEN",
+            "UV_PUBLISH_PASSWORD",
+            "UV_PUBLISH_USERNAME",
+            "UV_INDEX_PRIVATE_PASSWORD",
+            "UV_INDEX_CORP_TOKEN",
+            "UV_AUTH_TOKEN",
+            "UV_AUTH_HELPER",
+            "UV_GITHUB_TOKEN",
+            "CONDA_TOKEN",
         ):
-            assert secret_key not in clean
+            assert secret_key not in clean, secret_key
 
 
 # ---------------------------------------------------------------------------
@@ -1319,3 +1392,312 @@ class TestA3LifecycleAndShutdown:
         finally:
             await app_ep.close()
             await worker.close()
+
+
+# ---------------------------------------------------------------------------
+# Alpha Hardening: Per-Peer Auth Rate Limiter, auth.local Exemption, Auth Deadline
+# ---------------------------------------------------------------------------
+
+
+class TestAlphaAuthAndDeadlineHardening:
+    async def test_per_peer_auth_rate_limiter_isolates_peers_and_exempts_auth_local(
+        self, tmp_path
+    ):
+        """20+ failed remote attempts from peer A rate-limit A only, never auth.local or peer B."""
+        from sleap_connect.protocol_v1.errors import AUTH_RATE_LIMITED
+        from sleap_connect.protocol_v1.security import PeerFailureRateLimiter
+
+        # Bounded bucket map prevents memory DoS under ephemeral-peer floods.
+        limiter = PeerFailureRateLimiter(
+            max_failures=2, window_secs=60.0, max_buckets=8
+        )
+        for i in range(50):
+            limiter.record_failure(f"ephemeral-peer-{i}")
+        assert limiter.bucket_count <= 8
+
+        # PendingPairings buckets failed claims per peer_key.
+        p_unit = PendingPairings(max_failed_claims=3, claim_window_secs=60.0)
+        t_unit = p_unit.create("worker", [])
+        for i in range(4):
+            assert p_unit.claim(f"wrong-{i}", peer_key="peer-a") is False
+        assert p_unit.claim(t_unit.secret, peer_key="peer-a") is False
+        assert p_unit.claim(t_unit.secret, peer_key="peer-b") is True
+
+        # End-to-end over real iroh (remote) + loopback WS (auth.local + WS peers).
+        identity = WorkerIdentity(tmp_path / "identity.json")
+        trust = TrustStore(tmp_path / "devices.sqlite")
+        pending = PendingPairings(max_failed_claims=20, claim_window_secs=60.0)
+        srv = ProtocolV1Server(node_id=identity.node_id, sign_nonce=identity.sign)
+        AuthMethods(
+            srv,
+            identity,
+            trust,
+            pending,
+            admin_token="local-admin-secret-token",
+            max_auth_failures=20,
+            auth_rate_window_secs=60.0,
+        )
+
+        priv_b, node_b = _gen_client()
+        trust.add_trusted(node_b)
+        priv_c, node_c = _gen_client()
+        ticket_c = pending.create(identity.node_id, [])
+
+        ws_server = await srv.serve("127.0.0.1", 0)
+        ws_port = ws_server.sockets[0].getsockname()[1]
+
+        server_ep = await iroh.Endpoint.bind(
+            iroh.EndpointOptions(preset=iroh.preset_minimal(), alpns=[ALPN])
+        )
+        for _ in range(100):
+            if server_ep.addr().direct_addresses():
+                break
+            await asyncio.sleep(0.02)
+        serve_task = asyncio.create_task(srv.serve_iroh(server_ep))
+
+        attacker_ep = await iroh.Endpoint.bind(
+            iroh.EndpointOptions(preset=iroh.preset_minimal())
+        )
+        peer_b_ep = await iroh.Endpoint.bind(
+            iroh.EndpointOptions(preset=iroh.preset_minimal())
+        )
+        peer_c_ep = await iroh.Endpoint.bind(
+            iroh.EndpointOptions(preset=iroh.preset_minimal())
+        )
+        try:
+            # Attacker A over iroh sends 20 failed auth attempts while spoofing
+            # peer B's hello.node_id — must only bucket under attacker's QUIC ID.
+            att_conn = await attacker_ep.connect(server_ep.addr(), ALPN)
+            att_tr = IrohStreamTransport(att_conn, await att_conn.open_bi())
+            await att_tr.send(
+                Hello(
+                    proto={"min": 2, "max": 2},
+                    agent={},
+                    node_id=node_b,
+                    nonce="att-nonce",
+                ).to_json()
+            )
+            _att_hello = parse_envelope(await att_tr.recv())
+
+            for i in range(10):
+                await att_tr.send(
+                    Req(id=i + 1, method="auth.prove", params={"sig": "bad"}).to_json()
+                )
+                r = parse_envelope(await att_tr.recv())
+                assert r.error["code"] == "auth.bad_signature"
+            for i in range(10):
+                await att_tr.send(
+                    Req(
+                        id=100 + i,
+                        method="pair.claim",
+                        params={"secret": f"bad-{i}", "node_id": node_b, "sig": "bad"},
+                    ).to_json()
+                )
+                r = parse_envelope(await att_tr.recv())
+                assert r.error["code"] == "auth.bad_signature"
+
+            # 21st attempt from attacker A is rate-limited.
+            await att_tr.send(
+                Req(id=200, method="auth.prove", params={"sig": "bad"}).to_json()
+            )
+            r_limited = parse_envelope(await att_tr.recv())
+            assert r_limited.error["code"] == AUTH_RATE_LIMITED
+            await att_tr.close()
+
+            # 1) Loopback `auth.local` is EXEMPT and still succeeds immediately.
+            ws_admin, _ = await _ws_hello(ws_port, identity.node_id)
+            res_admin = await _ws_call(
+                ws_admin, 1, "auth.local", {"token": "local-admin-secret-token"}
+            )
+            assert res_admin.result == {}
+            await ws_admin.close()
+
+            # 2) Legitimate paired peer B over iroh STILL succeeds via auth.prove
+            #    (even though attacker A spoofed node_b in hello!).
+            b_conn = await peer_b_ep.connect(server_ep.addr(), ALPN)
+            b_tr = IrohStreamTransport(b_conn, await b_conn.open_bi())
+            await b_tr.send(
+                Hello(
+                    proto={"min": 2, "max": 2},
+                    agent={},
+                    node_id=node_b,
+                    nonce="peer-b-nonce",
+                ).to_json()
+            )
+            b_hello = parse_envelope(await b_tr.recv())
+            sig_b = sign_nonce(priv_b, client_auth_payload(b_hello.nonce))
+            await b_tr.send(
+                Req(id=1, method="auth.prove", params={"sig": sig_b}).to_json()
+            )
+            b_res = parse_envelope(await b_tr.recv())
+            assert b_res.result == {}
+            await b_tr.close()
+
+            # 3) Legitimate peer C over iroh STILL succeeds via pair.claim.
+            c_conn = await peer_c_ep.connect(server_ep.addr(), ALPN)
+            c_tr = IrohStreamTransport(c_conn, await c_conn.open_bi())
+            await c_tr.send(
+                Hello(
+                    proto={"min": 2, "max": 2},
+                    agent={},
+                    node_id=node_c,
+                    nonce="peer-c-nonce",
+                ).to_json()
+            )
+            c_hello = parse_envelope(await c_tr.recv())
+            sig_c = sign_nonce(
+                priv_c, pair_claim_payload(c_hello.nonce, ticket_c.secret)
+            )
+            await c_tr.send(
+                Req(
+                    id=1,
+                    method="pair.claim",
+                    params={
+                        "secret": ticket_c.secret,
+                        "node_id": node_c,
+                        "sig": sig_c,
+                    },
+                ).to_json()
+            )
+            c_res = parse_envelope(await c_tr.recv())
+            assert c_res.result == {}
+            await c_tr.close()
+
+            # 4) WS peer A failing 20 times is rate-limited without blocking WS peer B.
+            _priv_wsa, node_wsa = _gen_client()
+            ws_a, _ = await _ws_hello(ws_port, node_wsa)
+            for i in range(20):
+                r = await _ws_call(ws_a, i + 1, "auth.prove", {"sig": "bad"})
+                assert r.error["code"] == "auth.bad_signature"
+            r_ws_limited = await _ws_call(ws_a, 21, "auth.prove", {"sig": "bad"})
+            assert r_ws_limited.error["code"] == AUTH_RATE_LIMITED
+            await ws_a.close()
+
+            ws_b, ws_b_hello = await _ws_hello(ws_port, node_b)
+            sig_b2 = sign_nonce(priv_b, client_auth_payload(ws_b_hello.nonce))
+            res_ws_b = await _ws_call(ws_b, 1, "auth.prove", {"sig": sig_b2})
+            assert res_ws_b.result == {}
+            await ws_b.close()
+        finally:
+            await attacker_ep.close()
+            await peer_b_ep.close()
+            await peer_c_ep.close()
+            await server_ep.close()
+            serve_task.cancel()
+            ws_server.close()
+            await ws_server.wait_closed()
+
+    async def test_post_hello_auth_deadline_closes_connection_and_frees_slot(
+        self, tmp_path
+    ):
+        """An unauthenticated post-hello connection is closed after auth_timeout and frees its slot."""
+        identity = WorkerIdentity(tmp_path / "identity.json")
+        trust = TrustStore(tmp_path / "devices.sqlite")
+        pending = PendingPairings()
+        priv, node_id = _gen_client()
+        trust.add_trusted(node_id)
+
+        srv = ProtocolV1Server(
+            node_id=identity.node_id,
+            sign_nonce=identity.sign,
+            hello_timeout=2.0,
+            auth_timeout=0.4,
+            max_connections=1,
+        )
+        AuthMethods(srv, identity, trust, pending)
+
+        async def _echo(params, conn):
+            return {"ok": True}
+
+        srv.register("test.echo", _echo)
+
+        ws_server = await srv.serve("127.0.0.1", 0)
+        port = ws_server.sockets[0].getsockname()[1]
+
+        server_ep = await iroh.Endpoint.bind(
+            iroh.EndpointOptions(preset=iroh.preset_minimal(), alpns=[ALPN])
+        )
+        for _ in range(100):
+            if server_ep.addr().direct_addresses():
+                break
+            await asyncio.sleep(0.02)
+        serve_task = asyncio.create_task(srv.serve_iroh(server_ep))
+        client_ep = await iroh.Endpoint.bind(
+            iroh.EndpointOptions(preset=iroh.preset_minimal())
+        )
+        try:
+            # 1) WS client completes hello then stalls without authenticating ->
+            #    occupies the only slot briefly, then gets closed after ~0.2s.
+            ws_idle, _ = await _ws_hello(port, node_id)
+            assert len(srv._active_connections) == 1
+            with pytest.raises(websockets.exceptions.ConnectionClosed):
+                await asyncio.wait_for(ws_idle.recv(), timeout=2.0)
+
+            for _ in range(50):
+                if len(srv._active_connections) == 0:
+                    break
+                await asyncio.sleep(0.02)
+            assert len(srv._active_connections) == 0
+
+            # 2) Slow-loris unauthenticated frames cannot reset the auth deadline.
+            ws_loris, _ = await _ws_hello(port, node_id)
+            closed_by_deadline = False
+            for i in range(30):
+                try:
+                    r = await asyncio.wait_for(
+                        _ws_call(ws_loris, i + 1, "test.echo"), timeout=1.0
+                    )
+                    assert r.error["code"] == "auth.required"
+                except websockets.exceptions.ConnectionClosed:
+                    closed_by_deadline = True
+                    break
+                await asyncio.sleep(0.05)
+            assert closed_by_deadline is True
+            for _ in range(50):
+                if len(srv._active_connections) == 0:
+                    break
+                await asyncio.sleep(0.02)
+            assert len(srv._active_connections) == 0
+
+            # 3) Freed slot immediately accepts a legitimate client that authenticates,
+            #    and once authenticated it stays alive well past auth_timeout.
+            ws_ok, h_ok = await _ws_hello(port, node_id)
+            sig = sign_nonce(priv, client_auth_payload(h_ok.nonce))
+            assert (await _ws_call(ws_ok, 1, "auth.prove", {"sig": sig})).result == {}
+            await asyncio.sleep(0.55)
+            assert (await _ws_call(ws_ok, 2, "test.echo")).result == {"ok": True}
+            await ws_ok.close()
+            for _ in range(50):
+                if len(srv._active_connections) == 0:
+                    break
+                await asyncio.sleep(0.02)
+            assert len(srv._active_connections) == 0
+
+            # 4) Remote iroh post-hello idle connection is also closed & frees its slot.
+            iroh_conn = await client_ep.connect(server_ep.addr(), ALPN)
+            iroh_tr = IrohStreamTransport(iroh_conn, await iroh_conn.open_bi())
+            await iroh_tr.send(
+                Hello(
+                    proto={"min": 2, "max": 2},
+                    agent={},
+                    node_id=node_id,
+                    nonce="iroh-idle-nonce",
+                ).to_json()
+            )
+            _ = parse_envelope(await iroh_tr.recv())
+            assert len(srv._active_connections) == 1
+            from sleap_connect.protocol_v1.server import TransportClosed
+
+            with pytest.raises(TransportClosed):
+                await asyncio.wait_for(iroh_tr.recv(), timeout=2.0)
+            for _ in range(50):
+                if len(srv._active_connections) == 0:
+                    break
+                await asyncio.sleep(0.02)
+            assert len(srv._active_connections) == 0
+        finally:
+            await client_ep.close()
+            await server_ep.close()
+            serve_task.cancel()
+            ws_server.close()
+            await ws_server.wait_closed()

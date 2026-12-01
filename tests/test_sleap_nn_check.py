@@ -151,7 +151,24 @@ class TestServeAndDoctorOutput:
         v1_cli._print_sleap_nn_check(SleapNNCheck(path=None))
         out = capsys.readouterr().out
         assert "sleap-nn isn't installed" in out
-        assert 'uv tool install "sleap-connect[nn]"' in out
+        spec = sleap_nn_module.sleap_connect_package_spec("nn")
+        assert f'uv tool install "{spec}"' in out
+
+    def test_prerelease_version_emits_floor_spec_in_install_hint(self, monkeypatch):
+        monkeypatch.setattr(sleap_nn_module, "sleap_connect_version", lambda: "0.1.0a0")
+        hint = SleapNNCheck(path=None).hint()
+        assert 'uv tool install "sleap-connect[nn]>=0.1.0a0"' in hint
+
+        monkeypatch.setattr(sleap_nn_module, "sleap_connect_version", lambda: "0.1.0")
+        stable_hint = SleapNNCheck(path=None).hint()
+        assert 'uv tool install "sleap-connect[nn]"' in stable_hint
+
+        assert sleap_nn_module.is_prerelease_version("0.1.0a0") is True
+        assert sleap_nn_module.is_prerelease_version("0.1.0b1") is True
+        assert sleap_nn_module.is_prerelease_version("0.1.0rc1") is True
+        assert sleap_nn_module.is_prerelease_version("0.1.0.dev0") is True
+        assert sleap_nn_module.is_prerelease_version("0.1.0") is False
+        assert sleap_nn_module.is_prerelease_version("0.1.0.post1") is False
 
     def test_skipped_check_prints_nothing(self, capsys, monkeypatch):
         monkeypatch.setenv("SLEAP_CONNECT_SKIP_SLEAP_NN_CHECK", "1")

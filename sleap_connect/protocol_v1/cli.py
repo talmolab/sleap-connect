@@ -28,6 +28,7 @@ import shlex
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -40,7 +41,11 @@ import rich_click as click
 
 from sleap_connect.config import load_policy
 from sleap_connect.jobs.process import is_alive, send_cancel_signal
-from sleap_connect.jobs.sleap_nn import SleapNNCheck, check_sleap_nn
+from sleap_connect.jobs.sleap_nn import (
+    SleapNNCheck,
+    check_sleap_nn,
+    sleap_connect_package_spec,
+)
 from sleap_connect.jobs.store import TERMINAL_STATES
 from sleap_connect.path_containment import excluded_by_any, same_path, within_any
 from sleap_connect.protocol_v1 import daemon, shell_hook
@@ -139,7 +144,12 @@ def _is_ephemeral_cli() -> bool:
 
 
 def _cli_prefix() -> str:
-    return "uvx sleap-connect" if _is_ephemeral_cli() else "sleap-connect"
+    if not _is_ephemeral_cli():
+        return "sleap-connect"
+    spec = sleap_connect_package_spec()
+    if spec != "sleap-connect":
+        return f'uvx --from "{spec}" sleap-connect'
+    return "uvx sleap-connect"
 
 
 def _detect_scheduler() -> Optional[Tuple[str, Optional[str]]]:
@@ -267,6 +277,15 @@ class _MachineReadableCommand(click.RichCommand):
             if not (as_json or ctx.params.get("managed")):
                 raise
             _report_machine_error(e, as_json=as_json)
+        except (click.exceptions.Exit, click.Abort, SystemExit, KeyboardInterrupt):
+            raise
+        except Exception as e:
+            as_json = bool(ctx.params.get("as_json"))
+            if not (as_json or ctx.params.get("managed")):
+                raise
+            detail = str(e).strip()
+            msg = f"{type(e).__name__}: {detail}" if detail else type(e).__name__
+            _report_machine_error(click.ClickException(msg), as_json=as_json)
 
 
 def _report_machine_error(e: click.ClickException, *, as_json: bool) -> None:
@@ -560,7 +579,7 @@ def _active_running_jobs_sync(data_dir: Path) -> List[str]:
     from sleap_connect.jobs.store import JobStore
 
     async def _query():
-        async with JobStore(store_path) as store:
+        async with JobStore(store_path, read_only=True) as store:
             records = await store.list_jobs()
         live = []
         for r in records:
@@ -3038,12 +3057,15 @@ def _duration(secs: float) -> str:
 async def _job_counts(store_path: Path) -> dict:
     from sleap_connect.jobs.store import JobStore
 
-    async with JobStore(store_path) as store:
-        jobs = await store.list_jobs()
-    counts: dict = {}
-    for record in jobs:
-        counts[record.state] = counts.get(record.state, 0) + 1
-    return counts
+    if not store_path.exists():
+        return {}
+    try:
+        async with JobStore(store_path, read_only=True) as store:
+            return await store.count_by_state()
+    except sqlite3.OperationalError:
+        if not store_path.exists():
+            return {}
+        raise
 
 
 def _active_shared_folders(data_dir: Path, details: dict) -> List[str]:

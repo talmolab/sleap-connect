@@ -35,6 +35,9 @@ _FORBIDDEN_YAML_KEYS = frozenset(
     {"hydra", "defaults", "_target_", "_convert_", "_partial_", "_recursive_"}
 )
 _INTERPOLATION_RE = re.compile(r"\$\{")
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+# Standard HuggingFace `<owner>/<repo>` or single-segment timm model IDs.
+_HF_HUB_ID_RE = re.compile(r"^(?:hf[-_]hub:)?[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?$")
 
 
 def _resolve(path: Union[str, Path]) -> Path:
@@ -313,6 +316,49 @@ def _as_list(value) -> List[str]:
     return [value] if isinstance(value, str) and value else []
 
 
+def _extract_local_model_path(value: str) -> Optional[str]:
+    """Return a local path if `value` refers to local files rather than a Hub ID.
+
+    Hub identifiers like `facebook/dinov3-vits16-pretrain-lvd1689m`,
+    `facebook/dinov2-small`, `timm/vit_small_patch14_dinov2.lvd142m`,
+    `hf-hub:timm/...`, and `vit_small_patch14_dinov2.lvd142m` return `None`.
+    Absolute, home-relative, explicit relative (`./`, `../`), Windows,
+    `local-dir:` / `file://`, multi-segment (3+ parts), or existing local paths
+    return the filesystem path string to be checked against `JobPathPolicy`.
+    """
+    s = value.strip()
+    if not s:
+        return None
+    if s.startswith("local-dir:"):
+        return s[len("local-dir:") :] or "."
+    if s.startswith("file://"):
+        return s[len("file://") :] or "."
+    if s.startswith(("hf-hub:", "hf_hub:")):
+        rest = s.split(":", 1)[1]
+        if "\\" in rest or ".." in rest.split("/") or rest.startswith(("/", "~")):
+            return rest
+        return None
+    if (
+        s.startswith(("/", "~", "./", "../"))
+        or s in (".", "..")
+        or "\\" in s
+        or _WIN_DRIVE_RE.match(s)
+        or s.endswith("/")
+    ):
+        return s
+    parts = s.split("/")
+    if len(parts) > 2 or any(p in (".", "..") for p in parts):
+        return s
+    try:
+        if os.path.exists(os.path.expanduser(s)):
+            return s
+    except OSError:
+        pass
+    if not _HF_HUB_ID_RE.match(s):
+        return s
+    return None
+
+
 def config_read_paths(
     text: str,
     *,
@@ -348,6 +394,30 @@ def config_read_paths(
     init_from = model.get("init_from")
     if isinstance(init_from, dict):
         out += [("init_from.path", p) for p in _as_list(init_from.get("path"))]
+    backbone = model.get("backbone_config")
+    if isinstance(backbone, dict):
+        dinov2_windowed = backbone.get("dinov2_windowed")
+        if isinstance(dinov2_windowed, dict):
+            for raw in _as_list(dinov2_windowed.get("weights")):
+                local_path = _extract_local_model_path(raw)
+                if local_path is not None:
+                    out.append(
+                        (
+                            "model_config.backbone_config.dinov2_windowed.weights",
+                            local_path,
+                        )
+                    )
+        pretrained = backbone.get("pretrained")
+        if isinstance(pretrained, dict):
+            for raw in _as_list(pretrained.get("model_name")):
+                local_path = _extract_local_model_path(raw)
+                if local_path is not None:
+                    out.append(
+                        (
+                            "model_config.backbone_config.pretrained.model_name",
+                            local_path,
+                        )
+                    )
     if not overrides_resume:
         out += [
             ("trainer_config.resume_ckpt_path", p)
@@ -358,6 +428,20 @@ def config_read_paths(
         out += [
             ("distillation.teacher", p) for p in _as_list(distillation.get("teacher"))
         ]
+    coordinate_losses = trainer.get("coordinate_losses")
+    if isinstance(coordinate_losses, dict):
+        out += [
+            ("trainer_config.coordinate_losses.autoencoder", p)
+            for p in _as_list(coordinate_losses.get("autoencoder"))
+        ]
+    gram_anchoring = trainer.get("gram_anchoring")
+    if isinstance(gram_anchoring, dict):
+        for raw in _as_list(gram_anchoring.get("teacher_model_name")):
+            local_path = _extract_local_model_path(raw)
+            if local_path is not None:
+                out.append(
+                    ("trainer_config.gram_anchoring.teacher_model_name", local_path)
+                )
     return out
 
 

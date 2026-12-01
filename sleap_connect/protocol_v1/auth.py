@@ -15,9 +15,7 @@ Security invariants (Protocol v2):
 
 import hmac
 import re
-import time
-from collections import deque
-from typing import Deque, Optional
+from typing import Optional
 
 from sleap_connect.auth.keypair import (
     client_auth_payload,
@@ -37,7 +35,11 @@ from sleap_connect.protocol_v1.errors import (
 )
 from sleap_connect.protocol_v1.identity import WorkerIdentity
 from sleap_connect.protocol_v1.pairing import PendingPairings
-from sleap_connect.protocol_v1.security import BlobTokenManager
+from sleap_connect.protocol_v1.security import (
+    DEFAULT_MAX_RATE_LIMIT_BUCKETS,
+    BlobTokenManager,
+    PeerFailureRateLimiter,
+)
 from sleap_connect.protocol_v1.server import Connection, ProtocolV1Server
 from sleap_connect.protocol_v1.trust_store import TrustStore
 
@@ -48,35 +50,34 @@ DEFAULT_AUTH_RATE_WINDOW_SECS = 60.0
 
 
 class _FailureRateLimiter:
-    """Sliding-window limiter for failed auth/claim attempts."""
+    """Bounded per-peer sliding-window limiter for failed auth/claim attempts."""
 
     def __init__(
         self,
         max_failures: int = DEFAULT_AUTH_RATE_LIMIT,
         window_secs: float = DEFAULT_AUTH_RATE_WINDOW_SECS,
+        max_buckets: int = DEFAULT_MAX_RATE_LIMIT_BUCKETS,
     ):
-        self._max = max_failures
-        self._window = window_secs
-        self._timestamps: Deque[float] = deque()
+        self._limiter = PeerFailureRateLimiter(
+            max_failures=max_failures,
+            window_secs=window_secs,
+            max_buckets=max_buckets,
+        )
 
-    def _prune(self, now: float) -> None:
-        cutoff = now - self._window
-        while self._timestamps and self._timestamps[0] < cutoff:
-            self._timestamps.popleft()
+    @property
+    def bucket_count(self) -> int:
+        """Number of currently tracked peer buckets."""
+        return self._limiter.bucket_count
 
-    def check(self) -> None:
-        now = time.monotonic()
-        self._prune(now)
-        if len(self._timestamps) >= self._max:
+    def check(self, peer_key: str) -> None:
+        if not self._limiter.is_allowed(peer_key):
             raise ProtocolError(
                 AUTH_RATE_LIMITED,
                 "Too many failed authentication attempts; retry later",
             )
 
-    def record_failure(self) -> None:
-        now = time.monotonic()
-        self._prune(now)
-        self._timestamps.append(now)
+    def record_failure(self, peer_key: str) -> None:
+        self._limiter.record_failure(peer_key)
 
 
 class AuthMethods:
@@ -93,6 +94,7 @@ class AuthMethods:
         blob_token_manager: Optional[BlobTokenManager] = None,
         max_auth_failures: int = DEFAULT_AUTH_RATE_LIMIT,
         auth_rate_window_secs: float = DEFAULT_AUTH_RATE_WINDOW_SECS,
+        max_rate_limit_buckets: int = DEFAULT_MAX_RATE_LIMIT_BUCKETS,
     ):
         """Wire up and register the auth method handlers."""
         self.server = server
@@ -102,7 +104,9 @@ class AuthMethods:
         self._admin_token = admin_token
         self._blob_token_manager = blob_token_manager
         self._rate_limiter = _FailureRateLimiter(
-            max_failures=max_auth_failures, window_secs=auth_rate_window_secs
+            max_failures=max_auth_failures,
+            window_secs=auth_rate_window_secs,
+            max_buckets=max_rate_limit_buckets,
         )
 
         server.register("pair.claim", self.pair_claim)
@@ -121,14 +125,37 @@ class AuthMethods:
             or self.trust_store.is_trusted_cached(conn.peer_node_id)
         )
 
+    @staticmethod
+    def _peer_rate_limit_key(conn: Connection) -> str:
+        """Derive a per-peer bucket key for auth failure rate limiting.
+
+        Prefers the transport-authenticated peer identity (`conn.remote_peer_id`,
+        such as iroh QUIC `remote_id`) so a remote attacker cannot spoof another
+        peer's claimed `hello.node_id` to lock them out.
+        """
+        if conn.remote_peer_id:
+            return conn.remote_peer_id
+        if conn.peer_node_id:
+            host = conn.remote_host or ""
+            return f"{conn.transport_kind}:{host}:{conn.peer_node_id}"
+        if conn.remote_host:
+            return f"{conn.transport_kind}:{conn.remote_host}:conn:{id(conn)}"
+        return f"{conn.transport_kind}:conn:{id(conn)}"
+
     async def auth_local(self, params: dict, conn: Connection) -> dict:
         """Authenticate a local CLI process via the per-boot `0o600` admin token.
 
         Accepted ONLY over loopback WebSocket — never over iroh or non-loopback.
+        Loopback `auth.local` is exempt from the remote auth failure rate limiter
+        so remote authentication floods can never lock out local CLI control.
         """
-        self._rate_limiter.check()
-        if conn.transport_kind != "ws" or not conn.is_loopback or not self._admin_token:
-            self._rate_limiter.record_failure()
+        if conn.transport_kind != "ws" or not conn.is_loopback:
+            self._rate_limiter.record_failure(self._peer_rate_limit_key(conn))
+            raise ProtocolError(
+                AUTH_UNTRUSTED,
+                "Local admin authentication is only permitted over loopback",
+            )
+        if not self._admin_token:
             raise ProtocolError(
                 AUTH_UNTRUSTED,
                 "Local admin authentication is only permitted over loopback",
@@ -137,7 +164,6 @@ class AuthMethods:
         if not isinstance(token, str) or not hmac.compare_digest(
             token, self._admin_token
         ):
-            self._rate_limiter.record_failure()
             raise ProtocolError(AUTH_BAD_SIGNATURE, "Invalid local admin token")
 
         conn.peer_node_id = "local-admin"
@@ -148,7 +174,8 @@ class AuthMethods:
 
     async def pair_claim(self, params: dict, conn: Connection) -> dict:
         """Handle `pair.claim` — first-contact trust via one-time secret + client PoP."""
-        self._rate_limiter.check()
+        peer_key = self._peer_rate_limit_key(conn)
+        self._rate_limiter.check(peer_key)
         if conn.own_nonce is None:
             raise ProtocolError(
                 AUTH_REQUIRED, "pair.claim requires a completed hello handshake first"
@@ -159,17 +186,17 @@ class AuthMethods:
         sig = params.get("sig")
 
         if not isinstance(secret, str) or not secret:
-            self._rate_limiter.record_failure()
+            self._rate_limiter.record_failure(peer_key)
             raise ProtocolError(
                 AUTH_PAIRING_EXPIRED, "Pairing secret must be a non-empty string"
             )
         if not isinstance(node_id, str) or not node_id:
-            self._rate_limiter.record_failure()
+            self._rate_limiter.record_failure(peer_key)
             raise ProtocolError(
                 AUTH_BAD_SIGNATURE, "node_id must be a valid Ed25519 public key"
             )
         if not isinstance(sig, str) or not sig:
-            self._rate_limiter.record_failure()
+            self._rate_limiter.record_failure(peer_key)
             raise ProtocolError(
                 AUTH_BAD_SIGNATURE,
                 "pair.claim requires a valid client proof-of-possession signature",
@@ -181,18 +208,18 @@ class AuthMethods:
             public_key = public_key_from_b64(node_id)
             payload = pair_claim_payload(conn.own_nonce, secret)
         except ValueError as e:
-            self._rate_limiter.record_failure()
+            self._rate_limiter.record_failure(peer_key)
             raise ProtocolError(AUTH_BAD_SIGNATURE, str(e)) from None
 
         if not verify_signature(public_key, payload, sig):
-            self._rate_limiter.record_failure()
+            self._rate_limiter.record_failure(peer_key)
             raise ProtocolError(
                 AUTH_BAD_SIGNATURE,
                 "pair.claim signature does not match node_id, nonce, and secret",
             )
 
-        if not self.pending_pairings.claim(secret):
-            self._rate_limiter.record_failure()
+        if not self.pending_pairings.claim(secret, peer_key=peer_key):
+            self._rate_limiter.record_failure(peer_key)
             raise ProtocolError(
                 AUTH_PAIRING_EXPIRED, "Pairing secret is invalid or already used"
             )
@@ -205,7 +232,8 @@ class AuthMethods:
 
     async def auth_prove(self, params: dict, conn: Connection) -> dict:
         """Handle `auth.prove` — already-paired client re-proving its Ed25519 identity."""
-        self._rate_limiter.check()
+        peer_key = self._peer_rate_limit_key(conn)
+        self._rate_limiter.check(peer_key)
         if conn.peer_node_id is None or conn.own_nonce is None:
             raise ProtocolError(
                 AUTH_REQUIRED, "auth.prove requires a completed hello handshake first"
@@ -213,24 +241,24 @@ class AuthMethods:
 
         sig = params.get("sig")
         if not isinstance(sig, str) or not sig:
-            self._rate_limiter.record_failure()
+            self._rate_limiter.record_failure(peer_key)
             raise ProtocolError(AUTH_BAD_SIGNATURE, "sig must be a non-empty string")
 
         try:
             public_key = public_key_from_b64(conn.peer_node_id)
             payload = client_auth_payload(conn.own_nonce)
         except ValueError as e:
-            self._rate_limiter.record_failure()
+            self._rate_limiter.record_failure(peer_key)
             raise ProtocolError(AUTH_BAD_SIGNATURE, str(e)) from None
 
         if not verify_signature(public_key, payload, sig):
-            self._rate_limiter.record_failure()
+            self._rate_limiter.record_failure(peer_key)
             raise ProtocolError(
                 AUTH_BAD_SIGNATURE, "Signature does not match this connection's nonce"
             )
 
         if not self.trust_store.is_trusted(conn.peer_node_id):
-            self._rate_limiter.record_failure()
+            self._rate_limiter.record_failure(peer_key)
             raise ProtocolError(
                 AUTH_UNTRUSTED,
                 f"Node {conn.peer_node_id!r} is not paired with this worker",
