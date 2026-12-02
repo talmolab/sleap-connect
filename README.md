@@ -100,7 +100,8 @@ uv tool install --python 3.11 "sleap-connect[nn]" --torch-backend cpu
 
 Already have sleap-nn installed on its own (`uv tool install sleap-nn`)? Install the worker without the
 extra, `uv tool install sleap-connect`, and it runs the `sleap-nn` on your PATH. One installed with the
-worker is used first.
+worker is used first. Box models (the app's Box Detector and Top-Down + Boxes) need sleap-nn 0.3.5
+or newer: `serve` and `doctor` warn when it's older, and the app won't send them to that worker.
 
 The latest development version, from `main`:
 

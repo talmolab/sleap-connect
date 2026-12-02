@@ -103,6 +103,9 @@ FEATURES = [
     "sleap_outputs",
     "output_dir",
     "media_frame",
+    # Inference on box-detector models runs `sleap-nn predict` (`track`
+    # refuses them), so clients may send box models' inference here.
+    "bbox_inference",
 ]
 
 

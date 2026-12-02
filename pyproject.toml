@@ -44,7 +44,7 @@ sleap-rtc = "sleap_connect.cli:cli"
 # sleap-nn, which runs the jobs, installed with the worker. Pick the PyTorch
 # build at install time: `uv tool install "sleap-connect[nn]" --torch-backend auto`.
 nn = [
-    "sleap-nn[torch]>=0.3.3,<0.4.0",
+    "sleap-nn[torch]>=0.3.5,<0.4.0",
 ]
 dev = [
     "pytest",

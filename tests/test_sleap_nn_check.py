@@ -13,7 +13,9 @@ import pytest
 from sleap_connect.jobs import sleap_nn as sleap_nn_module
 from sleap_connect.jobs.builder import CommandBuilder
 from sleap_connect.jobs.sleap_nn import (
+    MIN_SLEAP_NN_VERSION,
     SleapNNCheck,
+    is_older_than,
     _python_for,
     check_sleap_nn,
     sleap_nn_command,
@@ -166,3 +168,69 @@ class TestServeAndDoctorOutput:
         )
         assert v1_cli.print_sleap_nn_doctor_section() is False
         assert "ImportError: nope" in capsys.readouterr().out
+
+
+class TestMinimumVersion:
+    """Box models need sleap-nn >= MIN_SLEAP_NN_VERSION; older ones are flagged."""
+
+    def test_floor_matches_the_nn_extra(self):
+        from pathlib import Path
+
+        pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        assert (
+            f'"sleap-nn[torch]>={MIN_SLEAP_NN_VERSION},<0.4.0"' in pyproject.read_text()
+        )
+
+    @pytest.mark.parametrize(
+        "version, older",
+        [
+            ("0.3.3", True),
+            ("0.3.4", True),
+            ("0.2.9", True),
+            ("0.3.5", False),
+            ("0.3.5a1", False),
+            ("v0.3.5", False),
+            ("0.3.10", False),
+            ("0.4.0", False),
+            ("0.3", True),
+            (None, False),
+            ("", False),
+            ("unknown", False),
+        ],
+    )
+    def test_is_older_than(self, version, older):
+        assert is_older_than(version, "0.3.5") is older
+
+    def test_outdated_check(self):
+        assert SleapNNCheck(path="/x", version="0.3.3").outdated
+        assert not SleapNNCheck(path="/x", version="0.3.5").outdated
+        assert not SleapNNCheck(path="/x").outdated
+
+    def test_serve_warns_when_its_too_old(self, capsys):
+        v1_cli._print_sleap_nn_check(
+            SleapNNCheck(path="/x/sleap-nn", version="0.3.3", bundled=False)
+        )
+        out = capsys.readouterr().out
+        assert "sleap-nn 0.3.3 (/x/sleap-nn)" in out
+        assert f"older than {MIN_SLEAP_NN_VERSION}: box models won't train" in out
+        assert "uv tool upgrade sleap-nn" in out
+
+    def test_serve_says_how_to_update_a_bundled_one(self, capsys):
+        v1_cli._print_sleap_nn_check(
+            SleapNNCheck(path="/x/sleap-nn", version="0.3.4", bundled=True)
+        )
+        assert '"sleap-connect[nn]"' in capsys.readouterr().out
+
+    def test_serve_says_nothing_extra_when_current(self, capsys):
+        v1_cli._print_sleap_nn_check(SleapNNCheck(path="/x/sleap-nn", version="0.3.5"))
+        assert "older than" not in capsys.readouterr().out
+
+    def test_doctor_warns_but_passes_when_too_old(self, capsys, monkeypatch):
+        monkeypatch.setattr(
+            v1_cli,
+            "check_sleap_nn",
+            lambda: SleapNNCheck(path="/x/sleap-nn", version="0.3.3"),
+        )
+        # Keypoint jobs still run on 0.3.3: a warning, not a failure.
+        assert v1_cli.print_sleap_nn_doctor_section() is True
+        assert "older than 0.3.5: box models won't run" in capsys.readouterr().out

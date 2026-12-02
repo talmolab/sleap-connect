@@ -10,7 +10,7 @@ _FAKE_HARDWARE = {
     "gpu_memory_mb": 46068,
     "gpu_count": 2,
     "cuda_version": "13.2",
-    "sleap_nn_version": "0.3.3",
+    "sleap_nn_version": "0.3.5",
 }
 
 
@@ -22,7 +22,9 @@ async def test_reports_hardware_and_live_busy_state(monkeypatch):
     info = await methods.info({}, conn=None)
     assert {k: info[k] for k in _FAKE_HARDWARE} == _FAKE_HARDWARE
     assert info["busy"] is False
-    assert {"shared_folders", "path_checks", "media_frame"} <= set(info["features"])
+    assert {"shared_folders", "path_checks", "media_frame", "bbox_inference"} <= set(
+        info["features"]
+    )
 
     async with queue.slot():
         assert (await methods.info({}, conn=None))["busy"] is True
