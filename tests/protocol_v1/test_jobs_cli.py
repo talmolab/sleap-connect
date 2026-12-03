@@ -8,6 +8,7 @@ test_job_methods.py, and a pidfile pointing at it, as `serve` writes.
 
 import asyncio
 import json
+import re
 import sqlite3
 import sys
 import time
@@ -43,8 +44,13 @@ def _invoke(data_dir, *args):
 
 
 def _text(result) -> str:
-    """Output with rich's error-box borders and line wrapping undone."""
-    return " ".join(result.output.replace("│", " ").split())
+    """Output with rich's colors, error-box borders and line wrapping undone.
+
+    Where rich thinks the terminal takes color (CI does), it styles each
+    `--option` in a message, so "--force ID" isn't a plain substring.
+    """
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    return " ".join(plain.replace("│", " ").split())
 
 
 def _set_up_worker(data_dir):
@@ -299,6 +305,154 @@ class TestStopCancelWithoutWorker:
     def test_needs_ids_or_queued(self, seeded):
         assert _invoke(seeded, "cancel").exit_code == 2
         assert _invoke(seeded, "cancel", "job_run3", "--queued").exit_code == 2
+
+
+class TestCancelForce:
+    """`jobs cancel --force` / `--stale`: no worker needed."""
+
+    def test_job_whose_process_is_gone_is_marked_failed(self, seeded):
+        # job_run3's recorded PID (1) now belongs to a process that started
+        # at another time: it's not the job, and must not be signalled.
+        result = _invoke(seeded, "cancel", "--force", "job_run3")
+
+        assert result.exit_code == 0, result.output
+        assert "Job job_run3 failed: its process was already gone." in result.output
+        record = _load(seeded, "job_run3")
+        assert record.state == "failed"
+        assert "no longer running" in record.error
+
+    def test_kills_a_running_job_and_marks_it_canceled(self, seeded):
+        import psutil
+
+        pid = asyncio.run(_spawn_running(seeded, "job_wait4"))
+        job = psutil.Process(pid).children()[0]  # the job, under its wrapper
+        try:
+            result = _invoke(seeded, "cancel", "--force", "job_wait4")
+
+            assert result.exit_code == 0, result.output
+            assert "Job job_wait4 canceled." in result.output
+            assert not job.is_running()
+            assert not psutil.pid_exists(pid) or (
+                psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
+            )
+            record = _load(seeded, "job_wait4")
+            assert (record.state, record.error) == ("canceled", "canceled with --force")
+        finally:
+            _kill(pid)
+
+    def test_queued_job_is_canceled(self, seeded):
+        result = _invoke(seeded, "cancel", "--force", "job_wait5")
+
+        assert result.exit_code == 0, result.output
+        assert _load(seeded, "job_wait5").state == "canceled"
+
+    def test_finished_job_is_left_alone(self, seeded):
+        result = _invoke(seeded, "cancel", "--force", "job_done1")
+
+        assert "already completed" in result.output
+        assert _load(seeded, "job_done1").state == "completed"
+
+    def test_stale_ends_only_running_jobs(self, seeded):
+        result = _invoke(seeded, "cancel", "--stale", "-y")
+
+        assert result.exit_code == 0, result.output
+        assert "Job job_run3 failed" in result.output
+        assert _load(seeded, "job_run3").state == "failed"
+        assert _load(seeded, "job_wait4").state == "queued"
+
+    def test_stale_asks_first(self, seeded):
+        result = CliRunner().invoke(
+            jobs, ["cancel", "--stale", "--data-dir", str(seeded)], input="n\n"
+        )
+
+        assert "Cancel 1 job left running?" in result.output
+        assert "job_run3" in result.output
+        assert "Nothing canceled." in result.output
+        assert _load(seeded, "job_run3").state == "running"
+
+    def test_stale_with_nothing_running(self, seeded):
+        _invoke(seeded, "cancel", "--stale", "-y")
+
+        result = _invoke(seeded, "cancel", "--stale", "-y")
+
+        assert result.exit_code == 0
+        assert "No jobs are stuck running." in result.output
+
+    def test_stale_refuses_while_the_worker_runs(self, seeded):
+        daemon.acquire_pidfile(seeded, {"port": 1})
+        try:
+            result = _invoke(seeded, "cancel", "--stale", "-y")
+        finally:
+            daemon.release_pidfile(seeded)
+
+        assert result.exit_code == 1
+        assert "--force ID" in _text(result)
+        assert _load(seeded, "job_run3").state == "running"
+
+    def test_leaves_a_running_workers_queue_to_it(self, seeded):
+        daemon.acquire_pidfile(seeded, {"port": 1})
+        try:
+            result = _invoke(seeded, "cancel", "--force", "job_wait5")
+        finally:
+            daemon.release_pidfile(seeded)
+
+        assert result.exit_code == 0, result.output
+        assert "sleap-connect jobs cancel job_wait5" in result.output
+        assert _load(seeded, "job_wait5").state == "queued"
+
+    def test_usage(self, seeded):
+        assert _invoke(seeded, "cancel", "--force").exit_code == 2
+        assert _invoke(seeded, "cancel", "--force", "--queued").exit_code == 2
+        assert _invoke(seeded, "cancel", "--stale", "job_run3").exit_code == 2
+
+    def test_without_force_points_to_it(self, seeded):
+        result = _invoke(seeded, "cancel", "job_run3")
+
+        assert result.exit_code == 1
+        assert "cancel --force ID" in _text(result)
+
+
+def _load(data_dir, job_id):
+    async def get():
+        async with JobStore(job_store_path(data_dir)) as store:
+            return await store.get_job(job_id)
+
+    return asyncio.run(get())
+
+
+async def _spawn_running(data_dir, job_id) -> int:
+    """Start `job_id` for real, as a worker would, and mark it running."""
+    from sleap_connect.jobs.process import spawn_detached
+
+    log_path = job_log_dir(data_dir) / f"{job_id}.log"
+    async with JobStore(job_store_path(data_dir)) as store:
+        process = await spawn_detached(
+            [
+                sys.executable,
+                "-c",
+                "import time; print('ready', flush=True); " "time.sleep(60)",
+            ],
+            job_id=job_id,
+            store=store,
+            log_path=log_path,
+        )
+        await store.update_state(job_id, "running")
+    deadline = time.monotonic() + 10
+    while "ready" not in (log_path.read_text() if log_path.exists() else ""):
+        assert time.monotonic() < deadline, "job never started"
+        await asyncio.sleep(0.05)
+    return process.pid
+
+
+def _kill(pid):
+    import psutil
+
+    try:
+        for proc in [*psutil.Process(pid).children(recursive=True)]:
+            proc.kill()
+        psutil.Process(pid).kill()
+    except psutil.NoSuchProcess:
+        pass
 
 
 @pytest.fixture
