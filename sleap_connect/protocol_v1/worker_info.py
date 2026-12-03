@@ -213,6 +213,10 @@ FEATURES = [
     # Inference on box-detector models runs `sleap-nn predict` (`track`
     # refuses them), so clients may send box models' inference here.
     "bbox_inference",
+    # Inference post-processing options added in sleap-nn 0.4 (`bbox_vis_beta`,
+    # `probpose_threshold`, `chirality_view`, `pose_nms_oks_threshold`,
+    # `pose_nms_box_iou`).
+    "predict_options_v3",
 ]
 
 

@@ -28,7 +28,9 @@ async def test_reports_hardware_and_live_busy_state(monkeypatch):
         "media_frame",
         "track_options_v2",
         "bbox_inference",
+        "predict_options_v3",
     } <= set(info["features"])
+    assert "predict_options_v3" in worker_info.FEATURES
     assert isinstance(info["worker_name"], str) and info["worker_name"]
     assert info["ephemeral"] is False
 

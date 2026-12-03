@@ -150,7 +150,9 @@ class TestTrainJobSpecConfigContent:
 
     def test_create_with_no_config_raises(self):
         """Test that creating spec with no config source raises ValueError."""
-        with pytest.raises(ValueError, match="config_path.*config_paths.*config_content"):
+        with pytest.raises(
+            ValueError, match="config_path.*config_paths.*config_content"
+        ):
             TrainJobSpec(labels_path="/mnt/data/labels.slp")
 
     def test_create_with_path_mappings(self):
@@ -209,11 +211,13 @@ class TestTrainJobSpecConfigContent:
 
     def test_from_json_with_config_content(self):
         """Test JSON deserialization with config_content."""
-        json_str = json.dumps({
-            "type": "train",
-            "config_content": "backbone: unet\n",
-            "labels_path": "/mnt/data/labels.slp",
-        })
+        json_str = json.dumps(
+            {
+                "type": "train",
+                "config_content": "backbone: unet\n",
+                "labels_path": "/mnt/data/labels.slp",
+            }
+        )
         spec = TrainJobSpec.from_json(json_str)
 
         assert spec.config_content == "backbone: unet\n"
@@ -223,11 +227,13 @@ class TestTrainJobSpecConfigContent:
     def test_from_json_with_path_mappings(self):
         """Test JSON deserialization with path_mappings."""
         mappings = {"C:/data/vid.mp4": "/mnt/data/vid.mp4"}
-        json_str = json.dumps({
-            "type": "train",
-            "config_content": "backbone: unet\n",
-            "path_mappings": mappings,
-        })
+        json_str = json.dumps(
+            {
+                "type": "train",
+                "config_content": "backbone: unet\n",
+                "path_mappings": mappings,
+            }
+        )
         spec = TrainJobSpec.from_json(json_str)
 
         assert spec.path_mappings == mappings
@@ -277,11 +283,13 @@ class TestTrainJobSpecConfigContent:
 
     def test_parse_job_spec_with_config_content(self):
         """Test parse_job_spec handles config_content."""
-        json_str = json.dumps({
-            "type": "train",
-            "config_content": "backbone: unet\n",
-            "labels_path": "/mnt/data/labels.slp",
-        })
+        json_str = json.dumps(
+            {
+                "type": "train",
+                "config_content": "backbone: unet\n",
+                "labels_path": "/mnt/data/labels.slp",
+            }
+        )
         spec = parse_job_spec(json_str)
 
         assert isinstance(spec, TrainJobSpec)
@@ -289,11 +297,13 @@ class TestTrainJobSpecConfigContent:
 
     def test_from_json_ignores_unknown_fields(self):
         """Test that from_json ignores unknown fields for forward compatibility."""
-        json_str = json.dumps({
-            "type": "train",
-            "config_path": "/vast/config.yaml",
-            "unknown_future_field": "some_value",
-        })
+        json_str = json.dumps(
+            {
+                "type": "train",
+                "config_path": "/vast/config.yaml",
+                "unknown_future_field": "some_value",
+            }
+        )
         spec = TrainJobSpec.from_json(json_str)
 
         assert spec.config_path == "/vast/config.yaml"
@@ -505,6 +515,161 @@ class TestTrackJobSpecFrameFilter:
     def test_video_index_accepts_int(self):
         spec = TrackJobSpec(**self._base_spec_kwargs(), video_index=2)
         assert spec.video_index == 2
+
+
+class TestTrackJobSpecPredictOptionsV3:
+    """Tests for predict_options_v3 fields on TrackJobSpec."""
+
+    _V3_FIELDS = (
+        "bbox_vis_beta",
+        "probpose_threshold",
+        "chirality_view",
+        "pose_nms_oks_threshold",
+        "pose_nms_box_iou",
+    )
+
+    def _base_spec_kwargs(self):
+        return dict(
+            data_path="/path/to/data.slp",
+            model_paths=["/path/to/model"],
+        )
+
+    def test_defaults_are_none_and_omitted_from_serialization(self):
+        spec = TrackJobSpec(**self._base_spec_kwargs())
+        for name in self._V3_FIELDS:
+            assert getattr(spec, name) is None
+
+        as_dict = spec.to_dict()
+        as_json = json.loads(spec.to_json())
+        for name in self._V3_FIELDS:
+            assert name not in as_dict
+            assert name not in as_json
+
+    def test_accepts_valid_values_and_round_trips(self):
+        original = TrackJobSpec(
+            **self._base_spec_kwargs(),
+            bbox_vis_beta=0.5,
+            probpose_threshold=0.25,
+            chirality_view="positive",
+            pose_nms_oks_threshold=0.65,
+            pose_nms_box_iou=0.6,
+        )
+        assert original.bbox_vis_beta == 0.5
+        assert original.probpose_threshold == 0.25
+        assert original.chirality_view == "positive"
+        assert original.pose_nms_oks_threshold == 0.65
+        assert original.pose_nms_box_iou == 0.6
+
+        from_json = TrackJobSpec.from_json(original.to_json())
+        from_dict = TrackJobSpec.from_dict(original.to_dict())
+        from_parse = parse_job_spec(original.to_json())
+        for restored in (from_json, from_dict, from_parse):
+            assert isinstance(restored, TrackJobSpec)
+            assert restored.bbox_vis_beta == 0.5
+            assert restored.probpose_threshold == 0.25
+            assert restored.chirality_view == "positive"
+            assert restored.pose_nms_oks_threshold == 0.65
+            assert restored.pose_nms_box_iou == 0.6
+
+    def test_zero_and_boundary_values_round_trip(self):
+        """Explicit 0.0 and 1.0 boundary values must serialize and round-trip."""
+        zeros = TrackJobSpec(
+            **self._base_spec_kwargs(),
+            bbox_vis_beta=0.0,
+            probpose_threshold=0.0,
+            chirality_view="auto",
+            pose_nms_oks_threshold=0.0,
+            pose_nms_box_iou=0.0,
+        )
+        d = zeros.to_dict()
+        j = json.loads(zeros.to_json())
+        for name in (
+            "bbox_vis_beta",
+            "probpose_threshold",
+            "pose_nms_oks_threshold",
+            "pose_nms_box_iou",
+        ):
+            assert d[name] == 0.0
+            assert j[name] == 0.0
+        assert d["chirality_view"] == "auto"
+        assert j["chirality_view"] == "auto"
+
+        restored_zeros = TrackJobSpec.from_json(zeros.to_json())
+        assert restored_zeros.bbox_vis_beta == 0.0
+        assert restored_zeros.probpose_threshold == 0.0
+        assert restored_zeros.chirality_view == "auto"
+        assert restored_zeros.pose_nms_oks_threshold == 0.0
+        assert restored_zeros.pose_nms_box_iou == 0.0
+
+        ones = TrackJobSpec(
+            **self._base_spec_kwargs(),
+            bbox_vis_beta=3.0,
+            probpose_threshold=1.0,
+            chirality_view="negative",
+            pose_nms_oks_threshold=1.0,
+            pose_nms_box_iou=1.0,
+        )
+        restored_ones = TrackJobSpec.from_dict(ones.to_dict())
+        assert restored_ones.bbox_vis_beta == 3.0
+        assert restored_ones.probpose_threshold == 1.0
+        assert restored_ones.chirality_view == "negative"
+        assert restored_ones.pose_nms_oks_threshold == 1.0
+        assert restored_ones.pose_nms_box_iou == 1.0
+
+    @pytest.mark.parametrize(
+        "raw, expected",
+        [
+            ("auto", "auto"),
+            ("AUTO", "auto"),
+            ("Auto", "auto"),
+            ("positive", "positive"),
+            ("POSITIVE", "positive"),
+            ("negative", "negative"),
+            ("Negative", "negative"),
+        ],
+    )
+    def test_chirality_view_normalizes_case_insensitively(self, raw, expected):
+        spec = TrackJobSpec(**self._base_spec_kwargs(), chirality_view=raw)
+        assert spec.chirality_view == expected
+        assert spec.to_dict()["chirality_view"] == expected
+
+    @pytest.mark.parametrize(
+        "bad_value",
+        ["", "left", "right", "pos", "auto ", "auto\x00", 1, True],
+    )
+    def test_chirality_view_rejects_invalid_values(self, bad_value):
+        with pytest.raises(ValueError, match="chirality_view"):
+            TrackJobSpec(**self._base_spec_kwargs(), chirality_view=bad_value)
+
+    @pytest.mark.parametrize(
+        "bad_value",
+        [-0.01, -1.0, float("nan"), float("inf"), float("-inf"), True, "0.5"],
+    )
+    def test_bbox_vis_beta_rejects_invalid_values(self, bad_value):
+        with pytest.raises(ValueError, match="bbox_vis_beta"):
+            TrackJobSpec(**self._base_spec_kwargs(), bbox_vis_beta=bad_value)
+
+    @pytest.mark.parametrize(
+        "field_name",
+        ["probpose_threshold", "pose_nms_oks_threshold", "pose_nms_box_iou"],
+    )
+    @pytest.mark.parametrize(
+        "bad_value",
+        [
+            -0.01,
+            1.01,
+            -1.0,
+            2.0,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            False,
+            "0.5",
+        ],
+    )
+    def test_unit_interval_fields_reject_invalid_values(self, field_name, bad_value):
+        with pytest.raises(ValueError, match=field_name):
+            TrackJobSpec(**self._base_spec_kwargs(), **{field_name: bad_value})
 
 
 class TestParseJobSpec:

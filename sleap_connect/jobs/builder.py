@@ -244,6 +244,18 @@ class CommandBuilder:
                 cmd.append("--rescore")
             if spec.bbox_nms_iou is not None:
                 cmd.extend(["--bbox_nms_iou", str(spec.bbox_nms_iou)])
+            if spec.bbox_vis_beta is not None:
+                cmd.extend(["--bbox_vis_beta", str(spec.bbox_vis_beta)])
+            if spec.probpose_threshold is not None:
+                cmd.extend(["--probpose_threshold", str(spec.probpose_threshold)])
+            if spec.chirality_view is not None:
+                cmd.extend(["--chirality_view", spec.chirality_view])
+            if spec.pose_nms_oks_threshold is not None:
+                cmd.extend(
+                    ["--pose_nms_oks_threshold", str(spec.pose_nms_oks_threshold)]
+                )
+            if spec.pose_nms_box_iou is not None:
+                cmd.extend(["--pose_nms_box_iou", str(spec.pose_nms_box_iou)])
 
         if spec.slp_version and spec.slp_version != "auto":
             cmd.extend(["--slp_version", spec.slp_version])
