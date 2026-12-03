@@ -90,8 +90,8 @@ with `SLEAP_CONNECT_DISABLE_RELAY=1` or `disable_relay = true` in `/etc/sleap-co
 | `sleap-connect stop` | Stop the worker; exits 1 if none was running. Running GPU jobs keep going unless you pass `--cancel-jobs`. `--all` stops every worker on this machine, skipping ones registered from another host. |
 | `sleap-connect status` | Show whether the worker is running and what it's doing. |
 | `sleap-connect pair` | Print a new one-time `sleap1...` pairing code (valid 5 minutes, `--ttl`). Warns if no worker is running to answer it. |
-| `sleap-connect clients` | List paired devices. `clients remove NAME` unpairs one (by name or ID prefix); `--all` unpairs every device and cancels unused codes. |
-| `sleap-connect jobs` | List recent jobs. `jobs queue`, `jobs show ID`, `jobs logs ID -f`, `jobs stop ID` (stop training early, keep the best model), `jobs cancel ID`. |
+| `sleap-connect clients` | List paired devices (`--json`). `clients remove NAME` unpairs one (by name or ID prefix); `--all` unpairs every device and cancels unused codes. |
+| `sleap-connect jobs` | List recent jobs (`--json`). `jobs queue`, `jobs show ID`, `jobs logs ID -f`, `jobs stop ID` (stop training early, keep the best model), `jobs cancel ID` (`--queued` for waiting jobs; `--force` or `--stale` if the worker crashed or hung). |
 | `sleap-connect folders` | List the persistently shared folders. |
 | `sleap-connect add-folder [FOLDER]` | Share a folder persistently (relative paths are fine). |
 | `sleap-connect remove-folder FOLDER` | Stop sharing a folder (by path or label). |
@@ -172,8 +172,9 @@ The `nn` extra installs sleap-nn 0.4 and sleap-io 0.10 with the worker. Already 
 installed on its own (`uv tool install sleap-nn`)? Install the worker without the extra,
 `uv tool install "sleap-connect>=0.1.0a0"`, and it runs the `sleap-nn` on your PATH (this release is
 built for sleap-nn 0.4: `bbox_detr`, pretrained backbones, and SLP 3.0 need `0.4.0a0` or newer,
-and `serve` and `doctor` warn when it's older; CenterNet and SSD box models work from `0.3.5`).
-One installed with the worker is used first.
+and `serve` and `doctor` warn when it's older; newer inference post-processing options such as
+`chirality_view` and pose NMS need `0.4.0a2` or newer; CenterNet and SSD box models work from
+`0.3.5`). One installed with the worker is used first.
 
 The development version of this release, from the `release/0.1` branch:
 

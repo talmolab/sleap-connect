@@ -5,9 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.0a0] - Unreleased
+## [0.1.0a1] - 2026-12-03
 
-Pre-release for SLEAP 3.0: sleap-nn 0.4, sleap-io 0.10 and sleap-app 0.2.
+Pre-release update for SLEAP 3.0 (`sleap-nn` 0.4 and `sleap-app` 0.2).
+
+### Added
+
+- **`predict_options_v3` inference flags and worker capability:** `TrackJobSpec` and `CommandBuilder` support five `sleap-nn` 0.4 inference post-processing flags (`--bbox_vis_beta`, `--probpose_threshold`, `--chirality_view`, `--pose_nms_oks_threshold`, `--pose_nms_box_iou`) when running `sleap-nn predict`, and `worker.info` advertises `"predict_options_v3"`. ([#139](https://github.com/talmolab/sleap-connect/pull/139))
+- **`bbox_inference` capability and `sleap-nn < 0.4.0a0` warnings:** `worker.info` advertises `"bbox_inference"` so clients can submit box-detector inference jobs via `sleap-nn predict`. `serve` and `doctor` warn with an update hint when the installed `sleap-nn` is older than `0.4.0a0` (needed for `bbox_detr`, pretrained backbones, and SLP 3.0). ([#138](https://github.com/talmolab/sleap-connect/pull/138))
+- **`jobs cancel --force` and `--stale`:** end stuck jobs directly when the worker crashed or hung, terminating their processes and updating the job store without going through the worker. ([#137](https://github.com/talmolab/sleap-connect/pull/137))
+
+### Fixed
+
+- **Process-tree SIGKILL escalation on job cancel:** after the SIGTERM grace window, cancellation kills every surviving process in the job's process group (POSIX) or descendant tree (Windows) — even if the job wrapper already exited — while guarding against PID reuse so orphaned data-loader or DDP workers don't keep holding the GPU. ([#137](https://github.com/talmolab/sleap-connect/pull/137))
+
+## [0.1.0a0] - 2026-12-01
+
+Pre-release for SLEAP 3.0: sleap-nn 0.4, sleap-io 0.10 and sleap-app 0.2 ([release notes](https://github.com/talmolab/sleap-connect/releases/tag/v0.1.0a0)).
 
 ### Breaking
 
@@ -22,11 +36,11 @@ Pre-release for SLEAP 3.0: sleap-nn 0.4, sleap-io 0.10 and sleap-app 0.2.
 
 ### Added
 
-- **`sleap2` invite pairing:** `serve --pair sleap2...` (or `$SLEAP_CONNECT_PAIR`, `--pair-stdin`) pairs the worker with the app that made the invite, with nothing to copy back. The worker waits up to 2 min 30 s for you to click Approve in SLEAP, with a waiting line on stderr, including when `serve --pair` hands the invite to a worker that is already running. ([#125](https://github.com/talmolab/sleap-connect/pull/125), [#129](https://github.com/talmolab/sleap-connect/pull/129))
+- **`sleap2` invite pairing:** `serve --pair sleap2...` (or `$SLEAP_CONNECT_PAIR`, `--pair-stdin`) pairs the worker with the app that made the invite, with nothing to copy back. The worker waits up to 2 min 30 s for you to click Approve in SLEAP, with a waiting line on stderr, including when `serve --pair` hands the invite to a worker that is already running. ([#125](https://github.com/talmolab/sleap-connect/pull/125), [#129](https://github.com/talmolab/sleap-connect/pull/129), [#132](https://github.com/talmolab/sleap-connect/pull/132))
 - **sleap-nn 0.4 parity** for training and inference options, including centroid-only `sleap-nn predict`, tracking and pretrained backbones; the `nn` extra bundles `[backbones]`. ([#125](https://github.com/talmolab/sleap-connect/pull/125))
 - **`labels_url` downloads:** the worker fetches `.slp` / `.pkg.slp` packages from SLEAP Share (`slp.sh`) and allowed HTTPS hosts itself, with a cache and progress logs. HTTPS only, with an allowlist (`--allow-labels-domain`), size and time limits, and checks on every redirect. ([#125](https://github.com/talmolab/sleap-connect/pull/125), [#126](https://github.com/talmolab/sleap-connect/pull/126))
 - **Lifecycle options:** `--until-jobs-done` (the default with `--background`), `--idle-timeout`, `--max-lifetime`, `--persistent`, `--allow-remote-stop`; `--reuse` / `--replace` when a worker is already running. ([#126](https://github.com/talmolab/sleap-connect/pull/126))
-- **`serve --managed`** for SLEAP Desktop: a foreground worker the app runs and stops (`--parent-pid`), sharing only its `--share` folders, with a ready file, a GPU hold while the app runs its own job, plain one-line errors, and `--json` output for `status`, `pair`, `clients` and `stop`. `--no-auto-share-cwd` turns off sharing the current folder. Supersedes [#128](https://github.com/talmolab/sleap-connect/pull/128).
+- **`serve --managed`** for SLEAP Desktop: a foreground worker the app runs and stops (`--parent-pid`), sharing only its `--share` folders, with a ready file, a GPU hold while the app runs its own job, plain one-line errors, and `--json` output for `status`, `pair`, `clients` and `stop`. `--no-auto-share-cwd` turns off sharing the current folder. ([#133](https://github.com/talmolab/sleap-connect/pull/133), supersedes [#128](https://github.com/talmolab/sleap-connect/pull/128))
 - **`sleap-connect stop`** as a top-level command, with `--all` and `--cancel-jobs`. ([#126](https://github.com/talmolab/sleap-connect/pull/126))
 - **Clusters:** `serve --ephemeral` and `--worker-name` for multi-node jobs sharing one `$HOME`; `serve` reports when it detects SLURM, PBS, LSF, SGE, Run:ai or Kubernetes. ([#125](https://github.com/talmolab/sleap-connect/pull/125), [#126](https://github.com/talmolab/sleap-connect/pull/126))
 - **Relay options:** `--relay-url`, and `SLEAP_CONNECT_DISABLE_RELAY=1` or `/etc/sleap-connect/policy.toml` for IT policy. ([#126](https://github.com/talmolab/sleap-connect/pull/126))
@@ -35,12 +49,11 @@ Pre-release for SLEAP 3.0: sleap-nn 0.4, sleap-io 0.10 and sleap-app 0.2.
 
 ### Security
 
-- Local CLI control (`jobs`, `stop`, invites) authenticates over loopback with a per-boot token instead of trusting the worker's own key over the network.
-- WebSocket `Origin` allowlist, pre-auth frame and connection limits, and authenticated result downloads.
-- Shared-folder jailing for frame previews, inference outputs and prediction paths; `~/.sleap-connect`, `~/.sleap-rtc`, `~/.ssh`, `~/.aws`, `~/.gnupg` and similar folders are never shared.
-- Training configs with `hydra:`, `defaults:`, `_target_` or `${...}` interpolation are rejected, and jobs run with a scrubbed environment.
-
-All in [#126](https://github.com/talmolab/sleap-connect/pull/126).
+- Local CLI control (`jobs`, `stop`, invites) authenticates over loopback with a per-boot token instead of trusting the worker's own key over the network. ([#126](https://github.com/talmolab/sleap-connect/pull/126))
+- WebSocket `Origin` allowlist, pre-auth frame and connection limits, and authenticated result downloads. ([#126](https://github.com/talmolab/sleap-connect/pull/126))
+- Shared-folder jailing for frame previews, inference outputs and prediction paths; `~/.sleap-connect`, `~/.sleap-rtc`, `~/.ssh`, `~/.aws`, `~/.gnupg` and similar folders are never shared, matched by file identity (with a case-folded fallback when file identity is unavailable) so case-variant spellings can't bypass exclusions on case-insensitive volumes. ([#126](https://github.com/talmolab/sleap-connect/pull/126), [#131](https://github.com/talmolab/sleap-connect/pull/131))
+- Training configs with `hydra:`, `defaults:`, `_target_` or `${...}` interpolation are rejected, and jobs run with a scrubbed environment (extended with proxy, CA bundle, HuggingFace/W&B, ROCm and Windows variables while blocking secret keys). ([#126](https://github.com/talmolab/sleap-connect/pull/126), [#136](https://github.com/talmolab/sleap-connect/pull/136))
+- Pre-release alpha hardening: per-peer auth failure rate limiting (exempting loopback `auth.local`), a 15 s post-hello authentication deadline on remote connections, SQLite WAL mode with read-only `status --json` and JSON-safe error handling, prerelease version floors in `uvx` / `uv tool` hints, and `sleap-nn` 0.4 local-path checks in `JobPathPolicy`. ([#136](https://github.com/talmolab/sleap-connect/pull/136))
 
 ## [0.0.8] - 2026-11-04
 
