@@ -37,7 +37,7 @@ import signal
 import sys
 import time
 from pathlib import Path
-from typing import Dict, Optional, Sequence, Union
+from typing import Dict, List, Optional, Sequence, Union
 
 import subprocess
 
@@ -61,6 +61,10 @@ _background_tasks: set = set()
 # generous enough to absorb that without being so loose it'd accept a
 # different process that happened to start within the same second.
 _START_TIME_TOLERANCE_SECS = 2.0
+
+# How long `kill_job` waits for SIGKILLed processes to be gone before
+# returning, so the CLI doesn't report a job ended while it's still exiting.
+_KILL_WAIT_SECS = 3.0
 
 _EXIT_CODE_WRAPPER = Path(__file__).with_name("_exit_code_wrapper.py")
 
@@ -473,8 +477,9 @@ def send_stop_signal(pid: int) -> None:
 def send_cancel_signal(pid: int, started_at: Optional[float] = None) -> None:
     """Hard-cancel a job's process group (SIGTERM, escalating to SIGKILL).
 
-    Passes `started_at` into `_escalate_to_sigkill` to guard against PID reuse
-    during the grace window.
+    Guards against PID reuse up front when `started_at` is provided, and
+    passes the effective start time into `_escalate_to_sigkill` so leftovers
+    in the group can still be cleaned up without signalling a reused PID.
     """
     try:
         if started_at is not None and not is_alive(pid, started_at):
@@ -485,12 +490,15 @@ def send_cancel_signal(pid: int, started_at: Optional[float] = None) -> None:
             return
 
         pgid = os.getpgid(pid)
+        effective_started_at = (
+            started_at if started_at is not None else psutil.Process(pid).create_time()
+        )
         logging.info("Sending SIGTERM to process group %d (hard cancel)", pgid)
         os.killpg(pgid, signal.SIGTERM)
-        task = asyncio.create_task(_escalate_to_sigkill(pid, started_at=started_at))
+        task = asyncio.create_task(_escalate_to_sigkill(pid, effective_started_at))
         _background_tasks.add(task)
         task.add_done_callback(_background_tasks.discard)
-    except (ProcessLookupError, psutil.NoSuchProcess):
+    except (ProcessLookupError, psutil.NoSuchProcess, psutil.AccessDenied):
         pass
 
 
@@ -503,20 +511,96 @@ def _windows_job_processes(pid: int) -> list:
     return wrapper.children(recursive=True) or [wrapper]
 
 
-async def _escalate_to_sigkill(pid: int, started_at: Optional[float] = None) -> None:
+async def _escalate_to_sigkill(pid: int, started_at: float) -> None:
     await asyncio.sleep(_CANCEL_GRACE_SECS)
-    try:
-        if started_at is not None:
-            if not is_alive(pid, started_at):
-                return
-        elif not psutil.pid_exists(pid):
-            return
-        pgid = os.getpgid(pid)
+    # Every process left in the job's group, not just the wrapper: the
+    # wrapper exits as soon as sleap-nn's main process does, and a child of
+    # it that outlived SIGTERM (a data-loader or DDP worker) would otherwise
+    # be left running, holding the GPU.
+    survivors = job_processes(pid, started_at)
+    if survivors:
         logging.warning(
-            "Process group %d did not exit after SIGTERM (%ds), escalating to SIGKILL",
-            pgid,
-            _CANCEL_GRACE_SECS,
+            f"{len(survivors)} process(es) of process group {pid} did not exit "
+            f"after SIGTERM ({_CANCEL_GRACE_SECS}s), escalating to SIGKILL"
         )
-        os.killpg(pgid, signal.SIGKILL)
-    except (ProcessLookupError, psutil.NoSuchProcess):
-        pass
+    for proc in survivors:
+        try:
+            proc.kill()
+        except psutil.Error:
+            pass
+
+
+def job_processes(pid: int, started_at: float) -> List[psutil.Process]:
+    """The live processes of the job whose wrapper is `pid`, started at
+    `started_at` (as recorded by `spawn_detached`).
+
+    On POSIX, every process in the job's process group (its ID is the
+    wrapper's PID: the job was spawned in its own session), including any
+    left behind after the wrapper itself exited. Guarded against PID reuse:
+    if `pid` now belongs to a different process, the OS can't have reused it
+    while the job's group still existed, so the job is gone and this returns
+    []. Processes started before the job are never counted.
+
+    On Windows (no process groups), the wrapper and its descendants, while
+    the wrapper is alive.
+    """
+    if sys.platform == "win32":
+        if not is_alive(pid, started_at):
+            return []
+        try:
+            wrapper = psutil.Process(pid)
+            return [wrapper, *wrapper.children(recursive=True)]
+        except psutil.Error:
+            return []
+
+    try:
+        leader = psutil.Process(pid)
+        if (
+            leader.status() != psutil.STATUS_ZOMBIE
+            and abs(leader.create_time() - started_at) > _START_TIME_TOLERANCE_SECS
+        ):
+            return []  # PID reused: not our job
+    except psutil.NoSuchProcess:
+        pass  # wrapper gone; members of its group may not be
+    except psutil.AccessDenied:
+        return []
+
+    members = []
+    for proc in psutil.process_iter():
+        try:
+            if (
+                os.getpgid(proc.pid) == pid
+                and proc.status() != psutil.STATUS_ZOMBIE
+                and proc.create_time() >= started_at - _START_TIME_TOLERANCE_SECS
+            ):
+                members.append(proc)
+        except (OSError, psutil.Error):
+            continue
+    return members
+
+
+def kill_job(pid: int, started_at: float) -> int:
+    """End a job's processes without a worker: SIGTERM, then SIGKILL whatever
+    is left after `_CANCEL_GRACE_SECS`. Blocking; for the CLI.
+
+    Uses `job_processes`, so a reused PID is never signalled.
+
+    Returns:
+        How many of the job's processes were still running.
+    """
+    procs = job_processes(pid, started_at)
+    for proc in procs:
+        try:
+            proc.terminate()
+        except psutil.Error:
+            pass
+    _, alive = psutil.wait_procs(procs, timeout=_CANCEL_GRACE_SECS)
+    # Anything that outlived SIGTERM, or was started while it was sent.
+    survivors = [*alive, *job_processes(pid, started_at)]
+    for proc in survivors:
+        try:
+            proc.kill()
+        except psutil.Error:
+            pass
+    psutil.wait_procs(survivors, timeout=_KILL_WAIT_SECS)
+    return len(procs)
