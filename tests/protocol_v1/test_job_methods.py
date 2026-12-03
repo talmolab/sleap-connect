@@ -2181,3 +2181,92 @@ class TestSubmittedBy:
             j["job_id"]: j for j in (await methods.list_jobs({}, conn=None))["jobs"]
         }
         assert listed[job_id]["submitted_by"] == "device-abc"
+
+
+class TestPredictOptionsV3Rpc:
+    """RPC submission, persistence, and validation for predict_options_v3."""
+
+    async def test_submit_preserves_predict_options_v3_through_store_and_status(
+        self, store, tmp_path
+    ):
+        captured_specs = []
+
+        class _CapturingBuilder:
+            def build_command(self, spec, zmq_ports=None):
+                captured_specs.append(spec)
+                return [sys.executable, "-c", "pass"]
+
+        server = ProtocolV1Server(node_id="test-node")
+        methods = JobMethods(
+            server,
+            store,
+            JobQueue(max_concurrent=1),
+            log_dir=tmp_path / "logs",
+            command_builder=_CapturingBuilder(),
+        )
+        payload = {
+            "type": "track",
+            "data_path": "/data/labels.slp",
+            "model_paths": ["/models/det", "/models/pose"],
+            "bbox_vis_beta": 0.5,
+            "probpose_threshold": 0.2,
+            "chirality_view": "POSITIVE",
+            "pose_nms_oks_threshold": 0.7,
+            "pose_nms_box_iou": 0.6,
+        }
+        result = await methods.submit({"spec": payload}, conn=None)
+        job_id = result["job_id"]
+        await _wait_for_terminal(methods, store, job_id)
+
+        record = await store.get_job(job_id)
+        assert isinstance(record.spec, TrackJobSpec)
+        assert record.spec.bbox_vis_beta == 0.5
+        assert record.spec.probpose_threshold == 0.2
+        assert record.spec.chirality_view == "positive"
+        assert record.spec.pose_nms_oks_threshold == 0.7
+        assert record.spec.pose_nms_box_iou == 0.6
+
+        assert len(captured_specs) == 1
+        assert captured_specs[0].chirality_view == "positive"
+        assert captured_specs[0].pose_nms_oks_threshold == 0.7
+
+        status = await methods.status({"job_id": job_id}, conn=None)
+        assert status["spec"]["bbox_vis_beta"] == 0.5
+        assert status["spec"]["probpose_threshold"] == 0.2
+        assert status["spec"]["chirality_view"] == "positive"
+        assert status["spec"]["pose_nms_oks_threshold"] == 0.7
+        assert status["spec"]["pose_nms_box_iou"] == 0.6
+
+    @pytest.mark.parametrize(
+        "bad_fields",
+        [
+            {"bbox_vis_beta": -0.5},
+            {"probpose_threshold": 1.2},
+            {"chirality_view": "invalid"},
+            {"pose_nms_oks_threshold": -0.1},
+            {"pose_nms_box_iou": 1.5},
+        ],
+    )
+    async def test_submit_rejects_invalid_predict_options_v3(
+        self, store, tmp_path, bad_fields
+    ):
+        methods = _make_methods(store, tmp_path, [sys.executable, "-c", "pass"])
+        payload = {
+            "type": "track",
+            "data_path": "/data/labels.slp",
+            "model_paths": ["/models/pose"],
+            **bad_fields,
+        }
+        with pytest.raises(ProtocolError) as exc_info:
+            await methods.submit({"spec": payload}, conn=None)
+        assert exc_info.value.code == "job.spec_invalid"
+
+        # Invalid options inside post_inference are also rejected at submit time.
+        train_payload = {
+            "type": "train",
+            "config_content": "model_config: {}\n",
+            "post_inference": [bad_fields],
+        }
+        with pytest.raises(ProtocolError) as train_exc:
+            await methods.submit({"spec": train_payload}, conn=None)
+        assert train_exc.value.code == "job.spec_invalid"

@@ -257,6 +257,11 @@ class TrackJobSpec:
     flip_test: bool = False
     rescore: bool = False
     bbox_nms_iou: Optional[float] = None
+    bbox_vis_beta: Optional[float] = None
+    probpose_threshold: Optional[float] = None
+    chirality_view: Optional[str] = None
+    pose_nms_oks_threshold: Optional[float] = None
+    pose_nms_box_iou: Optional[float] = None
     slp_version: Optional[str] = None
     centroid_only: bool = False
     centroid_output: Optional[str] = None
@@ -324,6 +329,12 @@ class TrackJobSpec:
         "predicted",
         "random",
     }
+    _VALID_CHIRALITY_VIEWS: ClassVar[Set[Optional[str]]] = {
+        None,
+        "auto",
+        "positive",
+        "negative",
+    }
 
     def __post_init__(self):
         """Migrate deprecated only_suggested_frames flag and validate field types."""
@@ -346,6 +357,29 @@ class TrackJobSpec:
         _check_bool("flip_test", self.flip_test)
         _check_bool("rescore", self.rescore)
         _check_opt_float("bbox_nms_iou", self.bbox_nms_iou, min_val=0.0, max_val=1.0)
+        _check_opt_float("bbox_vis_beta", self.bbox_vis_beta, min_val=0.0)
+        _check_opt_float(
+            "probpose_threshold", self.probpose_threshold, min_val=0.0, max_val=1.0
+        )
+        _check_opt_str("chirality_view", self.chirality_view)
+        if self.chirality_view is not None:
+            normalized_chirality = self.chirality_view.lower()
+            if normalized_chirality not in self._VALID_CHIRALITY_VIEWS:
+                valid = sorted(v for v in self._VALID_CHIRALITY_VIEWS if v is not None)
+                raise ValueError(
+                    f"chirality_view must be one of {valid} or None; "
+                    f"got {self.chirality_view!r}"
+                )
+            self.chirality_view = normalized_chirality
+        _check_opt_float(
+            "pose_nms_oks_threshold",
+            self.pose_nms_oks_threshold,
+            min_val=0.0,
+            max_val=1.0,
+        )
+        _check_opt_float(
+            "pose_nms_box_iou", self.pose_nms_box_iou, min_val=0.0, max_val=1.0
+        )
         _check_opt_str("slp_version", self.slp_version)
         _check_bool("centroid_only", self.centroid_only)
         _check_opt_str("centroid_output", self.centroid_output)

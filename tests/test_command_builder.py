@@ -403,12 +403,10 @@ class TestBuildTrackCommandFrameFilter:
         """
         builder = CommandBuilder()
         cmd = builder.build_track_command(self._spec(only_suggested_frames=True))
-        suggested_flag_count = sum(
-            1 for f in cmd if f == "--only_suggested_frames"
-        )
-        assert suggested_flag_count == 1, (
-            f"Expected exactly 1 'suggested' flag; got {suggested_flag_count} in {cmd!r}"
-        )
+        suggested_flag_count = sum(1 for f in cmd if f == "--only_suggested_frames")
+        assert (
+            suggested_flag_count == 1
+        ), f"Expected exactly 1 'suggested' flag; got {suggested_flag_count} in {cmd!r}"
 
     def test_explicit_frame_filter_overrides_only_suggested_frames(self):
         """When both fields are set, frame_filter wins (per __post_init__ docs)."""
@@ -495,9 +493,18 @@ class TestTrackOptionsV2AndVersionGating:
 
     def test_uses_track_only_for_sleap_nn_below_0_3_2(self):
         spec = TrackJobSpec(data_path="/d/a.slp", model_paths=["/m/1"])
-        assert CommandBuilder(sleap_nn_version="0.3.1").build_track_command(spec)[1] == "track"
-        assert CommandBuilder(sleap_nn_version="0.3.2").build_track_command(spec)[1] == "predict"
-        assert CommandBuilder(sleap_nn_version="0.4.0a0").build_track_command(spec)[1] == "predict"
+        assert (
+            CommandBuilder(sleap_nn_version="0.3.1").build_track_command(spec)[1]
+            == "track"
+        )
+        assert (
+            CommandBuilder(sleap_nn_version="0.3.2").build_track_command(spec)[1]
+            == "predict"
+        )
+        assert (
+            CommandBuilder(sleap_nn_version="0.4.0a0").build_track_command(spec)[1]
+            == "predict"
+        )
 
     def test_emits_0_4_and_track_options_v2_flags(self):
         builder = CommandBuilder(sleap_nn_version="0.4.0a0")
@@ -656,3 +663,83 @@ class TestBuildTrackCommandBoxModels:
         )
         cmd = CommandBuilder(sleap_nn_version="0.4.0a0").build_track_command(spec)
         assert cmd[1] == "predict"
+
+
+class TestPredictOptionsV3Flags:
+    """Tests for predict_options_v3 CLI flag emission and predict gating."""
+
+    _V3_FLAGS = (
+        "--bbox_vis_beta",
+        "--probpose_threshold",
+        "--chirality_view",
+        "--pose_nms_oks_threshold",
+        "--pose_nms_box_iou",
+    )
+
+    def test_emits_all_five_canonical_flags_when_use_predict_true(self):
+        builder = CommandBuilder(sleap_nn_version="0.4.0a2")
+        spec = TrackJobSpec(
+            data_path="/d/a.slp",
+            model_paths=["/m/det", "/m/pose"],
+            bbox_vis_beta=0.5,
+            probpose_threshold=0.25,
+            chirality_view="POSITIVE",
+            pose_nms_oks_threshold=0.65,
+            pose_nms_box_iou=0.6,
+        )
+        cmd = builder.build_track_command(spec)
+        assert cmd[:2] == ["sleap-nn", "predict"]
+        expected_pairs = [
+            ("--bbox_vis_beta", "0.5"),
+            ("--probpose_threshold", "0.25"),
+            ("--chirality_view", "positive"),
+            ("--pose_nms_oks_threshold", "0.65"),
+            ("--pose_nms_box_iou", "0.6"),
+        ]
+        for flag, expected in expected_pairs:
+            assert flag in cmd, f"missing {flag} in {cmd}"
+            assert cmd[cmd.index(flag) + 1] == expected
+
+    def test_emits_zero_and_auto_values_when_explicitly_set(self):
+        builder = CommandBuilder(sleap_nn_version="0.4.0a2")
+        spec = TrackJobSpec(
+            data_path="/d/a.slp",
+            model_paths=["/m/pose"],
+            bbox_vis_beta=0.0,
+            probpose_threshold=0.0,
+            chirality_view="auto",
+            pose_nms_oks_threshold=0.0,
+            pose_nms_box_iou=0.0,
+        )
+        cmd = builder.build_track_command(spec)
+        assert cmd[cmd.index("--bbox_vis_beta") + 1] == "0.0"
+        assert cmd[cmd.index("--probpose_threshold") + 1] == "0.0"
+        assert cmd[cmd.index("--chirality_view") + 1] == "auto"
+        assert cmd[cmd.index("--pose_nms_oks_threshold") + 1] == "0.0"
+        assert cmd[cmd.index("--pose_nms_box_iou") + 1] == "0.0"
+
+    @pytest.mark.parametrize("version", ["0.4.0a2", "0.3.3"])
+    def test_omits_all_five_flags_when_none(self, version):
+        builder = CommandBuilder(sleap_nn_version=version)
+        spec = TrackJobSpec(data_path="/d/a.slp", model_paths=["/m/pose"])
+        cmd = builder.build_track_command(spec)
+        assert cmd[:2] == ["sleap-nn", "predict"]
+        for flag in self._V3_FLAGS:
+            assert flag not in cmd
+
+    def test_omits_all_five_flags_when_use_predict_false(self):
+        # sleap-nn < 0.3.2 falls back to legacy `sleap-nn track` (use_predict=False).
+        builder = CommandBuilder(sleap_nn_version="0.3.1")
+        spec = TrackJobSpec(
+            data_path="/d/a.slp",
+            model_paths=["/m/det", "/m/pose"],
+            bbox_vis_beta=0.5,
+            probpose_threshold=0.25,
+            chirality_view="negative",
+            pose_nms_oks_threshold=0.65,
+            pose_nms_box_iou=0.6,
+        )
+        cmd = builder.build_track_command(spec)
+        assert cmd[:2] == ["sleap-nn", "track"]
+        for flag in self._V3_FLAGS:
+            assert flag not in cmd
