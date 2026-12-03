@@ -29,6 +29,11 @@ _PYTHON = "python.exe" if sys.platform == "win32" else "python"
 # (matches sleap-app's MIN_SLEAP_NN_PREDICT_VERSION).
 MIN_PREDICT_VERSION = "0.3.2"
 
+# The oldest sleap-nn this worker supports fully (bbox_detr, pretrained
+# backbones, and SLP 3.0). Keep in step with the `nn` extra's floor in
+# pyproject.toml; the app reads the version from `worker.info`.
+MIN_SLEAP_NN_VERSION = "0.4.0a0"
+
 # Importing the training code pulls in torch and friends: slow on a cold
 # start (several seconds), so give it room.
 CHECK_TIMEOUT_SECS = 120
@@ -142,6 +147,12 @@ def compare_pep440(a: Optional[str], b: Optional[str]) -> Optional[int]:
     ka = (ra_pad, *pa[1:])
     kb = (rb_pad, *pb[1:])
     return -1 if ka < kb else (1 if ka > kb else 0)
+
+
+def is_older_than(version: Optional[str], minimum: str) -> bool:
+    """Whether `version` is older than `minimum`; False if either is unknown."""
+    cmp = compare_pep440(version, minimum)
+    return cmp is not None and cmp < 0
 
 
 def is_prerelease_version(version: Optional[str]) -> bool:
@@ -280,6 +291,28 @@ class SleapNNCheck:
     @property
     def ok(self) -> bool:
         return self.path is not None and self.error is None
+
+    @property
+    def outdated(self) -> bool:
+        """Whether it's older than `MIN_SLEAP_NN_VERSION` (False if unknown)."""
+        return is_older_than(self.version, MIN_SLEAP_NN_VERSION)
+
+    def update_hint(self) -> str:
+        """How to update an outdated sleap-nn, in a sentence."""
+        if self.bundled:
+            spec = sleap_connect_package_spec("nn")
+            return (
+                f'Update it with the worker: uv tool install "{spec}" '
+                "--torch-backend auto --reinstall"
+            )
+        if is_prerelease_version(MIN_SLEAP_NN_VERSION):
+            return (
+                "Update it: uv tool install --python 3.11 "
+                f'"sleap-nn[torch,backbones]>={MIN_SLEAP_NN_VERSION},<0.5.0" '
+                '--with "sleap-io>=0.10.0a0,<0.11.0" '
+                "--torch-backend auto --reinstall"
+            )
+        return "Update it: uv tool upgrade sleap-nn"
 
     def hint(self) -> Optional[str]:
         """What to do about a problem, in a sentence."""

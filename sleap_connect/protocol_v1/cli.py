@@ -42,6 +42,7 @@ import rich_click as click
 from sleap_connect.config import load_policy
 from sleap_connect.jobs.process import is_alive, send_cancel_signal
 from sleap_connect.jobs.sleap_nn import (
+    MIN_SLEAP_NN_VERSION,
     SleapNNCheck,
     check_sleap_nn,
     sleap_connect_package_spec,
@@ -1493,6 +1494,17 @@ def _print_sleap_nn_check(check: Optional[SleapNNCheck]) -> None:
         if device:
             parts.append(device)
         click.echo("  " + " · ".join(parts))
+        if check.outdated:
+            click.echo(
+                click.style(
+                    _glyph("⚠", "!")
+                    + f" sleap-nn {check.version} is older than {MIN_SLEAP_NN_VERSION}:"
+                    " bbox_detr, pretrained backbones, and SLP 3.0 won't run here.",
+                    fg="yellow",
+                    bold=True,
+                )
+            )
+            click.echo(f"  {check.update_hint()}")
         return
     problem = "isn't installed" if check.path is None else f"can't start: {check.error}"
     click.echo(
@@ -1531,7 +1543,16 @@ def print_sleap_nn_doctor_section() -> bool:
         click.echo(f"  Starts: {click.style('✗ ' + check.error, fg='red')}")
         click.echo(f"  {check.hint()}")
         return False
-    click.echo(f"  Version: {check.version or 'unknown'} {ok_mark}")
+    if check.outdated:
+        warn = click.style(
+            f"older than {MIN_SLEAP_NN_VERSION}: "
+            "bbox_detr, pretrained backbones, and SLP 3.0 won't run",
+            fg="yellow",
+        )
+        click.echo(f"  Version: {check.version} {warn}")
+        click.echo(f"  {check.update_hint()}")
+    else:
+        click.echo(f"  Version: {check.version or 'unknown'} {ok_mark}")
     if check.torch:
         click.echo(f"  PyTorch: {check.torch}")
         device = _sleap_nn_device(check)

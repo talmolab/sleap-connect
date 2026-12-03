@@ -1,6 +1,7 @@
 """Tests for command building from job specifications."""
 
 import pytest
+import yaml
 
 from sleap_connect.jobs.spec import TrainJobSpec, TrackJobSpec
 from sleap_connect.jobs.builder import CommandBuilder, DEFAULT_ZMQ_PORTS
@@ -608,3 +609,50 @@ class TestTrackOptionsV2AndVersionGating:
         cmd = builder.build_track_command(spec)
         assert cmd[cmd.index("--integral_refinement") + 1] == "integral"
         assert cmd[cmd.index("--integral_patch_size") + 1] == "7"
+
+
+def _model_dir(tmp_path, name, head):
+    """A trained-model folder whose training_config.yaml has one live head."""
+    heads = {
+        "centroid": None,
+        "centered_instance": None,
+        "bbox_centernet": None,
+        "bbox_ssd": None,
+        "bbox_detr": None,
+    }
+    heads[head] = {"confmaps": {"sigma": 2.5}}
+    d = tmp_path / name
+    d.mkdir()
+    (d / "training_config.yaml").write_text(
+        yaml.safe_dump({"model_config": {"head_configs": heads}})
+    )
+    return str(d)
+
+
+class TestBuildTrackCommandBoxModels:
+    """Box detectors run with `sleap-nn predict`."""
+
+    @pytest.mark.parametrize("head", ["bbox_centernet", "bbox_ssd", "bbox_detr"])
+    def test_box_detector_alone_uses_predict(self, tmp_path, head):
+        spec = TrackJobSpec(
+            data_path="/d/labels.slp",
+            model_paths=[_model_dir(tmp_path, "det", head)],
+            frame_filter="suggested",
+            batch_size=4,
+        )
+        cmd = CommandBuilder(sleap_nn_version="0.4.0a0").build_track_command(spec)
+        assert cmd[1] == "predict"
+        assert "--only_suggested_frames" in cmd
+        assert cmd[cmd.index("--batch_size") + 1] == "4"
+
+    @pytest.mark.parametrize("head", ["bbox_centernet", "bbox_ssd", "bbox_detr"])
+    def test_top_down_with_boxes_uses_predict(self, tmp_path, head):
+        spec = TrackJobSpec(
+            data_path="/d/labels.slp",
+            model_paths=[
+                _model_dir(tmp_path, "det", head),
+                _model_dir(tmp_path, "ci", "centered_instance"),
+            ],
+        )
+        cmd = CommandBuilder(sleap_nn_version="0.4.0a0").build_track_command(spec)
+        assert cmd[1] == "predict"

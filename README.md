@@ -171,7 +171,9 @@ pip install "sleap-connect[nn]>=0.1.0a0"
 The `nn` extra installs sleap-nn 0.4 and sleap-io 0.10 with the worker. Already have sleap-nn
 installed on its own (`uv tool install sleap-nn`)? Install the worker without the extra,
 `uv tool install "sleap-connect>=0.1.0a0"`, and it runs the `sleap-nn` on your PATH (this release is
-built for sleap-nn 0.4). One installed with the worker is used first.
+built for sleap-nn 0.4: `bbox_detr`, pretrained backbones, and SLP 3.0 need `0.4.0a0` or newer,
+and `serve` and `doctor` warn when it's older; CenterNet and SSD box models work from `0.3.5`).
+One installed with the worker is used first.
 
 The development version of this release, from the `release/0.1` branch:
 
