@@ -54,8 +54,9 @@ from sleap_connect.protocol_v1 import managed as managed_mod
 from sleap_connect.protocol_v1.pairing import MAX_TICKET_TTL_SECS
 from sleap_connect.protocol_v1.runner import (
     DEFAULT_BLOB_PORT_OFFSET,
-    DEFAULT_DATA_DIR,
+    DEFAULT_DATA_DIR_DISPLAY,
     DEFAULT_PORT,
+    default_data_dir,
     devices_path,
     identity_path,
     job_store_path,
@@ -203,7 +204,7 @@ def _warn_broad_folder(path: Path) -> None:
         click.echo(
             click.style(
                 f"  {_glyph('⚠', '!')} Warning: sharing {path} exposes your whole home "
-                "directory or root filesystem (~/.sleap-connect, ~/.ssh, ~/.aws, ~/.gnupg, "
+                "directory or root filesystem (~/.sleap/connect, ~/.sleap/app, ~/.ssh, ~/.aws, ~/.gnupg, "
                 "etc. remain hard-excluded). Consider cd-ing into a project folder instead.",
                 fg="yellow",
                 bold=True,
@@ -352,7 +353,7 @@ def _short_fingerprint(node_id: Optional[str]) -> Optional[str]:
 
 
 def _is_default_data_dir(data_dir: Path) -> bool:
-    return same_path(data_dir.expanduser(), DEFAULT_DATA_DIR.expanduser())
+    return same_path(data_dir.expanduser(), default_data_dir())
 
 
 def _dedupe_paths(paths: Sequence[str]) -> List[str]:
@@ -828,8 +829,8 @@ def _print_unshared_folders(data_dir: Path, folders: Sequence[Path]) -> None:
 )
 @click.option(
     "--data-dir",
-    default=str(DEFAULT_DATA_DIR),
-    show_default=True,
+    default=lambda: str(default_data_dir()),
+    show_default=DEFAULT_DATA_DIR_DISPLAY,
     help="Where to persist identity, trust store, pairing tickets, and jobs.",
 )
 @click.option(
@@ -1879,7 +1880,7 @@ def _print_sharing_rows(
         click.echo(f"{indent}{extra}")
     click.echo(
         click.style(
-            f"{indent}Sensitive dotfiles (~/.ssh, ~/.aws, ~/.sleap-connect) are always excluded.",
+            f"{indent}Sensitive dotfiles (~/.ssh, ~/.aws, ~/.sleap/connect) are always excluded.",
             dim=True,
         )
     )
@@ -2073,7 +2074,7 @@ def _stop_one(
 @click.option(
     "--data-dir",
     default=None,
-    help=f"Worker data directory. [default: {DEFAULT_DATA_DIR}]",
+    help=f"Worker data directory. [default: {DEFAULT_DATA_DIR_DISPLAY}]",
 )
 @click.option(
     "--json",
@@ -2104,7 +2105,7 @@ def stop_cmd(
     """
     if stop_all:
         found = daemon.list_running(force_stale=force_stale)
-        default = DEFAULT_DATA_DIR.expanduser()
+        default = default_data_dir()
         if not any(same_path(d.expanduser(), default) for d, _ in found):
             if (r := daemon.read_running(default, force_stale=force_stale)) is not None:
                 found.append((default, r))
@@ -2694,8 +2695,8 @@ async def _serve_async(
 )
 @click.option(
     "--data-dir",
-    default=str(DEFAULT_DATA_DIR),
-    show_default=True,
+    default=lambda: str(default_data_dir()),
+    show_default=DEFAULT_DATA_DIR_DISPLAY,
     help="Must match the --data-dir a running 'sleap-connect serve' is using.",
 )
 @click.option(
@@ -2854,7 +2855,7 @@ def _ago(ts: Optional[float]) -> str:
 _DATA_DIR_OPTION = click.option(
     "--data-dir",
     default=None,
-    help=f"Worker data directory (same as 'serve'). [default: {DEFAULT_DATA_DIR}]",
+    help=f"Worker data directory (same as 'serve'). [default: {DEFAULT_DATA_DIR_DISPLAY}]",
 )
 
 
@@ -2886,7 +2887,7 @@ def clients(ctx: click.Context, data_dir: Optional[str], as_json: bool):
     ctx.obj = {"data_dir": data_dir}
     if ctx.invoked_subcommand is not None:
         return
-    data_dir_path = Path(data_dir or DEFAULT_DATA_DIR).expanduser()
+    data_dir_path = Path(data_dir or default_data_dir()).expanduser()
     has_store = (
         devices_path(data_dir_path).exists() or trust_store_path(data_dir_path).exists()
     )
@@ -2937,7 +2938,7 @@ def clients_remove(
 ):
     """Unpair devices, by name or ID prefix."""
     data_dir_path = Path(
-        data_dir or (ctx.obj or {}).get("data_dir") or DEFAULT_DATA_DIR
+        data_dir or (ctx.obj or {}).get("data_dir") or default_data_dir()
     ).expanduser()
     if remove_all == bool(targets):
         raise click.UsageError("Name the devices to remove, or pass --all.")
@@ -3003,7 +3004,8 @@ def _match_devices(devices, target: str) -> list:
     return [d for d in devices if d.node_id.startswith(target)]
 
 
-def print_doctor_section(data_dir: Path = DEFAULT_DATA_DIR) -> bool:
+def print_doctor_section(data_dir: Optional[Path] = None) -> bool:
+    data_dir = data_dir if data_dir is not None else default_data_dir()
     all_ok = True
 
     click.echo("")
@@ -3312,7 +3314,7 @@ def status(data_dir: Optional[str], force_stale: bool, as_json: bool):
         )
     else:
         found = daemon.list_running(force_stale=force_stale)
-        default = DEFAULT_DATA_DIR.expanduser()
+        default = default_data_dir()
         if not any(same_path(d.expanduser(), default) for d, _ in found):
             if (r := daemon.read_running(default, force_stale=force_stale)) is not None:
                 found.append((default, r))
@@ -3416,7 +3418,7 @@ def shell_hook_status():
 
 
 def _data_dir(data_dir: Optional[str]) -> Path:
-    return Path(data_dir or DEFAULT_DATA_DIR).expanduser()
+    return Path(data_dir or default_data_dir()).expanduser()
 
 
 @click.command(name="add-folder")

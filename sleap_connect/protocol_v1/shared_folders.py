@@ -6,7 +6,8 @@ Security invariants (H4 & H5):
 - Session-only folders (e.g., auto-shared `cwd` and explicit CLI folders passed
   to `serve`) are held in memory on `SharedFolderFileManager` and NOT silently
   persisted into `shared_folders.json` unless the user explicitly opts in.
-- Sensitive user paths (`~/.sleap-connect`, `~/.sleap-rtc`, `~/.ssh`, `~/.aws`,
+- Sensitive user paths (`~/.sleap/connect`, `~/.sleap/app` and their old names
+  `~/.sleap-connect`, `~/.sleap-rtc`, `~/.sleap-app`, `~/.ssh`, `~/.aws`,
   `~/.gnupg`, `~/.kube`, `~/.netrc`, `~/.git-credentials`, `~/.config/gcloud`,
   `data_dir`, `trust_store_dir`, and `extra_excluded_dirs`) are ALWAYS hard-excluded,
   even when `$HOME` is shared.
@@ -153,7 +154,8 @@ class SharedFolderFileManager(FileManager):
     """A `FileManager` backed by persisted + session-only shared folders.
 
     Hard-excludes `data_dir`, `extra_excluded_dirs`, and all sensitive home
-    subpaths (`~/.sleap-connect`, `~/.sleap-rtc`, `~/.ssh`, `~/.aws`,
+    subpaths (`~/.sleap/connect`, `~/.sleap/app`, `~/.sleap-connect`,
+    `~/.sleap-rtc`, `~/.sleap-app`, `~/.ssh`, `~/.aws`,
     `~/.gnupg`, `~/.kube`, `~/.netrc`, `~/.git-credentials`, `~/.config/gcloud`).
     """
 

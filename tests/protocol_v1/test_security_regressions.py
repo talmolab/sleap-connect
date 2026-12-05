@@ -797,10 +797,22 @@ class TestH2H3H4H5PathsMediaAndPairing:
             home / ".config" / "gcloud" / "credentials.db",
             home / ".sleap-connect" / "identity.json",
             home / ".sleap-rtc" / "identity.json",
+            home / ".sleap" / "connect" / "protocol_v1" / "identity.json",
+            home / ".sleap" / "app" / "connect_identity.key",
+            home / ".sleap-app" / "connect_identity.key",
             trust_dir / "devices.sqlite",
         ):
             assert not fm._is_path_allowed(secret_path), f"FM allowed {secret_path}"
             assert not policy.allows(str(secret_path)), f"Policy allowed {secret_path}"
+
+        # The rest of ~/.sleap holds nothing secret: jobs read and fill the
+        # model cache, and legacy SLEAP's preferences are harmless.
+        for public_path in (
+            home / ".sleap" / "models" / "abc123" / "best.ckpt",
+            home / ".sleap" / "1.6.3" / "preferences.yaml",
+        ):
+            assert fm._is_path_allowed(public_path), f"FM refused {public_path}"
+            assert policy.allows(str(public_path)), f"Policy refused {public_path}"
 
     async def test_media_frame_jailing_and_extension_allowlist(self, tmp_path):
         shared = tmp_path / "shared"

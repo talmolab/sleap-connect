@@ -20,13 +20,12 @@ from sleap_connect.auth.keypair import (
 )
 from sleap_connect.protocol_v1.security import atomic_write_secret
 
-DEFAULT_IDENTITY_PATH = Path.home() / ".sleap-connect" / "protocol_v1_identity.json"
-
 
 class WorkerIdentity:
     """A worker's persistent Ed25519 identity."""
 
-    def __init__(self, path: Union[str, Path] = DEFAULT_IDENTITY_PATH):
+    def __init__(self, path: Union[str, Path]):
+        """Load the key at `path` (`<data dir>/identity.json`), creating it if missing."""
         self._path = Path(path)
         self._private_key = self._load_or_generate()
 
