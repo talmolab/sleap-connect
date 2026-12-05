@@ -49,9 +49,18 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 # Sensitive paths relative to the user's home directory that must NEVER be
 # accessible via shared folders, `fs.*`, `media.frame`, or job paths.
+#
+# Only the sensitive folders of the shared `~/.sleap` (this worker's `connect/`
+# and the desktop app's `app/`, plus their old names, which become links to
+# them) are listed, not all of `~/.sleap`: its `models/` cache holds nothing
+# secret and jobs legitimately read and fill it (`sleap-nn predict -m <URL>`),
+# and legacy SLEAP's preferences there are harmless.
 SENSITIVE_HOME_SUBPATHS: Tuple[str, ...] = (
+    os.path.join(".sleap", "connect"),
+    os.path.join(".sleap", "app"),
     ".sleap-connect",
     ".sleap-rtc",
+    ".sleap-app",
     ".ssh",
     ".aws",
     ".gnupg",
@@ -72,20 +81,34 @@ def sensitive_excluded_paths(home: Optional[Path] = None) -> List[Path]:
             out.append(candidate.resolve())
         except OSError:
             out.append(candidate)
-        # Also include the unresolved path in case it's a symlink (e.g. ~/.sleap-rtc -> ~/.sleap-connect)
+        # Also include the unresolved path in case it's a link (e.g. ~/.sleap-connect -> ~/.sleap/connect)
         if candidate not in out:
             out.append(candidate)
-    # Also include SLEAP_CONNECT_HOME / SLEAP_RTC_HOME if overridden.
+    # Also wherever overrides put them: SLEAP_CONNECT_HOME / SLEAP_RTC_HOME (this
+    # folder itself) and SLEAP_HOME (the shared root: its connect/ and app/).
+    overrides: List[Path] = []
     for env_name in ("SLEAP_CONNECT_HOME", "SLEAP_RTC_HOME"):
         raw = os.environ.get(env_name)
         if raw:
-            try:
-                p = Path(raw).resolve()
-                if p not in out:
-                    out.append(p)
-            except OSError:
-                pass
+            overrides.append(Path(raw).expanduser())
+    root = os.environ.get("SLEAP_HOME", "").strip()
+    if root:
+        overrides += [
+            Path(root).expanduser() / "connect",
+            Path(root).expanduser() / "app",
+        ]
+    for candidate in overrides:
+        for p in (candidate, _resolved(candidate)):
+            if p not in out:
+                out.append(p)
     return out
+
+
+def _resolved(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except OSError:
+        return path
 
 
 def is_dev_origin_enabled(allow_dev_origin: Optional[bool] = None) -> bool:

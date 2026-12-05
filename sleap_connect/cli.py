@@ -31,55 +31,9 @@ click.rich_click.COMMAND_GROUPS = {}
 for _prog in ("sleap-connect", "sleap-rtc"):
     click.rich_click.COMMAND_GROUPS[_prog] = _TOP_GROUPS
 
-_STATEFUL_COMMANDS = {
-    "serve",
-    "stop",
-    "pair",
-    "clients",
-    "add-folder",
-    "remove-folder",
-    "folders",
-}
 
-
-_SUBCOMMAND_ARGS = "sleap_connect.subcommand_args"
-
-
-class _TopGroup(click.RichGroup):
-    """Keeps the subcommand's raw arguments so the group callback can parse
-    them (click clears them before calling it).
-
-    `Group.parse_args` returns the arguments after the subcommand's name on
-    every click 8.x, so this needs no private attribute.
-    """
-
-    def parse_args(self, ctx: click.Context, args):
-        rest = super().parse_args(ctx, args)
-        ctx.meta[_SUBCOMMAND_ARGS] = list(rest)
-        return rest
-
-
-def _subcommand_params(ctx: click.Context) -> dict:
-    """The invoked subcommand's options, parsed the way it will parse them."""
-    name = ctx.invoked_subcommand
-    cmd = ctx.command.get_command(ctx, name) if name else None
-    if cmd is None:
-        return {}
-    try:
-        sub = cmd.make_context(
-            name,
-            list(ctx.meta.get(_SUBCOMMAND_ARGS, [])),
-            parent=ctx,
-            resilient_parsing=True,
-        )
-    except Exception:
-        return {}
-    return sub.params
-
-
-@click.group(cls=_TopGroup)
-@click.pass_context
-def cli(ctx):
+@click.group()
+def cli():
     """Run sleap-nn training and inference on this machine for sleap-app.
 
     Start the worker in your data folder, pair sleap-app with the code
@@ -93,60 +47,7 @@ def cli(ctx):
     """
     from sleap_connect import home
 
-    try:
-        message = home.migrate_legacy_home()
-    except home.LegacyWorkerRunning as e:
-        sub_params = _subcommand_params(ctx)
-        as_json = bool(sub_params.get("as_json"))
-        if (ctx.invoked_subcommand == "serve" and sub_params.get("stop")) or (
-            ctx.invoked_subcommand == "stop"
-        ):
-            import json
-
-            from sleap_connect.protocol_v1 import daemon
-
-            legacy_dir = home.legacy_data_dir()
-            daemon.stop_running(legacy_dir)
-            moved = home.migrate_legacy_home()
-            if ctx.invoked_subcommand == "stop" and as_json:
-                click.echo(
-                    json.dumps(
-                        {
-                            "stopped": [
-                                {
-                                    "data_dir": str(legacy_dir.expanduser().resolve()),
-                                    "pid": e.pid,
-                                    "surviving_jobs": [],
-                                }
-                            ]
-                        },
-                        indent=2,
-                    )
-                )
-                ctx.exit(0)
-            click.echo(f"Stopped the worker started by sleap-rtc (pid {e.pid}).")
-            if moved:
-                click.echo(moved)
-            click.echo("Start it again with 'sleap-connect serve'.")
-            ctx.exit(0)
-        warning = (
-            f"A worker started by sleap-rtc is still running (pid {e.pid}). Stop it "
-            "with 'sleap-connect stop' (its paired devices, shared folders "
-            "and jobs then move to ~/.sleap-connect), then start it again with "
-            "'sleap-connect serve'."
-        )
-        if ctx.invoked_subcommand in _STATEFUL_COMMANDS:
-            if as_json or sub_params.get("managed"):
-                # Plain, like the subcommands' own errors in these modes.
-                import json
-
-                if as_json:
-                    click.echo(json.dumps({"error": warning}))
-                click.echo(f"Error: {warning}", err=True)
-                ctx.exit(1)
-            raise click.ClickException(warning)
-        click.echo(click.style(warning, fg="yellow"), err=True)
-        return
+    message = home.migrate_legacy_home()
     if message:
         click.echo(message, err=True)
 

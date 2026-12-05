@@ -17,8 +17,6 @@ from typing import Iterable, List, Optional, Set, Tuple, Union
 
 from sleap_connect.protocol_v1.security import ensure_dir_0700, restrict_file_0600
 
-DEFAULT_TRUST_STORE_PATH = Path.home() / ".sleap-connect" / "protocol_v1_devices.sqlite"
-
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS paired_devices (
     node_id TEXT PRIMARY KEY,
@@ -76,7 +74,7 @@ class TrustStore:
 
     def __init__(
         self,
-        path: Union[str, Path] = DEFAULT_TRUST_STORE_PATH,
+        path: Union[str, Path],
         legacy_json_path: Optional[Union[str, Path]] = None,
     ):
         self._path = Path(path)

@@ -57,9 +57,24 @@ from sleap_connect.protocol_v1.worker_info import (
     relay_host_from_url,
 )
 
-DEFAULT_DATA_DIR = Path.home() / ".sleap-connect" / "protocol_v1"
+#: How the default data dir is shown in help texts (see `default_data_dir`).
+DEFAULT_DATA_DIR_DISPLAY = "~/.sleap/connect/protocol_v1"
 DEFAULT_PORT = 9631
 DEFAULT_BLOB_PORT_OFFSET = 1
+
+
+def default_data_dir() -> Path:
+    """The worker's data dir unless `--data-dir` says otherwise.
+
+    `protocol_v1` in the per-user sleap-connect folder (`~/.sleap/connect`, see
+    `sleap_connect.home`). Resolved on each call, not at import: the folder
+    depends on `$SLEAP_CONNECT_HOME`/`$SLEAP_HOME` and on whether the old
+    `~/.sleap-connect` has been imported yet.
+    """
+    from sleap_connect.home import home_dir
+
+    return home_dir() / "protocol_v1"
+
 
 DISTRIBUTION_NAMES = ("sleap-connect", "sleap-rtc")
 
@@ -192,10 +207,21 @@ class WorkerServer:
                 self._iroh_serve_task.cancel()
 
 
+def _ensure_home_if_inside(data_dir: Path) -> None:
+    """Create the per-user folder owner-only before a data dir inside it, so
+    `ensure_dir_0700(data_dir)` doesn't leave its parent with default modes.
+    """
+    from sleap_connect.home import ensure_home_dir, home_dir
+    from sleap_connect.path_containment import is_within
+
+    if is_within(data_dir, home_dir()):
+        ensure_home_dir()
+
+
 async def start_worker_server(
     host: str = "127.0.0.1",
     port: int = DEFAULT_PORT,
-    data_dir: Path = DEFAULT_DATA_DIR,
+    data_dir: Optional[Path] = None,
     file_manager: Optional[object] = None,
     blob_port: Optional[int] = None,
     enable_iroh: bool = False,
@@ -239,7 +265,8 @@ async def start_worker_server(
         if effective_scope in ("lan", "remote"):
             enable_iroh = True
 
-    data_dir = Path(data_dir)
+    data_dir = Path(data_dir) if data_dir is not None else default_data_dir()
+    _ensure_home_if_inside(data_dir)
     ensure_dir_0700(data_dir)
     if blob_port is None:
         blob_port = 0 if port == 0 else port + DEFAULT_BLOB_PORT_OFFSET
