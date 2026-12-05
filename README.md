@@ -8,8 +8,15 @@ from [sleap-app](https://app.sleap.ai), with no account or server in between.
 > app together.
 
 > Formerly `sleap-rtc` (PyPI `sleap-rtc` stops at 0.0.7). The `sleap-rtc` command still works as an
-> alias. An existing `~/.sleap-rtc` folder (paired devices, shared folders, jobs) moves to
-> `~/.sleap-connect` the first time you run `sleap-connect`.
+> alias.
+
+> **Settings folder.** sleap-connect keeps the worker's identity, paired devices, shared folders
+> and jobs in `~/.sleap/connect`, inside the per-user SLEAP folder it shares with sleap-nn's model
+> cache and the SLEAP desktop app (`$SLEAP_HOME` moves `~/.sleap`, `$SLEAP_CONNECT_HOME` moves just
+> this folder). An existing `~/.sleap-connect` (or `~/.sleap-rtc`) moves there the first time you
+> run `sleap-connect`, and the old name is left as a link to it. If a worker started from the old
+> folder is still running, the move waits until it stops. Legacy SLEAP's own `~/.sleap/<version>`
+> folders are never touched.
 
 ## Quick start
 
@@ -139,7 +146,8 @@ Every command takes `--help`.
   proves it. Remove a device with `sleap-connect clients remove`.
 - **Shared folders.** Paired devices can only browse the folders the worker shares: the ones
   `serve` started with, plus any added with `add-folder`. The worker's own settings folder
-  (`~/.sleap-connect`) and credential folders such as `~/.ssh` and `~/.aws` are never shared.
+  (`~/.sleap/connect`), the SLEAP app's (`~/.sleap/app`) and credential folders such as `~/.ssh`
+  and `~/.aws` are never shared.
 - **Jobs live on the worker.** Jobs queue on the worker and keep running if the app disconnects;
   the app catches up on progress when it reconnects. If the worker stops, a job already running on
   the GPU keeps going, but queued jobs wait until a worker runs on that data folder again.

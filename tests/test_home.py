@@ -1,16 +1,47 @@
-"""The rename: the `sleap_rtc` import shim and moving ~/.sleap-rtc to ~/.sleap-connect."""
+"""The per-user folder (`~/.sleap/connect`) and importing `~/.sleap-connect` / `~/.sleap-rtc`.
 
+Every test here runs against a temporary home folder (`fake_home`), never the
+real one.
+"""
+
+import json
 import os
+import stat
 import sys
+import threading
+from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
 from sleap_connect import home
 
-posix_only = pytest.mark.skipif(
-    sys.platform == "win32", reason="symlink left behind on POSIX only"
-)
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
+windows_only = pytest.mark.skipif(sys.platform != "win32", reason="Windows locking")
+
+# A verbatim copy of the layout table in sleap-io's `docs/sleap-home.md`
+# (layout version 1). sleap-connect doesn't depend on sleap-io, so the spec is
+# copied here; update both together.
+SPEC = {
+    "LAYOUT_VERSION": 1,
+    "ROOT_DIR_NAME": ".sleap",
+    "ROOT_ENV": "SLEAP_HOME",
+    "FOLDERS": {
+        "models": "sleap-nn",
+        "connect": "sleap-connect",
+        "app": "sleap-app",
+        "io": "sleap-io",
+    },
+    "SENSITIVE_FOLDERS": ("connect", "app"),
+    "LEGACY_DIR_NAMES": {
+        "connect": (".sleap-connect", ".sleap-rtc"),
+        "app": (".sleap-app",),
+    },
+    "FOLDER_ENVS": {
+        "models": ("SLEAP_NN_MODEL_CACHE",),
+        "connect": ("SLEAP_CONNECT_HOME", "SLEAP_RTC_HOME"),
+    },
+}
 
 
 @pytest.fixture
@@ -18,14 +49,48 @@ def fake_home(tmp_path, monkeypatch):
     """A fake home folder, with no folder override set."""
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    for name in ("SLEAP_CONNECT_HOME", "SLEAP_RTC_HOME", "ZDOTDIR", "XDG_CONFIG_HOME"):
+    for name in (
+        "SLEAP_CONNECT_HOME",
+        "SLEAP_RTC_HOME",
+        "SLEAP_HOME",
+        "ZDOTDIR",
+        "XDG_CONFIG_HOME",
+    ):
         monkeypatch.delenv(name, raising=False)
+    assert Path.home() == tmp_path
     return tmp_path
 
 
+def _new(fake_home: Path) -> Path:
+    return fake_home / ".sleap" / "connect"
+
+
+def _old_home(fake_home, name=".sleap-connect"):
+    old = fake_home / name
+    (old / "protocol_v1").mkdir(parents=True)
+    (old / "protocol_v1" / "identity.json").write_text('{"k": 1}')
+    (old / "config.toml").write_text("[[path_mappings]]\n")
+    return old
+
+
+def _legacy_sleap(fake_home):
+    """What legacy SLEAP (<= 1.6) leaves in ~/.sleap: a version folder, and in
+    its oldest releases loose YAML files."""
+    root = fake_home / ".sleap"
+    (root / "1.6.3").mkdir(parents=True)
+    files = {
+        root / "1.6.3" / "preferences.yaml": "palette: standard\n",
+        root / "1.6.3" / "shortcuts.yaml": "frame next: Right\n",
+        root / "preferences.yaml": "old: true\n",
+    }
+    for path, text in files.items():
+        path.write_text(text)
+    return {path: (text, path.stat().st_mtime_ns) for path, text in files.items()}
+
+
 def _start_old_worker(monkeypatch, old):
-    """Make this test process stand in for a worker sleap-rtc started: its
-    pidfile and registry entry live under the old folder.
+    """Make this test process stand in for a worker started from the old
+    folder: its pidfile and registry entry live under it.
     """
     from sleap_connect.protocol_v1 import daemon
 
@@ -34,12 +99,12 @@ def _start_old_worker(monkeypatch, old):
     monkeypatch.delenv("SLEAP_CONNECT_HOME")
 
 
-def _old_home(fake_home):
-    old = fake_home / ".sleap-rtc"
-    (old / "protocol_v1").mkdir(parents=True)
-    (old / "protocol_v1" / "identity.json").write_text('{"k": 1}')
-    (old / "config.toml").write_text("[[path_mappings]]\n")
-    return old
+def _stop_old_worker(monkeypatch, old):
+    from sleap_connect.protocol_v1 import daemon
+
+    monkeypatch.setenv("SLEAP_CONNECT_HOME", str(old))
+    daemon.release_pidfile(old / "protocol_v1")
+    monkeypatch.delenv("SLEAP_CONNECT_HOME")
 
 
 class TestImportShim:
@@ -53,9 +118,43 @@ class TestImportShim:
         assert old_daemon is new_daemon
 
 
-class TestEnv:
-    def test_new_names_win_and_old_names_still_work(self, fake_home, monkeypatch):
-        assert home.home_dir() == fake_home / ".sleap-connect"
+class TestLayout:
+    def test_constants_match_the_spec(self):
+        assert home.LAYOUT_VERSION == SPEC["LAYOUT_VERSION"]
+        assert home.ROOT_DIR_NAME == SPEC["ROOT_DIR_NAME"]
+        assert home.ROOT_ENV == SPEC["ROOT_ENV"]
+        assert home.DIR_NAME in SPEC["FOLDERS"]
+        assert SPEC["FOLDERS"][home.DIR_NAME] == "sleap-connect"
+        assert home.APP_DIR_NAME in SPEC["FOLDERS"]
+        assert home.SENSITIVE_FOLDERS == SPEC["SENSITIVE_FOLDERS"]
+        assert home.LEGACY_DIR_NAMES == SPEC["LEGACY_DIR_NAMES"]["connect"]
+        assert home.APP_LEGACY_DIR_NAMES == SPEC["LEGACY_DIR_NAMES"]["app"]
+        assert (home.HOME_ENV, home.LEGACY_HOME_ENV) == SPEC["FOLDER_ENVS"]["connect"]
+
+    def test_spec_copy_matches_sleap_io(self):
+        """When sleap-io is installed (`sleap-connect[nn]`), it must agree."""
+        sio_home = pytest.importorskip("sleap_io.home")
+        assert sio_home.LAYOUT_VERSION == SPEC["LAYOUT_VERSION"]
+        assert sio_home.ROOT_DIR_NAME == SPEC["ROOT_DIR_NAME"]
+        assert sio_home.ROOT_ENV == SPEC["ROOT_ENV"]
+        assert sio_home.FOLDERS == SPEC["FOLDERS"]
+        assert sio_home.SENSITIVE_FOLDERS == SPEC["SENSITIVE_FOLDERS"]
+        assert sio_home.LEGACY_DIR_NAMES == SPEC["LEGACY_DIR_NAMES"]
+        assert sio_home.FOLDER_ENVS == SPEC["FOLDER_ENVS"]
+
+
+class TestResolution:
+    def test_defaults_to_dot_sleap_connect(self, fake_home):
+        assert home.sleap_root() == fake_home / ".sleap"
+        assert home.home_dir() == fake_home / ".sleap" / "connect"
+        assert home.app_dir() == fake_home / ".sleap" / "app"
+
+    def test_sleap_home_moves_the_root(self, fake_home, monkeypatch):
+        monkeypatch.setenv("SLEAP_HOME", str(fake_home / "root"))
+        assert home.home_dir() == fake_home / "root" / "connect"
+
+    def test_folder_overrides_win(self, fake_home, monkeypatch):
+        monkeypatch.setenv("SLEAP_HOME", str(fake_home / "root"))
         monkeypatch.setenv("SLEAP_RTC_HOME", str(fake_home / "old-override"))
         assert home.home_dir() == fake_home / "old-override"
         monkeypatch.setenv("SLEAP_CONNECT_HOME", str(fake_home / "new-override"))
@@ -64,61 +163,282 @@ class TestEnv:
         monkeypatch.setenv("SLEAP_RTC_NO_SHELL_HOOK", "1")
         assert home.env_flag("NO_SHELL_HOOK") == "1"
 
+    def test_resolving_creates_nothing(self, fake_home):
+        home.home_dir()
+        home.pending_migration()
+        assert list(fake_home.iterdir()) == []
+
+    def test_old_folder_is_used_until_imported(self, fake_home):
+        old = _old_home(fake_home)
+        assert home.pending_migration()
+        assert home.home_dir() == old
+
+    def test_empty_new_folder_does_not_hide_the_old_one(self, fake_home):
+        old = _old_home(fake_home)
+        _new(fake_home).mkdir(parents=True)
+        assert home.home_dir() == old
+
+    def test_ensure_home_dir(self, fake_home):
+        p = home.ensure_home_dir()
+        assert p == _new(fake_home) and p.is_dir()
+        if sys.platform != "win32":
+            assert stat.S_IMODE(p.stat().st_mode) == 0o700
+
+    def test_default_data_dir_follows_the_folder(self, fake_home, monkeypatch):
+        from sleap_connect.protocol_v1.runner import default_data_dir
+
+        assert default_data_dir() == _new(fake_home) / "protocol_v1"
+        monkeypatch.setenv("SLEAP_CONNECT_HOME", str(fake_home / "x"))
+        assert default_data_dir() == fake_home / "x" / "protocol_v1"
+
 
 class TestMigration:
     def test_moves_everything_once(self, fake_home):
-        _old_home(fake_home)
+        old = _old_home(fake_home)
 
         message = home.migrate_legacy_home()
 
-        new = fake_home / ".sleap-connect"
-        assert "~/.sleap-connect" in message
+        new = _new(fake_home)
+        assert str(new) in message and str(old) in message
         assert (new / "protocol_v1" / "identity.json").read_text() == '{"k": 1}'
         assert (new / "config.toml").exists()
+        assert not (new / home.IMPORT_MARKER).exists()
+        assert home.home_dir() == new
+        assert not home.pending_migration()
         assert home.migrate_legacy_home() is None
 
-    @posix_only
-    def test_leaves_a_symlink_for_old_paths(self, fake_home):
-        _old_home(fake_home)
+    def test_imports_sleap_rtc_when_that_is_all_there_is(self, fake_home):
+        _old_home(fake_home, ".sleap-rtc")
+        assert home.migrate_legacy_home() is not None
+        assert (_new(fake_home) / "config.toml").exists()
+        assert (fake_home / ".sleap-rtc" / "config.toml").exists()  # via the link
+
+    def test_newest_old_folder_wins_and_the_other_is_left_alone(self, fake_home):
+        _old_home(fake_home, ".sleap-connect")
+        rtc = _old_home(fake_home, ".sleap-rtc")
+        (rtc / "config.toml").write_text("older\n")
+
         home.migrate_legacy_home()
-        old = fake_home / ".sleap-rtc"
-        assert old.is_symlink()
-        assert (old / "config.toml").exists()
+
+        assert (_new(fake_home) / "config.toml").read_text() == "[[path_mappings]]\n"
+        assert not home._is_link(rtc)
+        assert (rtc / "config.toml").read_text() == "older\n"
+
+    def test_leaves_a_link_for_old_paths(self, fake_home):
+        old = _old_home(fake_home)
+        home.migrate_legacy_home()
+        assert home._is_link(old)
+        assert os.path.samefile(old, _new(fake_home))
+        # An absolute path recorded before the move still works.
+        assert (old / "protocol_v1" / "identity.json").read_text() == '{"k": 1}'
 
     def test_nothing_to_do_without_an_old_folder(self, fake_home):
         assert home.migrate_legacy_home() is None
-        assert not (fake_home / ".sleap-connect").exists()
+        assert list(fake_home.iterdir()) == []
 
-    def test_leaves_both_alone_when_the_new_folder_exists(self, fake_home):
-        _old_home(fake_home)
-        (fake_home / ".sleap-connect").mkdir()
+    def test_existing_destination_wins(self, fake_home):
+        old = _old_home(fake_home)
+        new = _new(fake_home)
+        new.mkdir(parents=True)
+        (new / "config.toml").write_text("newer\n")
+
         assert home.migrate_legacy_home() is None
-        assert (fake_home / ".sleap-rtc" / "config.toml").exists()
+
+        assert (new / "config.toml").read_text() == "newer\n"
+        assert not (new / "protocol_v1").exists()
+        assert (old / "config.toml").read_text() == "[[path_mappings]]\n"
+        assert not home._is_link(old)
+        assert home.home_dir() == new
+
+    def test_empty_destination_counts_as_absent(self, fake_home):
+        _old_home(fake_home)
+        _new(fake_home).mkdir(parents=True)
+        assert home.migrate_legacy_home() is not None
+        assert (_new(fake_home) / "config.toml").exists()
+
+    def test_file_in_the_way_is_left_alone(self, fake_home):
+        old = _old_home(fake_home)
+        (fake_home / ".sleap").mkdir()
+        _new(fake_home).write_text("not a folder")
+
+        message = home.migrate_legacy_home()
+
+        assert "is not a folder" in message
+        assert _new(fake_home).read_text() == "not a folder"
+        assert home.home_dir() == old
+        assert (old / "config.toml").exists()
+
+    def test_sleap_root_that_is_a_file_is_left_alone(self, fake_home):
+        (fake_home / ".sleap").write_text("something else")
+
+        message = home.migrate_legacy_home()
+
+        assert "is not a folder" in message
+        assert (fake_home / ".sleap").read_text() == "something else"
+        # A fresh install falls back to the old name.
+        assert home.home_dir() == fake_home / ".sleap-connect"
+        assert home.ensure_home_dir() == fake_home / ".sleap-connect"
 
     def test_skipped_with_a_folder_override(self, fake_home, monkeypatch):
-        _old_home(fake_home)
+        old = _old_home(fake_home)
         monkeypatch.setenv("SLEAP_CONNECT_HOME", str(fake_home / "elsewhere"))
         assert home.migrate_legacy_home() is None
-        assert (fake_home / ".sleap-rtc").is_dir()
+        assert not home.pending_migration()
+        assert old.is_dir() and not home._is_link(old)
+        assert not (fake_home / ".sleap").exists()
 
-    def test_refuses_while_an_old_worker_runs(self, fake_home, monkeypatch):
-        from sleap_connect.protocol_v1 import daemon
+    def test_moves_into_sleap_home_when_set(self, fake_home, monkeypatch):
+        """`$SLEAP_HOME` moves the destination; the old folders are still found
+        in the home folder."""
+        _old_home(fake_home)
+        monkeypatch.setenv("SLEAP_HOME", str(fake_home / "root"))
+        assert home.migrate_legacy_home() is not None
+        assert (fake_home / "root" / "connect" / "config.toml").exists()
 
-        _start_old_worker(monkeypatch, _old_home(fake_home))
+    def test_waits_while_a_worker_runs_from_the_old_folder(
+        self, fake_home, monkeypatch
+    ):
+        old = _old_home(fake_home)
+        _start_old_worker(monkeypatch, old)
         try:
-            with pytest.raises(home.LegacyWorkerRunning) as exc:
-                home.migrate_legacy_home()
-            assert exc.value.pid == os.getpid()
-            assert not (fake_home / ".sleap-connect").exists()
+            message = home.migrate_legacy_home()
+            assert str(os.getpid()) in message and "still running" in message
+            assert not _new(fake_home).exists()
+            assert home.home_dir() == old
+            assert not (old / home.IMPORT_MARKER).exists()
         finally:
-            daemon.release_pidfile(home.legacy_data_dir())
+            _stop_old_worker(monkeypatch, old)
+
+        assert "Moved" in home.migrate_legacy_home()
+        assert home.home_dir() == _new(fake_home)
+
+    def test_failed_rename_keeps_the_old_folder(self, fake_home):
+        old = _old_home(fake_home)
+        (fake_home / ".sleap").mkdir()
+        if sys.platform == "win32":
+            # A file another process holds open (no FILE_SHARE_DELETE) blocks
+            # renaming its folder.
+            held = open(old / "protocol_v1" / "identity.json", "rb")
+            undo = held.close
+        else:
+            os.chmod(fake_home, 0o555)  # can't take the old folder out of home
+
+            def undo():
+                os.chmod(fake_home, 0o755)
+
+        try:
+            if sys.platform != "win32" and os.access(fake_home, os.W_OK):
+                pytest.skip("running as root: permissions don't block the rename")
+            message = home.migrate_legacy_home()
+            assert message.startswith("Couldn't move")
+            assert home.home_dir() == old
+        finally:
+            undo()
+        assert not (old / home.IMPORT_MARKER).exists()
+        assert (old / "config.toml").exists()
+        # Next time it works.
+        assert "Moved" in home.migrate_legacy_home()
+
+    def test_interrupted_before_the_rename(self, fake_home):
+        """A marker written but the rename never happened: start over."""
+        old = _old_home(fake_home)
+        (old / home.IMPORT_MARKER).write_text(json.dumps({"link": [str(old)]}))
+        assert home.home_dir() == old
+        assert "Moved" in home.migrate_legacy_home()
+        assert home._is_link(old)
+        assert not (_new(fake_home) / home.IMPORT_MARKER).exists()
+
+    def test_interrupted_after_the_rename(self, fake_home):
+        """Moved, but the process died before linking and cleaning up: the next
+        start finishes the job."""
+        old = _old_home(fake_home)
+        (old / home.IMPORT_MARKER).write_text(json.dumps({"link": [str(old)]}))
+        (fake_home / ".sleap").mkdir()
+        os.rename(old, _new(fake_home))
+
+        assert home.home_dir() == _new(fake_home)
+        assert home.migrate_legacy_home() is None
+
+        assert home._is_link(old)
+        assert (old / "config.toml").exists()
+        assert not (_new(fake_home) / home.IMPORT_MARKER).exists()
+
+    def test_already_imported_does_nothing(self, fake_home):
+        _old_home(fake_home)
+        home.migrate_legacy_home()
+        before = sorted(p.name for p in _new(fake_home).iterdir())
+        for _ in range(3):
+            assert home.migrate_legacy_home() is None
+        assert sorted(p.name for p in _new(fake_home).iterdir()) == before
+
+    def test_concurrent_starts_import_once(self, fake_home):
+        old = _old_home(fake_home)
+        for i in range(50):
+            (old / "protocol_v1" / f"job-{i}.log").write_text(str(i))
+        results = []
+        barrier = threading.Barrier(8)
+
+        def start():
+            barrier.wait()
+            results.append(home.migrate_legacy_home())
+
+        threads = [threading.Thread(target=start) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        # One rename moves the folder. (On Windows, renames of the same folder
+        # to the same name that were already in flight also report success:
+        # they act on the folder already moved, so more than one start may say
+        # "Moved", but nothing is copied, merged or lost.)
+        assert any(r and r.startswith("Moved") for r in results)
+        assert all(r is None or r.startswith("Moved") for r in results), results
+        new = _new(fake_home)
+        assert sorted(p.name for p in (new / "protocol_v1").iterdir()) == sorted(
+            ["identity.json"] + [f"job-{i}.log" for i in range(50)]
+        )
+        assert home._is_link(old)
+        assert not (new / home.IMPORT_MARKER).exists()
+
+    def test_old_folder_that_is_a_link_elsewhere(self, fake_home, tmp_path_factory):
+        """A user who linked ~/.sleap-connect to another disk keeps it there."""
+        elsewhere = tmp_path_factory.mktemp("bigdisk") / "connect"
+        elsewhere.mkdir()
+        (elsewhere / "config.toml").write_text("x\n")
+        old = fake_home / ".sleap-connect"
+        assert home.make_dir_link(old, elsewhere)
+
+        assert home.migrate_legacy_home() is not None
+
+        new = _new(fake_home)
+        assert home._is_link(new) and os.path.samefile(new, elsewhere)
+        assert home._is_link(old) and os.path.samefile(old, elsewhere)
+        assert home.home_dir() == new
+        assert (elsewhere / "config.toml").read_text() == "x\n"
+
+    @posix_only
+    def test_secrets_stay_owner_only(self, fake_home):
+        old = _old_home(fake_home)
+        os.chmod(old, 0o755)
+        os.chmod(old / "protocol_v1" / "identity.json", 0o644)
+        (old / "running").mkdir()
+        (old / "running" / "abc.run").write_text("1\t2\t3\t/x\n")
+        os.chmod(old / "running" / "abc.run", 0o644)
+
+        home.migrate_legacy_home()
+
+        new = _new(fake_home)
+        assert stat.S_IMODE(new.stat().st_mode) == 0o700
+        for f in ("protocol_v1/identity.json", "running/abc.run"):
+            assert stat.S_IMODE((new / f).stat().st_mode) == 0o600, f
 
     @posix_only
     def test_repoints_the_shell_reminder(self, fake_home, monkeypatch):
         from sleap_connect.protocol_v1 import shell_hook
 
         old = _old_home(fake_home)
-        # A block written by sleap-rtc: it names the old folder's notice script.
+        # A block written before the move: it names the old folder's script.
         monkeypatch.setenv("SLEAP_CONNECT_HOME", str(old))
         shell_hook.install("zsh")
         monkeypatch.delenv("SLEAP_CONNECT_HOME")
@@ -129,8 +449,46 @@ class TestMigration:
 
         text = zshrc.read_text()
         assert text.count(shell_hook.BEGIN_MARKER) == 1
-        assert str(fake_home / ".sleap-connect" / "shell" / "notice.sh") in text
-        assert ".sleap-rtc" not in text
+        assert str(_new(fake_home) / "shell" / "notice.sh") in text
+        assert ".sleap-connect" not in text
+
+
+class TestLegacySleap:
+    """Legacy SLEAP (<= 1.6) owns ~/.sleap/<version>/ and, in its oldest
+    releases, loose YAML files at the top of ~/.sleap."""
+
+    def test_import_never_touches_legacy_files(self, fake_home):
+        before = _legacy_sleap(fake_home)
+        root_mode = (fake_home / ".sleap").stat().st_mode
+        _old_home(fake_home)
+
+        home.migrate_legacy_home()
+        home.ensure_home_dir()
+
+        for path, (text, mtime) in before.items():
+            assert path.read_text() == text
+            assert path.stat().st_mtime_ns == mtime
+        assert (fake_home / ".sleap").stat().st_mode == root_mode
+        assert sorted(p.name for p in (fake_home / ".sleap").iterdir()) == [
+            "1.6.3",
+            "connect",
+            "preferences.yaml",
+        ]
+
+    def test_fresh_install_next_to_legacy_sleap(self, fake_home):
+        _legacy_sleap(fake_home)
+        assert home.migrate_legacy_home() is None
+        assert home.ensure_home_dir() == _new(fake_home)
+
+    def test_legacy_sleap_writing_alongside_changes_nothing(self, fake_home):
+        _old_home(fake_home)
+        home.migrate_legacy_home()
+        # Legacy SLEAP upgrades and writes its new version folder.
+        (fake_home / ".sleap" / "1.7.0").mkdir()
+        (fake_home / ".sleap" / "1.7.0" / "preferences.yaml").write_text("x\n")
+        assert home.migrate_legacy_home() is None
+        assert home.home_dir() == _new(fake_home)
+        assert (home.home_dir() / "config.toml").exists()
 
 
 def _plain(output: str) -> str:
@@ -151,23 +509,20 @@ class TestCli:
         _old_home(fake_home)
         result = CliRunner().invoke(cli, ["shell-hook", "status"])
         assert result.exit_code == 0, result.output
-        assert "Moved sleap-rtc's settings" in _plain(result.output)
-        assert (fake_home / ".sleap-connect").is_dir()
+        assert "Moved sleap-connect's settings" in _plain(result.output)
+        assert _new(fake_home).is_dir()
 
-    def test_stateful_commands_refuse_while_an_old_worker_runs(
+    def test_commands_keep_working_while_an_old_worker_runs(
         self, fake_home, monkeypatch
     ):
         from sleap_connect.cli import cli
-        from sleap_connect.protocol_v1 import daemon
 
-        _start_old_worker(monkeypatch, _old_home(fake_home))
+        old = _old_home(fake_home)
+        _start_old_worker(monkeypatch, old)
         try:
             result = CliRunner().invoke(cli, ["folders"])
-            assert result.exit_code != 0
-            assert "sleap-connect stop" in _plain(result.output)
-            # Read-only commands still run, with the warning.
-            result = CliRunner().invoke(cli, ["shell-hook", "status"])
-            assert result.exit_code == 0
+            assert result.exit_code == 0, result.output
             assert "still running" in _plain(result.output)
+            assert not _new(fake_home).exists()
         finally:
-            daemon.release_pidfile(home.legacy_data_dir())
+            _stop_old_worker(monkeypatch, old)

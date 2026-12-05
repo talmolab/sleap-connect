@@ -247,9 +247,9 @@ Get-ChildItem -Path {registry} -Filter *.run -ErrorAction SilentlyContinue | For
 
 
 def _default_data_dir() -> Path:
-    from sleap_connect.protocol_v1.runner import DEFAULT_DATA_DIR
+    from sleap_connect.protocol_v1.runner import default_data_dir
 
-    return DEFAULT_DATA_DIR.expanduser().resolve()
+    return default_data_dir().resolve()
 
 
 def write_notice_scripts() -> None:

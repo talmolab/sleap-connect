@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Settings move to `~/.sleap/connect`:** the per-user folder joins the shared `~/.sleap` used by sleap-nn's model cache and the SLEAP desktop app (layout specified in sleap-io's docs, `docs/sleap-home.md`). `$SLEAP_HOME` moves the root; `$SLEAP_CONNECT_HOME` still moves just this folder. An existing `~/.sleap-connect` (or `~/.sleap-rtc`) is moved there with one rename on first run and the old name is left as a link (a directory junction on Windows), so recorded absolute paths keep working. Nothing is merged into an existing `~/.sleap/connect`, legacy SLEAP's version folders are never touched, and while a worker started from the old folder runs, sleap-connect keeps using that folder instead of refusing commands. `~/.sleap/connect`, `~/.sleap/app` and `~/.sleap-app` join the folders never shared or exposed to jobs (`~/.sleap/models` stays reachable).
+- The default `--data-dir` is resolved at run time, so it now follows `$SLEAP_CONNECT_HOME` too.
+
 ## [0.1.0a1] - 2026-12-03
 
 Pre-release update for SLEAP 3.0 (`sleap-nn` 0.4 and `sleap-app` 0.2).

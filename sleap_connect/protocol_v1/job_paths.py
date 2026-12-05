@@ -3,9 +3,10 @@
 Security invariants:
 - Paired devices' jobs may ONLY read/write inside shared folders or `runs_dir`.
 - Hard-excludes `data_dir` (except `runs_dir`), `trust_store_dir` (even in
-  `--ephemeral`), `url_cache`, and sensitive home dotdirs (`~/.sleap-connect`,
-  `~/.sleap-rtc`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.netrc`,
-  `~/.git-credentials`, `~/.config/gcloud`).
+  `--ephemeral`), `url_cache`, and sensitive home dotdirs (`~/.sleap/connect`,
+  `~/.sleap/app`, their old names `~/.sleap-connect`, `~/.sleap-rtc`,
+  `~/.sleap-app`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.netrc`,
+  `~/.git-credentials`, `~/.config/gcloud`; `~/.sleap/models` is not secret).
 - Rejects `hydra:`, `defaults:`, `_target_` (and `_convert_`/`_partial_`/
   `_recursive_`), ANY `${...}` OmegaConf interpolation, and fails closed on
   `yaml.YAMLError` in `validate_training_yaml()`.
