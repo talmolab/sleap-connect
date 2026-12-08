@@ -2,7 +2,7 @@
 # Published on PyPI as `sleap-connect` from v0.0.8; `sleap-rtc` (the old
 # name) stops at 0.0.7. The `sleap-rtc` command stays as an alias.
 name = "sleap-connect"
-version = "0.1.0a1"
+version = "0.1.0a2"
 description = "Remote SLEAP training and inference: run sleap-nn on a GPU machine from sleap-app"
 readme = "README.md"
 requires-python = ">=3.11"

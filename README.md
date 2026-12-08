@@ -15,8 +15,9 @@ from [sleap-app](https://app.sleap.ai), with no account or server in between.
 > cache and the SLEAP desktop app (`$SLEAP_HOME` moves `~/.sleap`, `$SLEAP_CONNECT_HOME` moves just
 > this folder). An existing `~/.sleap-connect` (or `~/.sleap-rtc`) moves there the first time you
 > run `sleap-connect`, and the old name is left as a link to it. If a worker started from the old
-> folder is still running, the move waits until it stops. Legacy SLEAP's own `~/.sleap/<version>`
-> folders are never touched.
+> folder is still running, the move waits until it stops. Nothing is moved while either variable is
+> set, or if the old folder is itself a link: to keep using that one, make `~/.sleap/connect` a link
+> to the same place. Legacy SLEAP's own `~/.sleap/<version>` folders are never touched.
 
 ## Quick start
 
