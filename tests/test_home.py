@@ -590,7 +590,7 @@ class TestMigration:
     def test_shell_startup_file_that_is_not_utf8(self, fake_home, monkeypatch):
         from sleap_connect.protocol_v1 import shell_hook
 
-        (fake_home / "rc").write_bytes(b"# caf\xe9\n")
+        (fake_home / "rc").write_bytes(b"# \xe9\n")
         monkeypatch.setattr(shell_hook, "candidate_files", lambda: [fake_home / "rc"])
         _old_home(fake_home)
         message = home.migrate_legacy_home()
