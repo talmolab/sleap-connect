@@ -25,6 +25,7 @@ from typing import Deque, Dict, List, Optional, Sequence, Tuple, Union
 from urllib.parse import urlsplit
 
 from sleap_connect.config import PolicyConfig, load_policy
+from sleap_connect.home import env_path
 
 # Production browser origins permitted to dial localhost WS / Blob HTTP.
 ALLOWED_ORIGINS = frozenset(
@@ -55,6 +56,10 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 # them) are listed, not all of `~/.sleap`: its `models/` cache holds nothing
 # secret and jobs legitimately read and fill it (`sleap-nn predict -m <URL>`),
 # and legacy SLEAP's preferences there are harmless.
+#
+# The sleap-share Python client keeps its login token in the system keyring or,
+# without one, in a `credentials` file in its own config folder, which differs
+# per system (`platformdirs.user_config_dir`) and isn't in `~/.sleap`.
 SENSITIVE_HOME_SUBPATHS: Tuple[str, ...] = (
     os.path.join(".sleap", "connect"),
     os.path.join(".sleap", "app"),
@@ -68,6 +73,17 @@ SENSITIVE_HOME_SUBPATHS: Tuple[str, ...] = (
     ".netrc",
     ".git-credentials",
     os.path.join(".config", "gcloud"),
+    os.path.join(".config", "sleap-share"),  # Linux
+    os.path.join("Library", "Application Support", "sleap-share"),  # macOS
+    os.path.join("AppData", "Local", "sleap-share"),  # Windows
+)
+
+# Where the folders holding sleap-share's are, if these are set: on Linux and
+# macOS, and on Windows.
+_CONFIG_FOLDER_ENVS = (
+    "XDG_CONFIG_HOME",
+    "LOCALAPPDATA",
+    "WIN_PD_OVERRIDE_LOCAL_APPDATA",
 )
 
 
@@ -85,18 +101,20 @@ def sensitive_excluded_paths(home: Optional[Path] = None) -> List[Path]:
         if candidate not in out:
             out.append(candidate)
     # Also wherever overrides put them: SLEAP_CONNECT_HOME / SLEAP_RTC_HOME (this
-    # folder itself) and SLEAP_HOME (the shared root: its connect/ and app/).
+    # folder itself), SLEAP_HOME (the shared root: its connect/ and app/), and
+    # the system's config folder (sleap-share's login token).
     overrides: List[Path] = []
     for env_name in ("SLEAP_CONNECT_HOME", "SLEAP_RTC_HOME"):
-        raw = os.environ.get(env_name)
-        if raw:
-            overrides.append(Path(raw).expanduser())
-    root = os.environ.get("SLEAP_HOME", "").strip()
-    if root:
-        overrides += [
-            Path(root).expanduser() / "connect",
-            Path(root).expanduser() / "app",
-        ]
+        folder = env_path(env_name)
+        if folder is not None:
+            overrides.append(folder)
+    root = env_path("SLEAP_HOME")
+    if root is not None:
+        overrides += [root / "connect", root / "app"]
+    for env_name in _CONFIG_FOLDER_ENVS:
+        folder = env_path(env_name)
+        if folder is not None:
+            overrides.append(folder / "sleap-share")
     for candidate in overrides:
         for p in (candidate, _resolved(candidate)):
             if p not in out:

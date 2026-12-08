@@ -180,6 +180,13 @@ class TestResolution:
         monkeypatch.setenv("SLEAP_RTC_HOME", str(fake_home / "x"))
         assert home.home_dir() == fake_home / "x"
 
+    def test_whitespace_around_overrides_is_dropped(self, fake_home, monkeypatch):
+        from sleap_connect.protocol_v1.security import sensitive_excluded_paths
+
+        monkeypatch.setenv("SLEAP_CONNECT_HOME", f"  {fake_home / 'x'} ")
+        assert home.home_dir() == fake_home / "x"
+        assert fake_home / "x" in sensitive_excluded_paths()
+
     def test_resolving_creates_nothing(self, fake_home):
         home.home_dir()
         home.pending_migration()
@@ -732,3 +739,33 @@ class TestCli:
         assert line.startswith(f"Error: {blocker} is not a folder")
         if flag == "--json":
             assert json.loads(result.stdout) == {"error": line[len("Error: ") :]}
+
+
+class TestSleapShareToken:
+    """The sleap-share Python client's fallback token file is never shared."""
+
+    @pytest.mark.parametrize(
+        "folder",
+        [
+            ".config/sleap-share",
+            "Library/Application Support/sleap-share",
+            "AppData/Local/sleap-share/sleap-share",
+        ],
+    )
+    def test_default_places(self, fake_home, folder):
+        assert self._excluded(fake_home / folder / "credentials")
+        assert not self._excluded(fake_home / folder / ".." / ".." / "other")
+
+    @pytest.mark.parametrize(
+        "name", ["XDG_CONFIG_HOME", "LOCALAPPDATA", "WIN_PD_OVERRIDE_LOCAL_APPDATA"]
+    )
+    def test_moved_config_folder(self, fake_home, monkeypatch, name):
+        monkeypatch.setenv(name, str(fake_home / "cfg"))
+        assert self._excluded(fake_home / "cfg" / "sleap-share" / "credentials")
+        assert not self._excluded(fake_home / "cfg" / "other")
+
+    def _excluded(self, path):
+        from sleap_connect.path_containment import excluded_by_any
+        from sleap_connect.protocol_v1.security import sensitive_excluded_paths
+
+        return excluded_by_any(path, sensitive_excluded_paths())
