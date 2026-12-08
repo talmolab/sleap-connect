@@ -4,6 +4,7 @@ Every test here runs against a temporary home folder (`fake_home`), never the
 real one.
 """
 
+import errno
 import json
 import os
 import stat
@@ -258,7 +259,9 @@ class TestMigration:
         new.mkdir(parents=True)
         (new / "config.toml").write_text("newer\n")
 
-        assert home.migrate_legacy_home() is None
+        message = home.migrate_legacy_home()
+        assert str(old) in message and "not imported or used" in message
+        assert home.migrate_legacy_home() is None  # said once
 
         assert (new / "config.toml").read_text() == "newer\n"
         assert not (new / "protocol_v1").exists()
@@ -415,6 +418,7 @@ class TestMigration:
         os.rename(old, _new(fake_home))
 
         assert home.home_dir() == _new(fake_home)
+        assert home.migrate_legacy_home().startswith("Finished moving")
         assert home.migrate_legacy_home() is None
 
         assert home._is_link(old)
@@ -451,7 +455,9 @@ class TestMigration:
         # they act on the folder already moved, so more than one start may say
         # "Moved", but nothing is copied, merged or lost.)
         assert any(r and r.startswith("Moved") for r in results)
-        assert all(r is None or r.startswith("Moved") for r in results), results
+        # A start that saw the import half done finishes it.
+        done = ("Moved", "Finished moving")
+        assert all(r is None or r.startswith(done) for r in results), results
         new = _new(fake_home)
         assert sorted(p.name for p in (new / "protocol_v1").iterdir()) == sorted(
             ["identity.json"] + [f"job-{i}.log" for i in range(50)]
@@ -459,21 +465,138 @@ class TestMigration:
         assert home._is_link(old)
         assert not (new / home.IMPORT_MARKER).exists()
 
-    def test_old_folder_that_is_a_link_elsewhere(self, fake_home, tmp_path_factory):
-        """A user who linked ~/.sleap-connect to another disk keeps it there."""
+    def _linked_old_home(self, fake_home, tmp_path_factory):
         elsewhere = tmp_path_factory.mktemp("bigdisk") / "connect"
         elsewhere.mkdir()
         (elsewhere / "config.toml").write_text("x\n")
+        assert home.make_dir_link(fake_home / ".sleap-connect", elsewhere)
+        return elsewhere
+
+    def test_old_folder_that_is_a_link_is_not_imported(
+        self, fake_home, tmp_path_factory
+    ):
+        elsewhere = self._linked_old_home(fake_home, tmp_path_factory)
         old = fake_home / ".sleap-connect"
-        assert home.make_dir_link(old, elsewhere)
 
-        assert home.migrate_legacy_home() is not None
+        assert not home.pending_migration()
+        assert home.home_dir() == _new(fake_home)
+        message = home.migrate_legacy_home()
 
-        new = _new(fake_home)
-        assert home._is_link(new) and os.path.samefile(new, elsewhere)
+        assert "is a link" in message and str(elsewhere.resolve()) in message
+        assert not (fake_home / ".sleap").exists()
         assert home._is_link(old) and os.path.samefile(old, elsewhere)
-        assert home.home_dir() == new
-        assert (elsewhere / "config.toml").read_text() == "x\n"
+        assert [p.name for p in elsewhere.iterdir()] == ["config.toml"]
+        # Once the new folder is in use there's nothing more to say.
+        (home.ensure_home_dir() / "config.toml").write_text("new\n")
+        assert home.migrate_legacy_home() is None
+
+    def test_older_real_folder_is_imported_past_a_link(
+        self, fake_home, tmp_path_factory
+    ):
+        elsewhere = self._linked_old_home(fake_home, tmp_path_factory)
+        _old_home(fake_home, ".sleap-rtc")
+        message = home.migrate_legacy_home()
+        assert message.startswith("Moved") and "is a link" in message
+        assert (_new(fake_home) / "protocol_v1" / "identity.json").exists()
+        assert [p.name for p in elsewhere.iterdir()] == ["config.toml"]
+
+    def test_new_folder_linked_to_the_old_one(self, fake_home):
+        """The user's own arrangement: used as it is, with nothing to say."""
+        old = _old_home(fake_home)
+        (fake_home / ".sleap").mkdir()
+        assert home.make_dir_link(_new(fake_home), old)
+        assert home.migrate_legacy_home() is None
+        assert home.home_dir() == _new(fake_home)
+        assert (old / "config.toml").exists()
+
+    def test_new_folder_that_is_a_link_to_an_empty_one_is_kept(self, fake_home):
+        old = _old_home(fake_home)
+        (fake_home / ".sleap").mkdir()
+        (fake_home / "empty").mkdir()
+        assert home.make_dir_link(_new(fake_home), fake_home / "empty")
+
+        assert "is a link to an empty folder" in home.migrate_legacy_home()
+
+        assert home._is_link(_new(fake_home))
+        assert home.home_dir() == old and (old / "config.toml").exists()
+
+    def test_old_path_that_cannot_be_linked_is_reported(self, fake_home, monkeypatch):
+        old = _old_home(fake_home)
+        monkeypatch.setattr(home, "make_dir_link", lambda link, target: False)
+
+        message = home.migrate_legacy_home()
+
+        assert message.startswith("Moved")
+        assert f"old path {old} couldn't be made a link" in message
+        assert not old.exists()
+        # The import counts as done.
+        assert (_new(fake_home) / "config.toml").exists()
+        assert not (_new(fake_home) / home.IMPORT_MARKER).exists()
+        assert home.migrate_legacy_home() is None
+
+    def test_old_path_that_exists_again_is_reported(self, fake_home):
+        """Interrupted after the rename; an older SLEAP then recreated the old
+        folder."""
+        new = _new(fake_home)
+        new.mkdir(parents=True)
+        old = fake_home / ".sleap-connect"
+        (new / home.IMPORT_MARKER).write_text(json.dumps({"link": [str(old)]}))
+        _old_home(fake_home)
+
+        message = home.migrate_legacy_home()
+
+        assert f"{old} exists again" in message
+        assert (old / "config.toml").exists() and not home._is_link(old)
+        assert not (new / home.IMPORT_MARKER).exists()
+
+    @pytest.mark.parametrize("marker", ["", "{", "[]", '{"link": 5}', '{"link": "ab"}'])
+    def test_unreadable_marker_still_finishes(self, fake_home, marker):
+        new = _new(fake_home)
+        new.mkdir(parents=True)
+        (new / "config.toml").write_text("x\n")
+        (new / home.IMPORT_MARKER).write_text(marker)
+
+        assert home.migrate_legacy_home().startswith("Finished moving")
+
+        assert (fake_home / ".sleap-connect" / "config.toml").exists()  # linked
+        assert not (new / home.IMPORT_MARKER).exists()
+        assert home.migrate_legacy_home() is None
+
+    def test_shell_startup_file_that_is_not_utf8(self, fake_home, monkeypatch):
+        from sleap_connect.protocol_v1 import shell_hook
+
+        (fake_home / "rc").write_bytes(b"# caf\xe9\n")
+        monkeypatch.setattr(shell_hook, "candidate_files", lambda: [fake_home / "rc"])
+        _old_home(fake_home)
+        message = home.migrate_legacy_home()
+        assert message.startswith("Moved") and "shell reminder" in message
+        assert not (_new(fake_home) / home.IMPORT_MARKER).exists()
+        assert home.migrate_legacy_home() is None
+
+    def test_another_disk(self, fake_home, monkeypatch):
+        old = _old_home(fake_home)
+        calls = []
+
+        def rename(src, dst):
+            calls.append(src)
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+        monkeypatch.setattr(os, "rename", rename)
+        message = home.migrate_legacy_home()
+        assert "different disks" in message and "$SLEAP_CONNECT_HOME" in message
+        assert len(calls) == 1  # trying again can't help
+        assert home.home_dir() == old
+        assert not (old / home.IMPORT_MARKER).exists()
+
+    def test_worker_recorded_by_another_machine(self, fake_home):
+        """A shared home folder: say where it runs and how to clear it."""
+        old = _old_home(fake_home)
+        (old / "protocol_v1" / "serve.pid").write_text(
+            json.dumps({"pid": 1, "started_at": 1.0, "hostname": "node-17"})
+        )
+        message = home.migrate_legacy_home()
+        assert "node-17" in message and "--force-stale" in message
+        assert home.home_dir() == old
 
     @posix_only
     def test_secrets_stay_owner_only(self, fake_home):
