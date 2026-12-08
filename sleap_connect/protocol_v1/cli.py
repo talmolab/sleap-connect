@@ -40,6 +40,7 @@ from typing import Callable, List, Optional, Sequence, Tuple
 import rich_click as click
 
 from sleap_connect.config import load_policy
+from sleap_connect.home import linked_folder_note
 from sleap_connect.jobs.process import is_alive, send_cancel_signal
 from sleap_connect.jobs.sleap_nn import (
     MIN_SLEAP_NN_VERSION,
@@ -2616,6 +2617,8 @@ async def _serve_async(
             }
             if gpu_lock is not None:
                 ready_info["gpu_lock_path"] = str(gpu_lock)
+            if (notice := linked_folder_note()) is not None:
+                ready_info["notice"] = notice
             daemon.write_ready(ready_file, ready_info)
 
         if managed and not os.environ.get("SLEAP_CONNECT_SKIP_SLEAP_NN_CHECK"):
@@ -3300,7 +3303,8 @@ def status(data_dir: Optional[str], force_stale: bool, as_json: bool):
     `{"managed_api": 1, "workers": [...]}` and exits 0, including when the
     list is empty; on an error, prints `{"error": "..."}` and exits 1 (2 for
     a usage error). Each worker includes `gpu_hold` and `parent_pid` (the
-    `--parent-pid` of a managed worker, else null).
+    `--parent-pid` of a managed worker, else null). A `notice`, if present,
+    is a line to show the user.
     """
     prefix = _cli_prefix()
     if data_dir is not None:
@@ -3320,16 +3324,13 @@ def status(data_dir: Optional[str], force_stale: bool, as_json: bool):
                 found.append((default, r))
 
     if as_json:
-        workers = [_worker_status_dict(path, running) for path, running in found]
-        click.echo(
-            json.dumps(
-                {
-                    "managed_api": managed_mod.MANAGED_API_VERSION,
-                    "workers": workers,
-                },
-                indent=2,
-            )
-        )
+        payload = {
+            "managed_api": managed_mod.MANAGED_API_VERSION,
+            "workers": [_worker_status_dict(path, running) for path, running in found],
+        }
+        if (notice := linked_folder_note()) is not None:
+            payload["notice"] = notice
+        click.echo(json.dumps(payload, indent=2))
         return
 
     if not found:

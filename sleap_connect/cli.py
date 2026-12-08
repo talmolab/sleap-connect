@@ -1,6 +1,7 @@
 """Unified CLI for sleap-connect using rich-click."""
 
 import platform
+import sys
 
 import rich_click as click
 
@@ -33,11 +34,32 @@ for _prog in ("sleap-connect", "sleap-rtc"):
 
 
 class _Cli(click.RichGroup):
-    """Remembers the command line, for errors raised before the subcommand runs."""
+    """Remembers the command line, for `_given_options`."""
 
     def parse_args(self, ctx, args):
         ctx.meta["sleap_connect.args"] = list(args)
         return super().parse_args(ctx, args)
+
+
+def _given_options(ctx) -> dict:
+    """The options on the command line, subcommands' included, by parameter name:
+    what the group needs to know before any subcommand is parsed.
+    """
+    given: dict = {}
+    cmd, rest = ctx.command, ctx.meta["sleap_connect.args"]
+    while cmd is not None:
+        # Lenient: a bad command line is the subcommand's to report.
+        sub = click.Context(cmd, resilient_parsing=True, ignore_unknown_options=True)
+        opts, rest, _ = cmd.make_parser(sub).parse_args(list(rest))
+        given.update(opts)
+        if not rest or not isinstance(cmd, click.Group):
+            break
+        _, cmd, rest = cmd.resolve_command(sub, rest)
+    return given
+
+
+def _in_a_terminal() -> bool:
+    return sys.stderr is not None and sys.stderr.isatty()
 
 
 @click.group(cls=_Cli)
@@ -56,19 +78,28 @@ def cli(ctx):
     """
     from sleap_connect import home
 
+    given = _given_options(ctx)
+    as_json = bool(given.get("as_json"))
+    managed = bool(given.get("managed"))
     try:
         message = home.migrate_legacy_home()
     except home.HomeBlockedError as e:
         error = click.ClickException(str(e))
-        args = ctx.meta["sleap_connect.args"]
-        if "--managed" in args or "--json" in args:
+        if managed or as_json:
             # What SLEAP Desktop reads, as from the subcommand itself.
             from sleap_connect.protocol_v1.cli import _report_machine_error
 
-            _report_machine_error(error, as_json="--json" in args)
+            _report_machine_error(error, as_json=as_json)
         raise error from None
     if message:
         click.echo(message, err=True)
+
+    # `status --json` and a worker's ready file carry this too, for SLEAP Desktop.
+    note = home.linked_folder_note()
+    if note and not as_json:
+        click.echo(note, err=True)
+        if not managed and _in_a_terminal():
+            home.linked_folder_note_seen()
 
 
 @cli.command(name="doctor")

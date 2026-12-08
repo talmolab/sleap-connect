@@ -487,23 +487,41 @@ class TestMigration:
 
         assert not home.pending_migration()
         assert home.home_dir() == _new(fake_home)
-        message = home.migrate_legacy_home()
+        assert home.migrate_legacy_home() is None
 
-        assert "is a link" in message and str(elsewhere.resolve()) in message
+        note = home.linked_folder_note()
+        assert "is a link" in note and str(elsewhere.resolve()) in note
+        home.linked_folder_note_seen()  # not recorded: nothing to record it in
         assert not (fake_home / ".sleap").exists()
         assert home._is_link(old) and os.path.samefile(old, elsewhere)
         assert [p.name for p in elsewhere.iterdir()] == ["config.toml"]
-        # Once the new folder is in use there's nothing more to say.
+        # Said until it was seen, even once the new folder is in use.
         (home.ensure_home_dir() / "config.toml").write_text("new\n")
+        assert home.linked_folder_note() == note
+        home.linked_folder_note_seen()
+        assert home.linked_folder_note() is None
+
+    @pytest.mark.parametrize("how", ["link", "SLEAP_CONNECT_HOME", "SLEAP_HOME"])
+    def test_linked_old_folder_still_in_use(
+        self, fake_home, tmp_path_factory, monkeypatch, how
+    ):
+        """What the note suggests (or any override) also ends it."""
+        elsewhere = self._linked_old_home(fake_home, tmp_path_factory)
+        if how == "link":
+            (fake_home / ".sleap").mkdir()
+            assert home.make_dir_link(_new(fake_home), elsewhere)
+        else:
+            monkeypatch.setenv(how, str(elsewhere))
         assert home.migrate_legacy_home() is None
+        assert home.linked_folder_note() is None
 
     def test_older_real_folder_is_imported_past_a_link(
         self, fake_home, tmp_path_factory
     ):
         elsewhere = self._linked_old_home(fake_home, tmp_path_factory)
         _old_home(fake_home, ".sleap-rtc")
-        message = home.migrate_legacy_home()
-        assert message.startswith("Moved") and "is a link" in message
+        assert home.migrate_legacy_home().startswith("Moved")
+        assert "is a link" in home.linked_folder_note()
         assert (_new(fake_home) / "protocol_v1" / "identity.json").exists()
         assert [p.name for p in elsewhere.iterdir()] == ["config.toml"]
 
@@ -718,17 +736,15 @@ class TestCli:
     @pytest.mark.parametrize("flag", ["--managed", "--json", None])
     def test_blocked_sleap_home_is_one_clear_error(self, fake_home, monkeypatch, flag):
         from sleap_connect.cli import cli
+        from sleap_connect.protocol_v1 import cli as v1_cli
 
+        # If this ever gets as far as `serve`, it must not start a worker.
+        monkeypatch.setattr(v1_cli.serve, "callback", lambda **kwargs: None)
         (fake_home / "root").mkdir()
         blocker = fake_home / "root" / "connect"
         blocker.write_text("not a folder")
         monkeypatch.setenv("SLEAP_HOME", str(fake_home / "root"))
-        # --bogus: if this ever gets as far as `serve`, it must not start a worker.
-        command = {
-            "--managed": ["serve", "--bogus"],
-            "--json": ["status"],
-            None: ["folders"],
-        }
+        command = {"--managed": ["serve"], "--json": ["status"], None: ["folders"]}
         result = CliRunner().invoke(cli, command[flag] + ([flag] if flag else []))
 
         assert result.exit_code == 1 and isinstance(result.exception, SystemExit)
@@ -739,6 +755,81 @@ class TestCli:
         assert line.startswith(f"Error: {blocker} is not a folder")
         if flag == "--json":
             assert json.loads(result.stdout) == {"error": line[len("Error: ") :]}
+
+    @pytest.mark.parametrize(
+        "args, as_json, managed",
+        [
+            (["status", "--json"], True, False),
+            (["jobs", "--limit", "3", "show", "abc", "--json"], True, False),
+            (["clients", "--json"], True, False),
+            (["serve", "--managed", "--parent-pid", "1"], False, True),
+            (["serve", "--managed", "--a-newer-flag"], False, True),
+            # Values, not flags:
+            (["status", "--data-dir", "--json"], False, False),
+            (["jobs", "show", "--", "--json"], False, False),
+            (["add-folder", "--", "--managed"], False, False),
+            (["no-such-command", "--json"], False, False),
+            ([], False, False),
+        ],
+    )
+    def test_given_options(self, args, as_json, managed):
+        import rich_click
+
+        from sleap_connect import cli as top
+
+        ctx = rich_click.Context(top.cli)
+        ctx.meta["sleap_connect.args"] = args
+        given = top._given_options(ctx)
+        assert bool(given.get("as_json")) == as_json
+        assert bool(given.get("managed")) == managed
+
+    def test_linked_old_folder_is_said_until_seen(
+        self, fake_home, tmp_path_factory, monkeypatch
+    ):
+        from sleap_connect import cli as top
+        from sleap_connect.protocol_v1 import cli as v1_cli
+
+        elsewhere = tmp_path_factory.mktemp("bigdisk")
+        assert home.make_dir_link(fake_home / ".sleap-connect", elsewhere)
+        (home.ensure_home_dir() / "config.toml").write_text("in use\n")
+        monkeypatch.setattr(v1_cli.serve, "callback", lambda **kwargs: None)
+
+        def run(*args, terminal=False):
+            monkeypatch.setattr(top, "_in_a_terminal", lambda: terminal)
+            return CliRunner().invoke(top.cli, list(args))
+
+        for _ in range(2):  # the app's commands never use it up
+            result = run("status", "--json", terminal=True)
+            assert "is a link" in json.loads(result.stdout)["notice"]
+            assert result.stderr == ""
+            result = run("serve", "--managed", terminal=True)
+            (line,) = result.stderr.strip().splitlines()
+            assert "is a link" in line
+            assert "is a link" in _plain(run("folders").stderr)  # e.g. a script
+
+        assert "is a link" in _plain(run("folders", terminal=True).stderr)
+        assert "is a link" not in _plain(run("folders", terminal=True).output)
+        assert "notice" not in json.loads(run("status", "--json").stdout)
+
+    @pytest.mark.parametrize("note", ["a note", None])
+    async def test_ready_file_carries_the_note(self, tmp_path, monkeypatch, note):
+        from sleap_connect.protocol_v1 import cli as v1_cli
+
+        class Stop(Exception):
+            pass
+
+        def write_ready(path, info):
+            assert info.get("notice") == note
+            assert "notice" in info or note is None
+            raise Stop
+
+        monkeypatch.setattr(v1_cli, "linked_folder_note", lambda: note)
+        monkeypatch.setattr(v1_cli.daemon, "write_ready", write_ready)
+        monkeypatch.setenv("SLEAP_CONNECT_SKIP_SLEAP_NN_CHECK", "1")
+        with pytest.raises(Stop):
+            await v1_cli._serve_async(
+                "127.0.0.1", 0, None, tmp_path, managed=True, ready_file=tmp_path / "r"
+            )
 
 
 class TestSleapShareToken:

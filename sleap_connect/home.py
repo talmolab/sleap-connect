@@ -72,6 +72,9 @@ IMPORT_MARKER = ".imported-from.json"
 # Put in the new folder once the user was told that an old one is ignored.
 UNUSED_MARKER = ".old-folder-unused"
 
+# The same for an old folder that is a link (see `linked_folder_note`).
+LINK_SEEN_MARKER = ".old-link-seen"
+
 # Secret files re-tightened to 0600 after an import (relative to the folder).
 _SECRET_FILES = ("protocol_v1/identity.json", "protocol_v1/admin.token")
 
@@ -176,22 +179,43 @@ def _source(new: Path) -> Optional[Path]:
     return None
 
 
-def _links_note(new: Path, src: Optional[Path]) -> Optional[str]:
-    """What to tell a user whose newest old folder is a link, which `_source`
-    skips (even if an older real folder, `src`, is imported instead).
+def linked_folder_note() -> Optional[str]:
+    """What to tell a user whose newest old folder is a link, which is never
+    imported (even if an older real folder is). None once
+    `linked_folder_note_seen` was called.
     """
+    if _active_override() is not None:
+        return None
+    new = default_home_dir()
+    if (new / LINK_SEEN_MARKER).exists():
+        return None
+    src = _source(new)
     for old in legacy_home_dirs():
         if old == src:
             return None
-        if not (_is_link(old) and old.is_dir()) or _same(old, new):
+        if not (_is_link(old) and old.is_dir()):
             continue
-        if src is None or not _same(old, src):
+        if not _same(old, new) and not _same(old, home_dir()):
             return (
-                f"{old} is a link, so it isn't imported. To use the settings it "
-                f"points to, replace {new} with a link to {old.resolve()}, or set "
+                f"{old} is a link, so its settings aren't imported or used. To keep "
+                f"using them, make {new} a link to {old.resolve()}, or set "
                 f"${HOME_ENV} to that folder."
             )
     return None
+
+
+def linked_folder_note_seen() -> None:
+    """Stop saying `linked_folder_note`: the user has seen it.
+
+    Not recorded while `~/.sleap/connect` isn't in use yet: putting anything in
+    it would end any import.
+    """
+    new = default_home_dir()
+    if new.is_dir() and not _is_empty_dir(new):
+        try:
+            (new / LINK_SEEN_MARKER).touch()
+        except OSError:
+            pass
 
 
 def home_dir() -> Path:
@@ -472,11 +496,7 @@ def migrate_legacy_home() -> Optional[str]:
         )
 
     src = _source(new)
-    note = _links_note(new, src)
-    if src is None:
-        return note
-    message = _import(src, new)
-    return " ".join(m for m in (message, note) if m) or None
+    return _import(src, new) if src is not None else None
 
 
 def _import(src: Path, new: Path) -> Optional[str]:
