@@ -5,23 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.0a2] - 2026-12-08
+
+Settings move to the shared `~/.sleap` folder. Upgrading from 0.1.0a1 moves them for you the first time you run `sleap-connect`.
 
 ### Changed
 
-- **Settings move to `~/.sleap/connect`:** the per-user folder joins the shared `~/.sleap` used by sleap-nn's model cache and the SLEAP desktop app (layout specified in sleap-io's docs, `docs/sleap-home.md`). `$SLEAP_HOME` moves the root; `$SLEAP_CONNECT_HOME` still moves just this folder. An existing `~/.sleap-connect` (or `~/.sleap-rtc`) is moved there with one rename on first run and the old name is left as a link (a directory junction on Windows), so recorded absolute paths keep working. Nothing is merged into an existing `~/.sleap/connect`, legacy SLEAP's version folders are never touched, and while a worker started from the old folder runs, sleap-connect keeps using that folder instead of refusing commands. `~/.sleap/connect`, `~/.sleap/app` and `~/.sleap-app` join the folders never shared or exposed to jobs (`~/.sleap/models` stays reachable).
-  - While `$SLEAP_HOME` (or `$SLEAP_CONNECT_HOME`) is set, the old folders are neither imported, linked nor used: the folder is `$SLEAP_HOME/connect`. If something that isn't a folder is in the way there, commands stop with an error that names it.
-  - An old folder that is itself a link (a symlink or a junction, for example to another disk) is not imported: sleap-connect starts with empty settings in `~/.sleap/connect` and leaves the link and what it points to alone. To keep using those settings, make `~/.sleap/connect` a link to the same place, or set `$SLEAP_CONNECT_HOME` to it. Commands say so until you've seen it in a terminal; `status --json` and the ready file carry it as `notice`.
-  - `sleap-connect` now says when the old name couldn't be made a link, when an old folder is ignored because `~/.sleap/connect` was already in use (once), when the two are on different disks, and when the worker holding up the import runs on another machine. An import interrupted partway always finishes on the next run, even with a damaged marker file or a shell startup file that isn't UTF-8.
-- The default `--data-dir` is resolved at run time, so it now follows `$SLEAP_CONNECT_HOME` too.
+- **Settings move to `~/.sleap/connect`:** the per-user folder joins the shared `~/.sleap` used by sleap-nn's model cache and the SLEAP desktop app (layout specified in sleap-io's docs, `docs/sleap-home.md`). `$SLEAP_HOME` moves the root; `$SLEAP_CONNECT_HOME` still moves just this folder. ([#141](https://github.com/talmolab/sleap-connect/pull/141))
+  - An existing `~/.sleap-connect` (or `~/.sleap-rtc`) is moved there with one rename on first run, and the old name is left as a link (a directory junction on Windows), so recorded absolute paths keep working. Nothing is merged into an existing `~/.sleap/connect`, and legacy SLEAP's version folders are never touched.
+  - While a worker started from the old folder runs, sleap-connect keeps using that folder and moves it once the worker has stopped.
+  - While `$SLEAP_HOME` (or `$SLEAP_CONNECT_HOME`) is set, the old folders are neither imported, linked nor used. If something that isn't a folder is in the way there, commands stop with an error that names it. ([#142](https://github.com/talmolab/sleap-connect/pull/142))
+  - **An old folder that is itself a link** (a symlink or a junction, for example to another disk) is not imported: sleap-connect starts with empty settings in `~/.sleap/connect` and leaves the link and what it points to alone. To keep using those settings, make `~/.sleap/connect` a link to the same place, or set `$SLEAP_CONNECT_HOME` to it. Commands say so until you've seen it in a terminal; `status --json` and the ready file carry it as `notice`. ([#142](https://github.com/talmolab/sleap-connect/pull/142))
+  - sleap-connect says so when the move has to wait or can't be completed: the old name couldn't be made a link, an old folder is ignored because `~/.sleap/connect` was already in use, the two are on different disks, or the worker holding it up runs on another machine. A move interrupted partway finishes on the next run. ([#142](https://github.com/talmolab/sleap-connect/pull/142))
+- The default `--data-dir` is resolved at run time, so it now follows `$SLEAP_CONNECT_HOME` too. ([#141](https://github.com/talmolab/sleap-connect/pull/141))
 
 ### Fixed
 
-- A blank `$SLEAP_CONNECT_HOME` (or `$SLEAP_RTC_HOME`) counts as unset, and spaces around its value are ignored.
+- A blank `$SLEAP_CONNECT_HOME` (or `$SLEAP_RTC_HOME`) counts as unset, and spaces around its value are ignored. ([#142](https://github.com/talmolab/sleap-connect/pull/142))
 
 ### Security
 
-- The folder where the `sleap-share` Python client keeps its login token when there is no system keyring joins the folders never shared or exposed to jobs.
+- `~/.sleap/connect`, `~/.sleap/app` and `~/.sleap-app` join the folders never shared or exposed to jobs (`~/.sleap/models` stays reachable). ([#141](https://github.com/talmolab/sleap-connect/pull/141))
+- So does the folder where the `sleap-share` Python client keeps its login token when there is no system keyring. ([#142](https://github.com/talmolab/sleap-connect/pull/142))
 
 ## [0.1.0a1] - 2026-12-03
 
