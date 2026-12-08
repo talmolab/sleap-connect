@@ -57,6 +57,12 @@ def fake_home(tmp_path, monkeypatch):
         "XDG_CONFIG_HOME",
     ):
         monkeypatch.delenv(name, raising=False)
+    # PowerShell reports the real profile whatever $HOME says.
+    from sleap_connect.protocol_v1 import shell_hook
+
+    monkeypatch.setattr(
+        shell_hook, "_powershell_profiles", lambda: [tmp_path / "profile.ps1"]
+    )
     assert Path.home() == tmp_path
     return tmp_path
 
@@ -162,6 +168,16 @@ class TestResolution:
 
         monkeypatch.setenv("SLEAP_RTC_NO_SHELL_HOOK", "1")
         assert home.env_flag("NO_SHELL_HOOK") == "1"
+
+    @pytest.mark.parametrize("blank", ["", "  ", "\t"])
+    def test_blank_overrides_count_as_unset(self, fake_home, monkeypatch, blank):
+        for name in ("SLEAP_CONNECT_HOME", "SLEAP_RTC_HOME", "SLEAP_HOME"):
+            monkeypatch.setenv(name, blank)
+        assert home.home_dir() == _new(fake_home)
+        old = _old_home(fake_home)
+        assert home.pending_migration() and home.home_dir() == old
+        monkeypatch.setenv("SLEAP_RTC_HOME", str(fake_home / "x"))
+        assert home.home_dir() == fake_home / "x"
 
     def test_resolving_creates_nothing(self, fake_home):
         home.home_dir()
@@ -287,13 +303,55 @@ class TestMigration:
         assert old.is_dir() and not home._is_link(old)
         assert not (fake_home / ".sleap").exists()
 
-    def test_moves_into_sleap_home_when_set(self, fake_home, monkeypatch):
-        """`$SLEAP_HOME` moves the destination; the old folders are still found
-        in the home folder."""
+    @pytest.mark.parametrize("state", ["missing", "empty", "in use"])
+    @pytest.mark.parametrize("root", ["root", ".sleap"])
+    def test_sleap_home_keeps_the_old_folder_out(
+        self, fake_home, monkeypatch, root, state
+    ):
+        """`$SLEAP_HOME` is an override, whatever its value: nothing is moved,
+        linked or used from the old locations."""
+        old = _old_home(fake_home)
+        monkeypatch.setenv("SLEAP_HOME", str(fake_home / root))
+        new = fake_home / root / "connect"
+        if state != "missing":
+            new.mkdir(parents=True)
+        if state == "in use":
+            # An import interrupted before $SLEAP_HOME was set isn't finished.
+            missing = fake_home / ".sleap-rtc"
+            (new / home.IMPORT_MARKER).write_text(json.dumps({"link": [str(missing)]}))
+        before = sorted(fake_home.rglob("*"))
+
+        assert home.home_dir() == new
+        assert not home.pending_migration()
+        assert home.migrate_legacy_home() is None
+        assert home.home_dir() == new
+
+        assert sorted(fake_home.rglob("*")) == before
+        assert old.is_dir() and not home._is_link(old)
+        assert home.ensure_home_dir() == new
+        assert not (new / "config.toml").exists()
+
+    @pytest.mark.parametrize("blocker", ["root", "root/connect"])
+    def test_blocked_sleap_home_is_an_error(self, fake_home, monkeypatch, blocker):
         _old_home(fake_home)
+        path = fake_home / blocker
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("not a folder")
         monkeypatch.setenv("SLEAP_HOME", str(fake_home / "root"))
-        assert home.migrate_legacy_home() is not None
-        assert (fake_home / "root" / "connect" / "config.toml").exists()
+
+        assert home.home_dir() == fake_home / "root" / "connect"
+        for call in (home.migrate_legacy_home, home.ensure_home_dir):
+            with pytest.raises(home.HomeBlockedError) as e:
+                call()
+            assert str(e.value).startswith(f"{path} is not a folder")
+            assert "$SLEAP_HOME" in str(e.value)
+        assert path.read_text() == "not a folder"
+
+    def test_blocked_connect_home_is_an_error(self, fake_home, monkeypatch):
+        (fake_home / "x").write_text("not a folder")
+        monkeypatch.setenv("SLEAP_CONNECT_HOME", str(fake_home / "x"))
+        with pytest.raises(home.HomeBlockedError, match="SLEAP_CONNECT_HOME"):
+            home.migrate_legacy_home()
 
     def test_waits_while_a_worker_runs_from_the_old_folder(
         self, fake_home, monkeypatch
@@ -526,3 +584,28 @@ class TestCli:
             assert not _new(fake_home).exists()
         finally:
             _stop_old_worker(monkeypatch, old)
+
+    @pytest.mark.parametrize("flag", ["--managed", "--json", None])
+    def test_blocked_sleap_home_is_one_clear_error(self, fake_home, monkeypatch, flag):
+        from sleap_connect.cli import cli
+
+        (fake_home / "root").mkdir()
+        blocker = fake_home / "root" / "connect"
+        blocker.write_text("not a folder")
+        monkeypatch.setenv("SLEAP_HOME", str(fake_home / "root"))
+        # --bogus: if this ever gets as far as `serve`, it must not start a worker.
+        command = {
+            "--managed": ["serve", "--bogus"],
+            "--json": ["status"],
+            None: ["folders"],
+        }
+        result = CliRunner().invoke(cli, command[flag] + ([flag] if flag else []))
+
+        assert result.exit_code == 1 and isinstance(result.exception, SystemExit)
+        if flag is None:
+            assert "is not a folder" in _plain(result.output)
+            return
+        (line,) = result.stderr.strip().splitlines()
+        assert line.startswith(f"Error: {blocker} is not a folder")
+        if flag == "--json":
+            assert json.loads(result.stdout) == {"error": line[len("Error: ") :]}

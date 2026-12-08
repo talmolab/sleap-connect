@@ -24,6 +24,8 @@ sleap-connect runs:
   the old or the new state, and of two processes starting at once only one can
   move it (the other sees the result).
 - An existing `~/.sleap/connect` always wins: nothing is merged or overwritten.
+- With `$SLEAP_HOME` or `$SLEAP_CONNECT_HOME` set, nothing is imported, linked or
+  used from the old locations.
 - While a worker started from the old folder still runs, or when the rename
   fails (another disk, a file held open on Windows), the old folder stays in use
   (`home_dir` returns it) and the import is tried again next time.
@@ -76,15 +78,36 @@ def env_flag(name: str) -> Optional[str]:
     )
 
 
-def _override() -> Optional[Path]:
-    raw = os.environ.get(HOME_ENV) or os.environ.get(LEGACY_HOME_ENV)
+class HomeBlockedError(RuntimeError):
+    """Something that isn't a folder is where an override puts this folder."""
+
+
+def env_path(name: str) -> Optional[Path]:
+    """The folder an environment variable names; None if it's unset or blank."""
+    raw = os.environ.get(name, "").strip()
     return Path(raw).expanduser() if raw else None
+
+
+def _override() -> Optional[Path]:
+    """This folder itself, if its own variable is set (not `$SLEAP_HOME`)."""
+    return env_path(HOME_ENV) or env_path(LEGACY_HOME_ENV)
+
+
+def _active_override() -> Optional[str]:
+    """The variable that decides where this folder is, if one is set.
+
+    While one is (`$SLEAP_HOME` included, whatever its value), the old folders
+    are neither imported, linked nor used.
+    """
+    for name in (HOME_ENV, LEGACY_HOME_ENV, ROOT_ENV):
+        if env_path(name) is not None:
+            return name
+    return None
 
 
 def sleap_root() -> Path:
     """The shared per-user SLEAP folder: `$SLEAP_HOME`, else `~/.sleap`."""
-    raw = os.environ.get(ROOT_ENV, "").strip()
-    return Path(raw).expanduser() if raw else Path.home() / ROOT_DIR_NAME
+    return env_path(ROOT_ENV) or Path.home() / ROOT_DIR_NAME
 
 
 def default_home_dir() -> Path:
@@ -145,18 +168,21 @@ def _source(new: Path) -> Optional[Path]:
 
 
 def home_dir() -> Path:
-    """This folder: `$SLEAP_CONNECT_HOME`, else `~/.sleap/connect`.
+    """This folder: `$SLEAP_CONNECT_HOME`, else `$SLEAP_HOME/connect`, else
+    `~/.sleap/connect`.
 
-    While an old folder is still waiting to be imported (see
-    `migrate_legacy_home`), that old folder is returned instead, so a worker
-    started from it, and every command talking to that worker, keep using it.
-    If something that isn't a folder blocks `~/.sleap/connect`, the old folder
+    With neither variable set, and while an old folder is still waiting to be
+    imported (see `migrate_legacy_home`), that old folder is returned instead, so
+    a worker started from it, and every command talking to that worker, keep using
+    it. If something that isn't a folder blocks `~/.sleap/connect`, the old folder
     (or, with none, `~/.sleap-connect`) is used.
     """
     override = _override()
     if override is not None:
         return override
     new = default_home_dir()
+    if _active_override() is not None:
+        return new
     if _in_the_way(new) is not None:
         return _source(new) or legacy_home_dirs()[0]
     if new.is_dir() and not _is_empty_dir(new):
@@ -164,12 +190,34 @@ def home_dir() -> Path:
     return _source(new) or new
 
 
+def check_override() -> None:
+    """Raise `HomeBlockedError` if an override points somewhere that can't be a
+    folder. (Without one, `home_dir` falls back to the old name instead.)
+    """
+    name = _active_override()
+    if name is None:
+        return
+    folder = home_dir()
+    for p in (folder, *folder.parents):
+        if os.path.isdir(p):
+            return
+        if os.path.lexists(p):
+            raise HomeBlockedError(
+                f"{p} is not a folder, so sleap-connect can't keep its settings in "
+                f"{folder} (set by ${name}). Move it aside or change ${name}."
+            )
+
+
 def ensure_home_dir() -> Path:
     """Create `home_dir()` with owner-only `0o700` permissions on POSIX.
 
     A missing `~/.sleap` is created with default permissions: it also holds
     legacy SLEAP's preferences and the model cache, which aren't secret.
+
+    Raises:
+        HomeBlockedError: An override puts it where it can't be created.
     """
+    check_override()
     p = home_dir()
     p.mkdir(parents=True, exist_ok=True)
     _chmod(p, 0o700)
@@ -187,7 +235,7 @@ def _chmod(path: Path, mode: int) -> None:
 
 def pending_migration() -> bool:
     """Whether an old folder is waiting to be imported into `~/.sleap/connect`."""
-    if _override() is not None:
+    if _active_override() is not None:
         return False
     new = default_home_dir()
     if _in_the_way(new) is not None:
@@ -299,7 +347,8 @@ def migrate_legacy_home() -> Optional[str]:
         failed, something is in the way), the line says why; `home_dir` keeps
         returning the old folder until it succeeds.
     """
-    if _override() is not None:
+    if _active_override() is not None:
+        check_override()
         return None
     new = default_home_dir()
     blocker = _in_the_way(new)

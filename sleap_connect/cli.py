@@ -32,8 +32,17 @@ for _prog in ("sleap-connect", "sleap-rtc"):
     click.rich_click.COMMAND_GROUPS[_prog] = _TOP_GROUPS
 
 
-@click.group()
-def cli():
+class _Cli(click.RichGroup):
+    """Remembers the command line, for errors raised before the subcommand runs."""
+
+    def parse_args(self, ctx, args):
+        ctx.meta["sleap_connect.args"] = list(args)
+        return super().parse_args(ctx, args)
+
+
+@click.group(cls=_Cli)
+@click.pass_context
+def cli(ctx):
     """Run sleap-nn training and inference on this machine for sleap-app.
 
     Start the worker in your data folder, pair sleap-app with the code
@@ -47,7 +56,17 @@ def cli():
     """
     from sleap_connect import home
 
-    message = home.migrate_legacy_home()
+    try:
+        message = home.migrate_legacy_home()
+    except home.HomeBlockedError as e:
+        error = click.ClickException(str(e))
+        args = ctx.meta["sleap_connect.args"]
+        if "--managed" in args or "--json" in args:
+            # What SLEAP Desktop reads, as from the subcommand itself.
+            from sleap_connect.protocol_v1.cli import _report_machine_error
+
+            _report_machine_error(error, as_json="--json" in args)
+        raise error from None
     if message:
         click.echo(message, err=True)
 
