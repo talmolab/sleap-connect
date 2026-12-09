@@ -1,4 +1,4 @@
-"""Reverse-bootstrap pairing (`sleap2` invite codes) over iroh — Protocol v2.
+"""Reverse-bootstrap pairing (SLEAP-made `sleap-` codes) over iroh — Protocol v2.
 
 Protocol v2 wire contract:
 - `PAIR_INVITE_ALPN` remains `b"sleap-connect/pair-invite-v1"` so mismatched
@@ -60,7 +60,7 @@ ProgressCallback = Callable[[str], None]
 
 @dataclass(frozen=True)
 class PairedClientInfo:
-    """Summary of the client that accepted our `sleap2` pairing offer."""
+    """Summary of the client that accepted our pairing offer (a SLEAP-made code)."""
 
     node_id: str
     device_name: Optional[str] = None
@@ -69,7 +69,7 @@ class PairedClientInfo:
 
 
 class PairInviteError(RuntimeError):
-    """Reverse-bootstrap pairing via a `sleap2` invite code failed."""
+    """Reverse-bootstrap pairing with a SLEAP-made code failed."""
 
 
 def _b64url_decode(s: str) -> bytes:

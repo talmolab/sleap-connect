@@ -107,6 +107,9 @@ class PendingPairings:
     ):
         self._ttl_secs = ttl_secs
         self._path = Path(path) if path is not None else None
+        # Codes withdrawn because the worker paired another way: a claim with
+        # one gets "already paired" instead of "invalid", until it expires.
+        self._retired: Dict[str, float] = {}
         self._secrets: Dict[str, float] = self._load() if self._path else {}
         self._max_failed_claims = max_failed_claims
         self._claim_window_secs = claim_window_secs
@@ -147,7 +150,7 @@ class PendingPairings:
         *,
         max_ttl_secs: float = MAX_TICKET_TTL_SECS,
     ) -> float:
-        """Register an externally generated one-time secret (e.g. a `sleap2` invite).
+        """Register an externally generated one-time secret (e.g. from a SLEAP-made code).
 
         Caps `expires_at` to `now + max_ttl_secs` so an untrusted invite cannot
         plant a multi-year persistent backdoor secret. Returns the effective
@@ -176,6 +179,38 @@ class PendingPairings:
             if self._path is not None:
                 self._save()
             return True
+
+    def retire(self, secret: str) -> bool:
+        """Withdraw a pending secret because the worker already paired another way.
+
+        A later claim with it still fails, but `was_retired` can say why.
+        Returns whether `secret` was pending.
+        """
+        with _file_lock(self._path):
+            if self._path is not None:
+                self._secrets = self._load()
+            match_key = self._find_constant_time(secret)
+            if match_key is None:
+                return False
+            self._retired[match_key] = self._secrets.pop(match_key)
+            self._prune_expired()
+            if self._path is not None:
+                self._save()
+            return True
+
+    def was_retired(self, secret: str) -> bool:
+        """Whether `secret` was withdrawn by `retire` (and hasn't expired)."""
+        if not isinstance(secret, str) or not secret:
+            return False
+        with _file_lock(self._path):
+            if self._path is not None:
+                self._secrets = self._load()
+            self._prune_expired()
+            found = False
+            for key in self._retired:
+                if hmac.compare_digest(key, secret):
+                    found = True
+            return found
 
     def is_pending(self, secret: str) -> bool:
         """Whether `secret` is currently registered and unexpired."""
@@ -246,8 +281,9 @@ class PendingPairings:
                 self._secrets = self._load()
             self._prune_expired()
             n = len(self._secrets)
-            if n > 0 or self._secrets:
+            if n > 0 or self._secrets or self._retired:
                 self._secrets = {}
+                self._retired = {}
                 if self._path is not None:
                     self._save()
             return n
@@ -255,24 +291,37 @@ class PendingPairings:
     def _prune_expired(self) -> None:
         now = time.time()
         self._secrets = {s: e for s, e in self._secrets.items() if e >= now}
+        self._retired = {s: e for s, e in self._retired.items() if e >= now}
 
     def _load(self) -> Dict[str, float]:
         if self._path is None or not self._path.exists():
+            self._retired = {}
             return {}
         try:
             data = json.loads(self._path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
+            self._retired = {}
             return {}
         now = time.time()
-        return {
-            s: float(e)
-            for s, e in data.get("pending", {}).items()
-            if isinstance(s, str) and isinstance(e, (int, float)) and e >= now
-        }
+
+        def valid(section: str) -> Dict[str, float]:
+            entries = data.get(section, {})
+            if not isinstance(entries, dict):
+                return {}
+            return {
+                s: float(e)
+                for s, e in entries.items()
+                if isinstance(s, str) and isinstance(e, (int, float)) and e >= now
+            }
+
+        self._retired = valid("retired")
+        return valid("pending")
 
     def _save(self) -> None:
         if self._path is None:
             return
         atomic_write_secret(
-            self._path, json.dumps({"pending": self._secrets}), mode=0o600
+            self._path,
+            json.dumps({"pending": self._secrets, "retired": self._retired}),
+            mode=0o600,
         )

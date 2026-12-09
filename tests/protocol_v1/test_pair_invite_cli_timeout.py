@@ -142,7 +142,7 @@ class TestClaimInviteThroughARunningWorker:
         assert "Automatic pairing did not complete" in plain
         assert "The running worker didn't report back within 1s" in plain
         assert "If SLEAP now lists this worker, pairing worked" in plain
-        assert "fallback code" in plain
+        assert "this worker's code instead" in plain
         # Not the RPC layer's generic message.
         assert "didn't answer within" not in plain
         assert "Waiting for you to approve" not in out

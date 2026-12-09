@@ -21,24 +21,24 @@ from [sleap-app](https://app.sleap.ai), with no account or server in between.
 
 ## Quick start
 
-**1. Open Connect in sleap-app.** In the Connect window, the **Add a worker** card (shown until a
-worker is paired; after that, click **+ Pair worker**) lets you pick where the worker runs and copy
-the one-liner. It includes a one-time `sleap2...` invite, so the worker pairs itself with the app
-and there's no code to copy back. If SLEAP asks you to approve the worker, click **Approve**; the
-worker waits up to 2½ minutes for it.
+**1. Open Connect in sleap-app.** In the Connect window, the **Add Worker** screen lets you pick
+where the worker runs and copy the one-liner. It includes SLEAP's one-time `sleap-...` pairing
+code (valid 60 minutes), so the worker pairs itself with the app and there's no code to copy back.
+When SLEAP asks you to approve the worker, click **Approve**; the worker waits up to 2½ minutes
+for it.
 
 **2. Run it in your data folder on the GPU machine** (requires [uv](https://docs.astral.sh/uv/)).
 On this computer, or on a machine you reach through an SSH tunnel:
 
 ```bash
 cd /path/to/your/data
-uvx --python 3.11 --from "sleap-connect[nn]>=0.1.0a0" --torch-backend auto sleap-connect serve --local-only --pair sleap2...
+uvx --python 3.11 --from "sleap-connect[nn]>=0.1.0a0" --torch-backend auto sleap-connect serve --local-only --pair sleap-...
 ```
 
 On a remote machine anywhere (SLEAP desktop app):
 
 ```bash
-uvx --python 3.11 --from "sleap-connect[nn]>=0.1.0a0" --torch-backend auto sleap-connect serve --remote --pair sleap2...
+uvx --python 3.11 --from "sleap-connect[nn]>=0.1.0a0" --torch-backend auto sleap-connect serve --remote --pair sleap-...
 ```
 
 Keep the `>=0.1.0a0`: without it, uv and pip install sleap-connect 0.0.8, which can't talk to
@@ -48,8 +48,14 @@ sleap-app 0.2.
 already running on the GPU keep going, and running `serve` again picks them back up. It shares the
 folder you start it in (and its subfolders) with paired devices for this session only.
 
-- **Without `--pair`**, `serve` prints a one-time `sleap1...` code to paste into **Connect → + Pair
-  worker → Paste a `sleap1` code instead**. `sleap-connect pair` prints a fresh one.
+- **Without `--pair`**, `serve` prints its own one-time `sleap-...` code (valid 5 minutes) to paste
+  into **SLEAP ▸ Connect ▸ Add Worker**. In a terminal it also asks for a code from SLEAP: paste
+  SLEAP's code there instead (the **Copy code only** button). Whichever pairs first wins. Every 5
+  minutes a fresh code replaces the old one, which stops working, until a device pairs. With no
+  terminal (a service or a batch job) it only prints the codes. `sleap-connect pair` prints another.
+- **One code format, either side.** A code is always pasted on the other side from the one that
+  made it; pasted on the wrong side, it says so. Older `sleap1...` and `sleap2...` codes are still
+  accepted for this release.
 - **Keep it running after you log out:** add `--background` (`-d`). A background worker stops by
   itself once its jobs are done (`--until-jobs-done`, the default); use `--idle-timeout 4h` or
   `--persistent` instead. `--max-lifetime 24h` adds a hard cap on top of any of these. Stop it with
@@ -60,7 +66,7 @@ folder you start it in (and its subfolders) with paired devices for this session
 - **SLURM and other clusters:** the foreground default is what a batch job needs. For several
   jobs sharing one NFS `$HOME`, add `--ephemeral` (a separate runtime folder per job, in
   `$SLURM_TMPDIR` when set, that keeps your paired devices) and optionally `--worker-name "Node 1"`.
-  `serve` also reads the invite from `SLEAP_CONNECT_PAIR=sleap2...`, or from stdin with
+  `serve` also reads SLEAP's code from `SLEAP_CONNECT_PAIR=sleap-...`, or from stdin with
   `--pair-stdin`, which keeps it out of `ps` and shell history.
 - **Optional terminal reminder:** `sleap-connect shell-hook install` adds a one-line notice to new
   terminals while a worker is running (`shell-hook uninstall` removes it).
@@ -97,7 +103,7 @@ with `SLEAP_CONNECT_DISABLE_RELAY=1` or `disable_relay = true` in `/etc/sleap-co
 | `sleap-connect serve [FOLDERS]...` | Start the worker, sharing FOLDERS (default: the current folder) for this session. `--share PATH[:LABEL]` adds more, `--save-folders` keeps them shared. If a worker is already running on the data folder, it asks: `[r] Reuse / [f] Stop & run foreground / [s] Stop & exit`. Without a terminal, pass `--reuse` or `--replace`, or it exits with status 3 (`--pair` always reuses). |
 | `sleap-connect stop` | Stop the worker; exits 1 if none was running. Running GPU jobs keep going unless you pass `--cancel-jobs`. `--all` stops every worker on this machine, skipping ones registered from another host. |
 | `sleap-connect status` | Show whether the worker is running and what it's doing. |
-| `sleap-connect pair` | Print a new one-time `sleap1...` pairing code (valid 5 minutes, `--ttl`). Warns if no worker is running to answer it. |
+| `sleap-connect pair` | Print a new one-time `sleap-...` pairing code (valid 5 minutes, `--ttl`). Warns if no worker is running to answer it. |
 | `sleap-connect clients` | List paired devices (`--json`). `clients remove NAME` unpairs one (by name or ID prefix); `--all` unpairs every device and cancels unused codes. |
 | `sleap-connect jobs` | List recent jobs (`--json`). `jobs queue`, `jobs show ID`, `jobs logs ID -f`, `jobs stop ID` (stop training early, keep the best model), `jobs cancel ID` (`--queued` for waiting jobs; `--force` or `--stale` if the worker crashed or hung). |
 | `sleap-connect folders` | List the persistently shared folders. |
@@ -142,8 +148,8 @@ Every command takes `--help`.
 
 - **The worker is the server.** There's no signaling server, room or login: sleap-app connects to
   the worker itself, as described under [Who can connect](#who-can-connect).
-- **Pairing decides who gets in.** A `sleap2...` invite from the app, or a `sleap1...` code from the
-  worker, is claimed once. After that the worker trusts that device's key and every connection
+- **Pairing decides who gets in.** A `sleap-...` code, made by the app or by the worker, is
+  claimed once. After that the worker trusts that device's key and every connection
   proves it. Remove a device with `sleap-connect clients remove`.
 - **Shared folders.** Paired devices can only browse the folders the worker shares: the ones
   `serve` started with, plus any added with `add-folder`. The worker's own settings folder

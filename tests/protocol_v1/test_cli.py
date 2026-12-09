@@ -131,7 +131,9 @@ class TestPairCommand:
         result = runner.invoke(pair, ["--data-dir", str(tmp_path)])
 
         code = next(
-            line for line in result.output.splitlines() if re.match(r"sleap-[a-z2-7]{20}", line)
+            line
+            for line in result.output.splitlines()
+            if re.match(r"sleap-[a-z2-7]{20}", line)
         )
         ticket = decode_pair_code(code)
 
@@ -319,7 +321,10 @@ class TestStatusCommand:
                 "background": False,
                 "shutdown_policy": "manual",
                 "worker_name": "Studio Mac",
-                "session_folders": [str(session_dir.resolve()), str(persisted.resolve())],
+                "session_folders": [
+                    str(session_dir.resolve()),
+                    str(persisted.resolve()),
+                ],
             },
         )
         try:
@@ -416,9 +421,7 @@ class TestStopCommandJson:
     def test_stop_json_when_nothing_running_exits_0(self, tmp_path):
         from sleap_connect.protocol_v1.cli import stop_cmd
 
-        res_one = CliRunner().invoke(
-            stop_cmd, ["--data-dir", str(tmp_path), "--json"]
-        )
+        res_one = CliRunner().invoke(stop_cmd, ["--data-dir", str(tmp_path), "--json"])
         assert res_one.exit_code == 0, res_one.output
         assert json.loads(res_one.output) == {"stopped": []}
 
@@ -669,13 +672,15 @@ class TestLocalOnly:
 
         assert result.exit_code == 0, result.output
         code = next(
-            line for line in result.output.splitlines() if re.match(r"sleap-[a-z2-7]{20}", line)
+            line
+            for line in result.output.splitlines()
+            if re.match(r"sleap-[a-z2-7]{20}", line)
         )
         assert decode_pair_code(code).addrs == ["ws://127.0.0.1:9700"]
         text = " ".join(result.output.split())
         assert "Local-only by default." in text
         assert "ssh -L 9700:127.0.0.1:9700 -L 9701:127.0.0.1:9701" in text
-        assert "Paste a sleap1 code instead" in text
+        assert "Add Worker" in text
         # Not the --no-iroh advice to add this machine's network IP.
         assert "--no-iroh" not in text
 
@@ -693,7 +698,9 @@ class TestLocalOnly:
             daemon.release_pidfile(tmp_path)
 
         code = next(
-            line for line in result.output.splitlines() if re.match(r"sleap-[a-z2-7]{20}", line)
+            line
+            for line in result.output.splitlines()
+            if re.match(r"sleap-[a-z2-7]{20}", line)
         )
         assert decode_pair_code(code).addrs == ["ws://127.0.0.1:19631"]
 
