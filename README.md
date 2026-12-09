@@ -185,10 +185,10 @@ and `serve` and `doctor` warn when it's older; newer inference post-processing o
 `chirality_view` and pose NMS need `0.4.0a2` or newer; CenterNet and SSD box models work from
 `0.3.5`). One installed with the worker is used first.
 
-The development version of this release, from the `release/0.1` branch:
+The development version, from the `main` branch:
 
 ```bash
-uv tool install --python 3.11 "sleap-connect[nn] @ git+https://github.com/talmolab/sleap-connect@release/0.1" \
+uv tool install --python 3.11 "sleap-connect[nn] @ git+https://github.com/talmolab/sleap-connect@main" \
   --torch-backend auto
 ```
 

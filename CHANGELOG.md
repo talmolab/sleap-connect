@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0a3] - 2026-12-09
+
+No changes to the package since 0.1.0a2. This pre-release keeps step with sleap-nn 0.4.0a4, sleap-io 0.10.0a3 and sleap-app v0.2.0-5, and is the first one cut from `main`, which now carries the 0.1 line.
+
+### Changed
+
+- The 0.0.x line was merged into 0.1 ([#147](https://github.com/talmolab/sleap-connect/pull/147)). It changes no code: its fixes (`jobs cancel --force` / `--stale`, box models on workers, `serve --local-only`, the pairing code `serve` prints) were already in 0.1.
+- The development install from git now uses the `main` branch instead of `release/0.1`.
+- The release build stops before publishing to PyPI when a pre-release version's GitHub release isn't marked as a pre-release, so an alpha can't become the repository's Latest release. ([#148](https://github.com/talmolab/sleap-connect/pull/148))
+
 ## [0.1.0a2] - 2026-12-08
 
 Settings move to the shared `~/.sleap` folder. Upgrading from 0.1.0a1 moves them for you the first time you run `sleap-connect`.
