@@ -103,3 +103,32 @@ class TestFileBackedPendingPairings:
         cli = PendingPairings(path=path)
         assert cli.clear() == 1
         assert serve.claim(ticket.secret) is False
+
+
+class TestRetire:
+    """A code withdrawn because the worker paired another way."""
+
+    def test_a_retired_secret_cannot_be_claimed_and_says_so(self, tmp_path):
+        path = tmp_path / "pairing.json"
+        pairings = PendingPairings(path=path)
+        ticket = pairings.create("worker-node-id", [])
+
+        assert pairings.retire(ticket.secret) is True
+
+        other = PendingPairings(path=path)  # Another process, e.g. the server.
+        assert other.claim(ticket.secret) is False
+        assert other.was_retired(ticket.secret) is True
+        assert other.was_retired("never-issued") is False
+
+    def test_retired_secrets_expire_and_clear(self, tmp_path):
+        pairings = PendingPairings(ttl_secs=0.01, path=tmp_path / "p.json")
+        expiring = pairings.create("worker-node-id", [])
+        pairings.retire(expiring.secret)
+        time.sleep(0.05)
+        assert pairings.was_retired(expiring.secret) is False
+
+        kept = PendingPairings(path=tmp_path / "p.json")
+        ticket = kept.create("worker-node-id", [])
+        kept.retire(ticket.secret)
+        kept.clear()
+        assert kept.was_retired(ticket.secret) is False

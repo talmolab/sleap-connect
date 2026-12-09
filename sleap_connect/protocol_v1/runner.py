@@ -464,7 +464,7 @@ async def start_worker_server(
         )
 
         async def _admin_claim_invite(params: dict, conn) -> dict:
-            """Loopback-admin-only RPC to claim a `sleap2` invite via this daemon's live iroh endpoint."""
+            """Loopback-admin-only RPC to claim a SLEAP-made code via this daemon's live iroh endpoint."""
             from dataclasses import replace as dc_replace
             import time as _time
 

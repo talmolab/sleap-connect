@@ -929,12 +929,12 @@ def _print_unshared_folders(data_dir: Path, folders: Sequence[Path]) -> None:
     "pair_invite",
     default=None,
     envvar="SLEAP_CONNECT_PAIR",
-    help="One-time sleap2... invite code from SLEAP (also read from $SLEAP_CONNECT_PAIR).",
+    help="One-time pairing code from SLEAP, sleap-... (also read from $SLEAP_CONNECT_PAIR).",
 )
 @click.option(
     "--pair-stdin",
     is_flag=True,
-    help="Read a sleap2... invite code from stdin (avoids exposing secrets in ps/history).",
+    help="Read SLEAP's pairing code from stdin (keeps it out of ps and shell history).",
 )
 @click.option(
     "--reuse",
@@ -1014,6 +1014,12 @@ def serve(
     `serve` changes nothing and exits with status 3 (as it does if you back
     out of the question). `--pair` always reuses a running worker.
 
+    Pairing: without `--pair`, `serve` prints a code to paste into SLEAP
+    (Connect, Add Worker) and, in a terminal, also asks for a code from
+    SLEAP; whichever pairs first wins. The code works once, and a fresh one
+    replaces it every 5 minutes until a device pairs. `--pair CODE` takes
+    SLEAP's code directly.
+
     `--managed` is how SLEAP Desktop runs a worker: foreground, stopped by the
     app (or within ~5s of `--parent-pid` exiting), sharing only its `--share`
     folders (each value taken as a literal path; never the current folder),
@@ -1028,7 +1034,7 @@ def serve(
 
     Examples:
         cd /data/project && sleap-connect serve
-        sleap-connect serve --remote /data/project --pair sleap2...
+        sleap-connect serve --remote /data/project --pair sleap-...
         sleap-connect serve --lan --background --until-jobs-done
         sleap-connect serve --remote --background --persistent
         sleap-connect stop
@@ -1563,24 +1569,31 @@ def print_sleap_nn_doctor_section() -> bool:
     return True
 
 
-def _parse_pair_invite(raw: str):
-    """Decode, validate, and TTL-cap a `--pair sleap2...` invite code."""
+def _read_sleap_code(raw: str):
+    """Decode, check and TTL-cap a SLEAP-made code (from `--pair` or the prompt).
+
+    Raises:
+        PairCodeError: Not a code, incomplete, a worker's code, or expired.
+    """
     from dataclasses import replace as dc_replace
 
-    from sleap_connect.protocol_v1.pair_code import PairCodeError, decode_pair_invite
+    from sleap_connect.protocol_v1.pair_code import check_not_expired, decode_any_code
+
+    code = decode_any_code(raw)
+    invite = code.to_invite()  # A worker's code: "paste it into SLEAP instead".
+    check_not_expired(code)
+    capped = min(invite.expires_at, time.time() + MAX_TICKET_TTL_SECS)
+    return dc_replace(invite, expires_at=capped)
+
+
+def _parse_pair_invite(raw: str):
+    """`_read_sleap_code` for `--pair`, as a usage error."""
+    from sleap_connect.protocol_v1.pair_code import PairCodeError
 
     try:
-        invite = decode_pair_invite(raw)
+        return _read_sleap_code(raw)
     except PairCodeError as e:
         raise click.BadParameter(str(e), param_hint="--pair") from e
-    now = time.time()
-    if invite.expires_at < now:
-        raise click.BadParameter(
-            "This invite code has expired. Generate a fresh one in SLEAP's Connect panel.",
-            param_hint="--pair",
-        )
-    capped = min(invite.expires_at, now + MAX_TICKET_TTL_SECS)
-    return dc_replace(invite, expires_at=capped)
 
 
 # Slack on top of the running worker's own invite budget (network + approval) for
@@ -1638,8 +1651,13 @@ async def _complete_pair_invite_async(
     local_only: bool,
     iroh_endpoint=None,
     relay_token: Optional[str] = None,
+    fallback: bool = True,
 ) -> bool:
-    """Complete a `--pair sleap2...` handshake over loopback WS or iroh."""
+    """Complete pairing with a SLEAP-made code over loopback WS or iroh.
+
+    With `fallback`, a failure also prints a worker code to paste into SLEAP
+    instead (plain `serve` has its own, so it passes `False`).
+    """
     from sleap_connect.protocol_v1.identity import WorkerIdentity
     from sleap_connect.protocol_v1.iroh_live import (
         iroh_live_path,
@@ -1653,6 +1671,19 @@ async def _complete_pair_invite_async(
     from sleap_connect.protocol_v1.pairing import PendingPairings
 
     pending = PendingPairings(path=pairing_path(data_dir))
+    if local_only and not invite.has_local_ws:
+        click.echo(
+            click.style(
+                f"{_glyph('⚠', '!')} This worker is local-only, so it can't reach "
+                "SLEAP with that code. Restart it with --remote, or paste this "
+                "worker's code into SLEAP instead.",
+                fg="yellow",
+            )
+        )
+        if fallback:
+            click.echo("")
+            _print_startup_pair_code(data_dir)
+        return False
     if invite.has_local_ws:
         for _ in range(6):
             if not pending.is_pending(invite.secret):
@@ -1756,9 +1787,10 @@ async def _complete_pair_invite_async(
                     fg="yellow",
                 )
             )
-            click.echo("  You can still pair manually with this fallback code:")
-            click.echo("")
-            _print_startup_pair_code(data_dir)
+            if fallback:
+                click.echo("  You can still pair with this worker's code instead:")
+                click.echo("")
+                _print_startup_pair_code(data_dir)
             return False
 
     if invite.has_local_ws:
@@ -1780,12 +1812,13 @@ async def _complete_pair_invite_async(
     mins = max(1, int((invite.expires_at - time.time()) // 60))
     click.echo("")
     click.echo(
-        f"Ready for SLEAP on ws://127.0.0.1:{port} (waiting up to {mins} min "
-        "for your browser tab to pair automatically)."
+        f"Ready for SLEAP on ws://127.0.0.1:{port}: click Approve in SLEAP when "
+        f"it asks (within {mins} min)."
     )
-    click.echo("  Or paste this fallback code in SLEAP:")
-    click.echo("")
-    _print_startup_pair_code(data_dir)
+    if fallback:
+        click.echo("  Or paste this worker's code into SLEAP:")
+        click.echo("")
+        _print_startup_pair_code(data_dir)
     return False
 
 
@@ -2453,6 +2486,9 @@ async def _serve_async(
         worker.server.on_disconnect(_on_disc)
 
     watchdog_task = None
+    pairing_task = None
+    run_pairing_session = False
+    session_watch: List[Tuple[str, float]] = []
     try:
         port = worker.ws_server.sockets[0].getsockname()[1]
         live_relay_host = worker.lifecycle.relay_host
@@ -2478,6 +2514,20 @@ async def _serve_async(
 
         fp = _short_fingerprint(worker.identity.node_id)
         display_name = worker_name or socket.gethostname()
+
+        async def _complete_invite(code) -> bool:
+            return await _complete_pair_invite_async(
+                code,
+                data_dir,
+                trust_store_dir=trust_store_dir or data_dir,
+                worker_name=display_name,
+                ephemeral=ephemeral,
+                local_only=(worker.network_scope == "local"),
+                iroh_endpoint=worker.iroh_endpoint,
+                relay_token=relay_token,
+                fallback=False,
+            )
+
         name_val = f"{display_name} ({fp})" if fp else display_name
         if ephemeral:
             name_val += " (ephemeral)"
@@ -2562,21 +2612,12 @@ async def _serve_async(
                 )
 
             if is_foreground:
+                run_pairing_session = True
                 if invite is not None:
                     click.echo("")
-                    await _complete_pair_invite_async(
-                        invite,
-                        data_dir,
-                        trust_store_dir=trust_store_dir or data_dir,
-                        worker_name=display_name,
-                        ephemeral=ephemeral,
-                        local_only=(worker.network_scope == "local"),
-                        iroh_endpoint=worker.iroh_endpoint,
-                        relay_token=relay_token,
-                    )
-                else:
-                    click.echo("")
-                    _print_startup_pair_code(data_dir)
+                    run_pairing_session = not await _complete_invite(invite)
+                    if run_pairing_session and invite.has_local_ws:
+                        session_watch.append((invite.secret, invite.expires_at))
 
                 click.echo("")
                 if _is_ssh_session():
@@ -2648,6 +2689,17 @@ async def _serve_async(
 
             threading.Thread(target=_bg_sleap_nn_log, daemon=True).start()
 
+        if run_pairing_session:
+            lines = _stdin_lines() if _stdin_is_terminal() else None
+            pairing_task = asyncio.create_task(
+                _pairing_session_logged(
+                    data_dir,
+                    complete_invite=_complete_invite,
+                    lines=lines,
+                    watch=session_watch,
+                )
+            )
+
         watchdog_task = asyncio.create_task(
             _lifecycle_watchdog(
                 worker,
@@ -2671,6 +2723,12 @@ async def _serve_async(
     except asyncio.CancelledError:
         pass
     finally:
+        if pairing_task is not None:
+            pairing_task.cancel()
+            try:
+                await pairing_task
+            except (asyncio.CancelledError, Exception):
+                pass
         if watchdog_task is not None:
             watchdog_task.cancel()
             try:
@@ -2706,7 +2764,7 @@ async def _serve_async(
     "--json",
     "as_json",
     is_flag=True,
-    help="Print the full ticket as JSON instead of the one-line sleap1 code.",
+    help="Print the full ticket as JSON; its `code` is the one-line sleap- code.",
 )
 def pair(addrs: tuple, ttl: int, data_dir: str, as_json: bool):
     """Print a one-time code to pair a device (sleap-app) with this worker.
@@ -2733,14 +2791,9 @@ def pair(addrs: tuple, ttl: int, data_dir: str, as_json: bool):
         click.echo(json.dumps(payload, indent=2))
         return
 
-    click.echo(click.style("Pairing code", bold=True))
+    click.echo(click.style(f"Pairing code (valid {_format_ttl(ttl)}):", bold=True))
     _print_pair_code_box(encode_pair_code(ticket))
-    click.echo("")
-    arrow = _glyph("→", "->")
-    click.echo(
-        f"In SLEAP: Connect {arrow} Pair a new worker {arrow} Paste a sleap1 code instead"
-    )
-    click.echo(f"Expires in {ttl} seconds.")
+    click.echo(f"Paste it into {_paste_target()}. It works once.")
     _warn_if_unreachable(data_dir_path, iroh_section, addrs)
 
 
@@ -2766,19 +2819,201 @@ def _print_startup_pair_code(data_dir: Path) -> None:
     except Exception as e:
         click.echo(f"  (Couldn't make a pairing code: {e}. Run '{prefix} pair'.)")
         return
-    mins = PAIR_CODE_TTL_SECS // 60
-    arrow = _glyph("→", "->")
     click.echo(
-        click.style("  Pair a device", bold=True)
-        + f" {_glyph('—', '-')} in SLEAP: Connect {arrow} Pair a new worker "
-        f"{arrow} Paste a sleap1 code instead:"
+        click.style(
+            f"  Pairing code (valid {_format_ttl(PAIR_CODE_TTL_SECS)}):", bold=True
+        )
     )
     _print_pair_code_box(encode_pair_code(ticket), indent="  ")
-    click.echo(
-        f"  Works once, expires in {mins} min. New code: "
-        f"{prefix} pair{_data_dir_arg(data_dir)}"
-    )
+    click.echo(f"  Paste it into {_paste_target()}. It works once.")
+    click.echo(f"  New code: {prefix} pair{_data_dir_arg(data_dir)}")
     _warn_if_unreachable(data_dir, iroh_section, addrs)
+
+
+def _paste_target() -> str:
+    arrow = _glyph("▸", ">")
+    return f"SLEAP {arrow} Connect {arrow} Add Worker"
+
+
+def _format_ttl(secs: float) -> str:
+    secs = int(secs)
+    if secs >= 60 and secs % 60 == 0:
+        return f"{secs // 60} min"
+    return f"{secs} s"
+
+
+PAIR_PROMPT = "or paste a code from SLEAP here: "
+PAIR_PROMPT_AGAIN = "Paste a code from SLEAP here: "
+
+
+def _stdin_is_terminal() -> bool:
+    try:
+        return sys.stdin is not None and sys.stdin.isatty()
+    except (ValueError, OSError):
+        return False
+
+
+def _stdin_lines() -> "asyncio.Queue[Optional[str]]":
+    """Lines typed on stdin, read by a daemon thread (so exit never waits on
+    it); `None` marks the end of input.
+    """
+    loop = asyncio.get_running_loop()
+    queue: "asyncio.Queue[Optional[str]]" = asyncio.Queue()
+
+    def read() -> None:
+        while True:
+            try:
+                line = sys.stdin.readline()
+            except (ValueError, OSError):
+                line = ""
+            try:
+                loop.call_soon_threadsafe(queue.put_nowait, line or None)
+            except RuntimeError:  # The loop has closed.
+                return
+            if not line:
+                return
+
+    threading.Thread(target=read, name="pair-prompt", daemon=True).start()
+    return queue
+
+
+def _print_session_code(code: str, ttl: float, *, prompt: bool, fresh: bool) -> None:
+    click.echo("")
+    head = "New pairing code" if fresh else "Pairing code"
+    click.echo(click.style(f"{head} (valid {_format_ttl(ttl)}):", bold=True))
+    click.echo(click.style(code, bold=True, fg="bright_cyan"))
+    if prompt:
+        click.echo(f"Paste it into {_paste_target()},")
+        click.echo(PAIR_PROMPT, nl=False)
+    else:
+        click.echo(f"Paste it into {_paste_target()}.")
+
+
+async def _pairing_session(
+    data_dir: Path,
+    *,
+    complete_invite: Callable,
+    lines: "Optional[asyncio.Queue[Optional[str]]]" = None,
+    watch: Sequence[Tuple[str, float]] = (),
+    ttl: float = PAIR_CODE_TTL_SECS,
+    poll_secs: float = 1.0,
+) -> bool:
+    """Keep a worker code on offer until a device pairs (plain `serve`).
+
+    Prints the code and, given `lines` (a terminal on stdin), asks for a code
+    from SLEAP too; whichever pairing completes first wins, and the other code
+    is withdrawn. When the code expires, a fresh one (with a new secret)
+    replaces it. `watch` lists `(secret, expires_at)` of SLEAP codes already
+    registered for SLEAP to claim over local WS.
+
+    Args:
+        complete_invite: `async (PairInvite) -> bool`, the handshake for a
+            SLEAP-made code pasted at the prompt.
+
+    Returns:
+        `True` once paired (it never returns otherwise; cancel it to stop).
+    """
+    from sleap_connect.protocol_v1.pair_code import PairCodeError, encode_pair_code
+    from sleap_connect.protocol_v1.pairing import PendingPairings
+
+    pending = PendingPairings(path=pairing_path(data_dir))
+    addrs = _local_only_addrs(data_dir)
+    watched: List[Tuple[str, float]] = list(watch)
+    fresh = False
+
+    def paired_by(secrets: Sequence[Tuple[str, float]]) -> bool:
+        now = time.time()
+        return any(now < exp and not pending.is_pending(s) for s, exp in secrets)
+
+    def withdraw_all(ticket_secret: str) -> None:
+        pending.retire(ticket_secret)
+        for s, _ in watched:
+            pending.retire(s)
+
+    def echo_paired() -> None:
+        click.echo("")
+        click.echo(
+            click.style(_glyph("✓", "*"), fg="green")
+            + click.style(
+                f" Paired {_glyph('—', '-')} switch back to SLEAP.", bold=True
+            )
+        )
+
+    while True:
+        ticket, iroh_section = _mint_ticket(data_dir, addrs, int(ttl))
+        if not fresh:
+            _warn_if_unreachable(data_dir, iroh_section, addrs)
+        _print_session_code(
+            encode_pair_code(ticket), ttl, prompt=lines is not None, fresh=fresh
+        )
+        fresh = True
+        mine = [(ticket.secret, ticket.expires_at)]
+        while True:
+            if paired_by(mine + watched):
+                withdraw_all(ticket.secret)
+                echo_paired()
+                return True
+            left = ticket.expires_at - time.time()
+            if left <= 0:
+                break
+            if lines is None:
+                await asyncio.sleep(min(poll_secs, left))
+                continue
+            try:
+                line = await asyncio.wait_for(lines.get(), min(poll_secs, left))
+            except asyncio.TimeoutError:
+                continue
+            if line is None:  # End of input: keep offering the code, stop asking.
+                lines = None
+                click.echo("")
+                continue
+            if not line.strip():
+                click.echo(PAIR_PROMPT_AGAIN, nl=False)
+                continue
+            try:
+                invite = _read_sleap_code(line)
+            except PairCodeError as e:
+                click.echo(click.style(str(e), fg="yellow"))
+                click.echo(PAIR_PROMPT_AGAIN, nl=False)
+                continue
+            if invite.has_local_ws:
+                pending.register(invite.secret, invite.expires_at)
+                watched.append((invite.secret, invite.expires_at))
+            click.echo("")
+            attempt = asyncio.ensure_future(complete_invite(invite))
+            try:
+                while not attempt.done():
+                    if paired_by(mine):  # SLEAP took the worker's code first.
+                        attempt.cancel()
+                        withdraw_all(ticket.secret)
+                        echo_paired()
+                        return True
+                    await asyncio.wait({attempt}, timeout=poll_secs)
+            finally:
+                if not attempt.done():
+                    attempt.cancel()
+            if not attempt.cancelled() and attempt.exception() is None:
+                if attempt.result():
+                    withdraw_all(ticket.secret)
+                    return True
+            click.echo(PAIR_PROMPT_AGAIN, nl=False)
+        # Expired unused: withdraw it (a late claim fails) and offer a fresh one.
+        pending.remove(ticket.secret)
+
+
+async def _pairing_session_logged(data_dir: Path, **kwargs) -> None:
+    """`_pairing_session`, whose failure never stops the worker."""
+    try:
+        await _pairing_session(data_dir, **kwargs)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        prefix = _cli_prefix()
+        click.echo("")
+        click.echo(
+            f"(Pairing stopped: {e}. Get a code with '{prefix} pair"
+            f"{_data_dir_arg(data_dir)}'.)"
+        )
 
 
 def _local_ports(details: dict) -> tuple:

@@ -70,7 +70,7 @@ def invite_offer_payload(
     iroh_direct_addrs: Sequence[str],
     addrs: Sequence[str],
 ) -> str:
-    """Build the canonical domain-separated payload for `sleap2` `invite.offer`."""
+    """Build the canonical domain-separated payload for `invite.offer` (a SLEAP-made code)."""
     if not is_valid_nonce(worker_nonce):
         raise ValueError("worker_nonce must be a non-empty ASCII string (<= 128 chars)")
     canonical = json.dumps(
@@ -99,7 +99,7 @@ def invite_accept_payload(
     worker_node_id: str,
     client_node_id: str,
 ) -> str:
-    """Build the canonical domain-separated payload for `sleap2` `invite.accept`."""
+    """Build the canonical domain-separated payload for `invite.accept` (a SLEAP-made code)."""
     if not is_valid_nonce(worker_nonce):
         raise ValueError("worker_nonce must be a non-empty ASCII string (<= 128 chars)")
     canonical = json.dumps(
