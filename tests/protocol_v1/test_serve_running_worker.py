@@ -142,7 +142,7 @@ class TestServeWithoutATerminal:
         result = _serve(data_dir, "--reuse", str(tmp_path))
 
         assert result.exit_code == 0, result.output
-        assert "sleap1" in result.stdout
+        assert re.search(r"sleap-[a-z2-7]{20}", result.stdout)
         assert "NOT shared" not in result.stdout
         assert worker.poll() is None
 
@@ -222,7 +222,7 @@ class TestServeAsks:
         assert "[r] Reuse / [f] Stop & run foreground / [s] Stop & exit" in (
             result.output
         )
-        assert "sleap1" in result.stdout
+        assert re.search(r"sleap-[a-z2-7]{20}", result.stdout)
         # The status is shown once, before the question.
         assert result.stdout.count("sleap-connect worker: running") == 1
         assert worker.poll() is None
@@ -312,7 +312,7 @@ class TestServeAsks:
 
         assert result.exit_code == 0, result.output
         assert "Type r, f or s" in result.stderr
-        assert "sleap1" in result.stdout
+        assert re.search(r"sleap-[a-z2-7]{20}", result.stdout)
 
     def test_background_flag_says_background_in_the_question(
         self, tmp_path, fake_worker, tty

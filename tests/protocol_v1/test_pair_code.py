@@ -1,13 +1,14 @@
-"""Tests for the one-line pairing code format (item 6w.1).
+"""Tests for the one pairing-code format (`sleap-`, version 3).
 
-Round trips are checked both with small hand-built tickets here and with
-the cross-language fixtures in `pair_code_vectors.json`, which the
-TypeScript app's own decoder is tested against too — see that file's
-sibling test suite in sleap-app.
+Round trips are checked with small hand-built codes here and with the
+cross-language fixtures in `shared_pair_codes.json`, which sleap-app's TS
+decoder is tested against too (its copy is `tests/fixtures/shared_pair_codes.json`).
 """
 
 import base64
+import hashlib
 import json
+import struct
 from pathlib import Path
 
 import pytest
@@ -15,10 +16,19 @@ import pytest
 from sleap_connect.protocol_v1.iroh_live import build_iroh_section
 from sleap_connect.protocol_v1.pair_code import (
     CODE_PREFIX,
-    INVITE_PREFIX,
+    MADE_BY_SLEAP,
+    MADE_BY_WORKER,
+    MSG_EXPIRED_SLEAP_CODE,
+    MSG_EXPIRED_WORKER_CODE,
+    MSG_INCOMPLETE,
+    MSG_SLEAP_CODE_IN_SLEAP,
+    MSG_WORKER_CODE_ON_WORKER,
     RELAY_TABLE,
     PairCodeError,
     PairInvite,
+    _b32_encode,
+    check_not_expired,
+    decode_any_code,
     decode_pair_code,
     decode_pair_invite,
     encode_pair_code,
@@ -28,8 +38,7 @@ from sleap_connect.protocol_v1.pair_code import (
 )
 from sleap_connect.protocol_v1.pairing import PairingTicket
 
-VECTORS_PATH = Path(__file__).parent / "pair_code_vectors.json"
-INVITE_VECTORS_PATH = Path(__file__).parent / "pair_invite_vectors.json"
+SHARED_PATH = Path(__file__).parent / "shared_pair_codes.json"
 
 
 def _b64u(n: int, start: int = 0) -> str:
@@ -39,6 +48,7 @@ def _b64u(n: int, start: int = 0) -> str:
 
 
 NODE_ID = _b64u(32, 1)
+APP_ID = _b64u(32, 11)
 SECRET = _b64u(16, 100)
 
 
@@ -54,52 +64,42 @@ def _ticket(**overrides) -> PairingTicket:
     return PairingTicket(**defaults)
 
 
-class TestRoundTrips:
+def _invite(**overrides) -> PairInvite:
+    defaults = dict(secret=SECRET, expires_at=1_700_003_600.0, ws_port=9631)
+    defaults.update(overrides)
+    return PairInvite(**defaults)
+
+
+def _hand_rolled(body: bytes) -> str:
+    """A `sleap-` code for `body` with a correct checksum."""
+    body = bytes(body) + hashlib.sha256(bytes(body)).digest()[:2]
+    return CODE_PREFIX + _b32_encode(body)
+
+
+class TestWorkerCodes:
     """`decode_pair_code(encode_pair_code(ticket)) == ticket` for every shape."""
 
-    def test_no_addrs_no_relay(self):
-        ticket = _ticket()
+    @pytest.mark.parametrize(
+        "addrs",
+        [
+            [],
+            ["ws://192.168.1.42:9631"],
+            ["ws://[fe80::1]:9631"],
+            ["ws://192.168.1.42:9631", "ws://[fe80::1]:9631"],
+            ["ws://my-laptop.local:9631"],
+            ["wss://tailnet-host.ts.net:9631/"],
+        ],
+    )
+    def test_addrs_round_trip(self, addrs):
+        ticket = _ticket(addrs=addrs)
 
         assert decode_pair_code(encode_pair_code(ticket)) == ticket
 
-    def test_ipv4_addr(self):
-        ticket = _ticket(addrs=["ws://192.168.1.42:9631"])
-
-        assert decode_pair_code(encode_pair_code(ticket)) == ticket
-
-    def test_ipv6_addr_round_trips_with_brackets(self):
-        ticket = _ticket(addrs=["ws://[fe80::1]:9631"])
-
-        decoded = decode_pair_code(encode_pair_code(ticket))
-
-        assert decoded == ticket
-        assert decoded.addrs == ["ws://[fe80::1]:9631"]
-
-    def test_multiple_addrs(self):
-        ticket = _ticket(addrs=["ws://192.168.1.42:9631", "ws://[fe80::1]:9631"])
-
-        assert decode_pair_code(encode_pair_code(ticket)) == ticket
-
-    def test_url_tag_addr_for_anything_not_ws_ip_port(self):
-        # A hostname (not a literal IP) — must fall back to the URL tag.
-        ticket = _ticket(addrs=["ws://my-laptop.local:9631"])
-
-        decoded = decode_pair_code(encode_pair_code(ticket))
-
-        assert decoded == ticket
-        assert decoded.addrs == ["ws://my-laptop.local:9631"]
-
-    def test_url_tag_addr_for_non_ws_scheme(self):
-        ticket = _ticket(addrs=["wss://tailnet-host.ts.net:9631/"])
-
-        assert decode_pair_code(encode_pair_code(ticket)) == ticket
-
-    def test_known_relay_encodes_as_a_table_index(self):
-        relay_url = RELAY_TABLE[0]
+    @pytest.mark.parametrize("relay_url", [*RELAY_TABLE, "https://relay.example.org/"])
+    def test_relays_round_trip(self, relay_url):
         ticket = _ticket(iroh=build_iroh_section(NODE_ID, relay_url, []))
 
-        code = encode_pair_code(ticket)
-        decoded = decode_pair_code(code)
+        decoded = decode_pair_code(encode_pair_code(ticket))
 
         assert decoded == ticket
         assert decoded.iroh == {
@@ -108,252 +108,283 @@ class TestRoundTrips:
             "direct_addrs": [],
         }
 
-    def test_every_table_relay_round_trips(self):
-        for relay_url in RELAY_TABLE:
-            ticket = _ticket(iroh=build_iroh_section(NODE_ID, relay_url, []))
-
-            assert decode_pair_code(encode_pair_code(ticket)) == ticket
-
-    def test_custom_relay_url_not_in_table(self):
-        ticket = _ticket(
-            iroh=build_iroh_section(NODE_ID, "https://relay.example.org/", [])
-        )
-
-        decoded = decode_pair_code(encode_pair_code(ticket))
-
-        assert decoded == ticket
-        assert decoded.iroh["relay_url"] == "https://relay.example.org/"
-
     def test_direct_addrs_are_dropped_from_the_code(self):
-        # The ticket passed to encode_pair_code still has direct_addrs (as
-        # --json output would show), but the code only ever carries the
-        # relay — decoding never reconstructs them.
-        ticket = _ticket(
-            iroh=build_iroh_section(
-                NODE_ID, RELAY_TABLE[0], ["direct-addr-1", "direct-addr-2"]
+        ticket = _ticket(iroh=build_iroh_section(NODE_ID, RELAY_TABLE[0], ["d1", "d2"]))
+
+        assert decode_pair_code(encode_pair_code(ticket)).iroh["direct_addrs"] == []
+
+    def test_ws_only_code_still_carries_the_node_id(self):
+        # SLEAP checks that the worker it reaches has this id, so a
+        # local-only worker's code must carry it too.
+        code = decode_any_code(encode_pair_code(_ticket(addrs=["ws://127.0.0.1:9631"])))
+
+        assert (code.made_by, code.iroh, code.ws) == (MADE_BY_WORKER, False, True)
+        assert code.node_id == NODE_ID
+
+    def test_flags_follow_the_ticket(self):
+        both = decode_any_code(
+            encode_pair_code(
+                _ticket(
+                    addrs=["ws://127.0.0.1:9631"],
+                    iroh=build_iroh_section(NODE_ID, RELAY_TABLE[4], []),
+                )
             )
         )
+        neither = decode_any_code(encode_pair_code(_ticket()))
 
-        decoded = decode_pair_code(encode_pair_code(ticket))
+        assert (both.iroh, both.ws) == (True, True)
+        assert (neither.iroh, neither.ws) == (False, False)
 
-        assert decoded.iroh["direct_addrs"] == []
+    def test_a_relay_less_iroh_section_sets_no_iroh_flag(self):
+        # Without a relay (and with no direct addrs in a code) iroh can't be
+        # dialed from the code, so the flag would only mislead the reader.
+        ticket = _ticket(iroh=build_iroh_section(NODE_ID, None, ["d1"]))
+
+        assert decode_any_code(encode_pair_code(ticket)).iroh is False
+
+
+class TestSleapCodes:
+    def test_web_code_is_short(self):
+        code = encode_pair_invite(_invite())
+
+        assert code.startswith(CODE_PREFIX)
+        assert len(code) <= 52
+        assert decode_pair_invite(code) == _invite()
+
+    @pytest.mark.parametrize(
+        "invite",
+        [
+            _invite(app_iroh_id=APP_ID, relay_url=RELAY_TABLE[4]),
+            _invite(app_iroh_id=APP_ID, relay_url=None, ws_port=None),
+            _invite(
+                app_iroh_id=APP_ID, relay_url="https://relay.example.org/", ws_port=None
+            ),
+        ],
+    )
+    def test_round_trips(self, invite):
+        assert decode_pair_invite(encode_pair_invite(invite)) == invite
+
+    def test_needs_a_way_to_reach_sleap(self):
+        with pytest.raises(ValueError):
+            encode_pair_invite(_invite(ws_port=None))
+
+    def test_rejects_a_plain_http_custom_relay(self):
+        with pytest.raises(PairCodeError):
+            encode_pair_invite(
+                _invite(app_iroh_id=APP_ID, relay_url="http://evil.example/")
+            )
 
 
 class TestCodeShape:
-    """Tests for the code's textual shape, independent of round-tripping."""
-
-    def test_has_the_expected_prefix(self):
-        code = encode_pair_code(_ticket())
-
-        assert code.startswith(CODE_PREFIX)
-
     def test_is_lowercase_rfc4648_base32_with_no_padding(self):
-        code = encode_pair_code(_ticket(addrs=["ws://192.168.1.42:9631"]))
+        for code in (
+            encode_pair_code(_ticket(addrs=["ws://192.168.1.42:9631"])),
+            encode_pair_invite(_invite(app_iroh_id=APP_ID)),
+        ):
+            body = code[len(CODE_PREFIX) :]
+            assert code.startswith("sleap-")
+            assert set(body) <= set("abcdefghijklmnopqrstuvwxyz234567")
 
-        body = code[len(CODE_PREFIX) :]
-        assert body == body.lower()
-        assert "=" not in code
-        assert set(body) <= set("abcdefghijklmnopqrstuvwxyz234567")
-
-    def test_typical_size_one_ipv4_addr_and_known_relay(self):
-        ticket = _ticket(
-            addrs=["ws://192.168.1.42:9631"],
-            iroh=build_iroh_section(NODE_ID, RELAY_TABLE[0], []),
+    def test_desktop_worker_code_size(self):
+        code = encode_pair_code(
+            _ticket(
+                addrs=["ws://127.0.0.1:9631"],
+                iroh=build_iroh_section(NODE_ID, RELAY_TABLE[4], []),
+            )
         )
 
-        code = encode_pair_code(ticket)
+        assert len(code) <= 112
 
-        # ~109 chars per the protocol spec's sizing note (1 + 32 + 16 + 4
-        # header/footer bytes + 7 for one IPv4 addr + 1 for a known relay +
-        # 2 checksum = 64 bytes -> 103 base32 chars + the 6-char prefix).
-        assert len(code) <= 115
+
+class TestWrongSide:
+    def test_a_worker_code_on_the_worker(self):
+        code = encode_pair_code(_ticket(addrs=["ws://127.0.0.1:9631"]))
+
+        with pytest.raises(PairCodeError) as e:
+            decode_pair_invite(code)
+
+        assert e.value.kind == "wrong_side"
+        assert str(e.value) == MSG_WORKER_CODE_ON_WORKER
+
+    def test_a_sleap_code_in_sleap(self):
+        with pytest.raises(PairCodeError) as e:
+            decode_pair_code(encode_pair_invite(_invite()))
+
+        assert e.value.kind == "wrong_side"
+        assert str(e.value) == MSG_SLEAP_CODE_IN_SLEAP
+
+    def test_is_helpers_tell_the_makers_apart(self):
+        worker = encode_pair_code(_ticket())
+        sleap = encode_pair_invite(_invite())
+
+        assert (is_pair_code(worker), is_pair_invite(worker)) == (True, False)
+        assert (is_pair_code(sleap), is_pair_invite(sleap)) == (False, True)
+
+
+class TestExpiry:
+    def test_worker_code_expiry_message(self):
+        code = decode_any_code(encode_pair_code(_ticket(expires_at=100.0)))
+
+        with pytest.raises(PairCodeError) as e:
+            check_not_expired(code, now=101.0)
+
+        assert (e.value.kind, str(e.value)) == ("expired", MSG_EXPIRED_WORKER_CODE)
+        check_not_expired(code, now=100.0)  # not yet
+
+    def test_sleap_code_expiry_message(self):
+        code = decode_any_code(encode_pair_invite(_invite(expires_at=100.0)))
+
+        with pytest.raises(PairCodeError) as e:
+            check_not_expired(code, now=101.0)
+
+        assert str(e.value) == MSG_EXPIRED_SLEAP_CODE
 
 
 class TestDecodeErrors:
-    """Tests for `decode_pair_code`'s error handling."""
-
-    def test_wrong_prefix_is_rejected(self):
-        code = encode_pair_code(_ticket())
-        bad = "nope1" + code[len(CODE_PREFIX) :]
-
-        with pytest.raises(PairCodeError):
-            decode_pair_code(bad)
-
-    def test_truncated_code_is_rejected(self):
+    def test_truncated_code(self):
         code = encode_pair_code(_ticket(addrs=["ws://192.168.1.42:9631"]))
 
-        with pytest.raises(PairCodeError):
+        with pytest.raises(PairCodeError) as e:
             decode_pair_code(code[:-20])
 
-    def test_a_single_mistyped_character_fails_the_checksum(self):
-        code = encode_pair_code(_ticket(addrs=["ws://192.168.1.42:9631"]))
-        # Change a character in the middle: base32's last character can carry
-        # unused padding bits, so altering it doesn't always change the data.
-        i = len(code) // 2
-        replacement = "a" if code[i] != "a" else "b"
-        mistyped = code[:i] + replacement + code[i + 1 :]
+        assert (e.value.kind, str(e.value)) == ("incomplete", MSG_INCOMPLETE)
 
-        with pytest.raises(PairCodeError):
+    def test_a_single_mistyped_character(self):
+        code = encode_pair_code(_ticket(addrs=["ws://192.168.1.42:9631"]))
+        # The middle: base32's last character can carry unused padding bits.
+        i = len(code) // 2
+        mistyped = code[:i] + ("a" if code[i] != "a" else "b") + code[i + 1 :]
+
+        with pytest.raises(PairCodeError, match="incomplete"):
             decode_pair_code(mistyped)
 
-    def test_unsupported_version_is_rejected(self):
-        # Hand-roll a code with version byte 2 and a correct checksum for
-        # it, so this exercises the version check specifically (not just
-        # "checksum happens to fail").
-        import hashlib
-        import struct
-
-        from sleap_connect.protocol_v1.pair_code import (
-            _CHECKSUM_LEN,
-            _b32_encode,
-            _b64url_decode,
+    def test_unsupported_version(self):
+        secret = base64.urlsafe_b64decode(SECRET + "==")
+        code = _hand_rolled(
+            bytes([9, 0x06]) + secret + struct.pack(">I", 1) + b"\x24\x9f"
         )
 
-        body = bytearray()
-        body.append(2)  # unsupported format version
-        body += _b64url_decode(NODE_ID)
-        body += _b64url_decode(SECRET)
-        body += struct.pack(">I", 1_700_000_000)
-        body.append(0)  # no addrs
-        body.append(0)  # no relay
-        checksum = hashlib.sha256(bytes(body)).digest()[:_CHECKSUM_LEN]
-        body += checksum
-        code = CODE_PREFIX + _b32_encode(bytes(body))
+        with pytest.raises(PairCodeError, match="version") as e:
+            decode_any_code(code)
 
-        with pytest.raises(PairCodeError, match="version"):
-            decode_pair_code(code)
+        assert e.value.kind == "unsupported"
 
-    def test_garbage_input_is_rejected(self):
-        with pytest.raises(PairCodeError):
-            decode_pair_code("not a pairing code at all")
+    @pytest.mark.parametrize(
+        "text", ["", "not a pairing code at all", "sleap-connect serve --remote"]
+    )
+    def test_no_code(self, text):
+        with pytest.raises(PairCodeError) as e:
+            decode_pair_code(text)
 
-    def test_empty_string_is_rejected(self):
-        with pytest.raises(PairCodeError):
-            decode_pair_code("")
+        assert e.value.kind == "not_a_code"
 
 
-class TestCaseInsensitivity:
-    """Decoding tolerates whitespace and mixed/upper case."""
-
-    def test_uppercase_code_decodes_the_same(self):
-        ticket = _ticket(addrs=["ws://192.168.1.42:9631"])
-        code = encode_pair_code(ticket)
-
-        assert decode_pair_code(code.upper()) == ticket
-
-    def test_mixed_case_code_decodes_the_same(self):
+class TestPastedText:
+    def test_case_and_whitespace(self):
         ticket = _ticket(addrs=["ws://192.168.1.42:9631"])
         code = encode_pair_code(ticket)
         mixed = "".join(c.upper() if i % 2 == 0 else c for i, c in enumerate(code))
 
+        assert decode_pair_code(code.upper()) == ticket
         assert decode_pair_code(mixed) == ticket
-
-    def test_surrounding_whitespace_is_stripped(self):
-        ticket = _ticket()
-        code = encode_pair_code(ticket)
-
         assert decode_pair_code(f"  \n{code}\t ") == ticket
 
-    def test_internal_line_wraps_and_surrounding_terminal_text_are_tolerated(self):
+    def test_line_wraps_and_surrounding_terminal_text(self):
         ticket = _ticket(
             addrs=["ws://192.168.1.42:9631"],
             iroh=build_iroh_section(NODE_ID, RELAY_TABLE[0], []),
         )
         code = encode_pair_code(ticket)
-        wrapped = f"{code[:40]}\r\n{code[40:80]}  \n{code[80:]}"
-        assert decode_pair_code(wrapped) == ticket
 
-        dirty = f"Pairing code\n  {code[:50]}\n{code[50:]}\nExpires in 300 seconds.\n"
+        assert (
+            decode_pair_code(f"{code[:40]}\r\n{code[40:80]}  \n{code[80:]}") == ticket
+        )
+        dirty = f"Pairing code\n  {code[:50]}\n{code[50:]}\nExpires in 5 min.\n"
         assert is_pair_code(dirty) is True
         assert decode_pair_code(dirty) == ticket
 
-
-class TestPairInvite:
-    """Tests for `sleap2` app-generated invite codes and shared vectors."""
-
-    def test_round_trip_web_only_and_desktop(self):
-        app_id = _b64u(32, 11)
-        web = PairInvite(secret=SECRET, expires_at=1_700_003_600.0, ws_port=9631)
-        web_code = encode_pair_invite(web)
-        assert web_code.startswith(INVITE_PREFIX)
-        assert len(web_code) <= 52
-        assert is_pair_invite(web_code) is True
-        assert decode_pair_invite(web_code) == web
-
-        desktop = PairInvite(
-            secret=SECRET,
-            expires_at=1_700_003_600.0,
-            app_iroh_id=app_id,
-            relay_url=RELAY_TABLE[2],
-            ws_port=9631,
+    def test_the_command_around_a_sleap_code(self):
+        invite = _invite(app_iroh_id=APP_ID, relay_url=RELAY_TABLE[4])
+        command = (
+            'uvx --from "sleap-connect[nn]>=0.1.0a0" sleap-connect serve --remote '
+            f"--pair {encode_pair_invite(invite)}"
         )
-        desktop_code = encode_pair_invite(desktop)
-        assert desktop_code.startswith(INVITE_PREFIX)
-        assert decode_pair_invite(f"  {desktop_code[:45]}\n{desktop_code[45:]}") == desktop
 
-    def test_shared_invite_vectors(self):
-        vectors = json.loads(INVITE_VECTORS_PATH.read_text())
-        assert len(vectors) >= 4
-        for v in vectors:
-            inv_d = v["invite"]
-            inv = PairInvite(
-                secret=inv_d["secret"],
-                expires_at=float(inv_d["expires_at"]),
-                app_iroh_id=inv_d["app_iroh_id"],
-                relay_url=inv_d["relay_url"],
-                ws_port=inv_d["ws_port"],
-            )
-            assert encode_pair_invite(inv) == v["code"], v["description"]
-            assert decode_pair_invite(v["code"]) == inv, v["description"]
-
-    def test_rejects_bad_prefix_checksum_and_empty_flags(self):
-        with pytest.raises(PairCodeError):
-            decode_pair_invite("sleap1abc")
-        with pytest.raises(ValueError):
-            encode_pair_invite(PairInvite(secret=SECRET, expires_at=1_700_003_600.0))
-        code = encode_pair_invite(
-            PairInvite(secret=SECRET, expires_at=1_700_003_600.0, ws_port=9631)
-        )
-        i = len(code) // 2
-        bad = code[:i] + ("a" if code[i] != "a" else "b") + code[i + 1 :]
-        with pytest.raises(PairCodeError, match="checksum"):
-            decode_pair_invite(bad)
+        assert decode_pair_invite(command) == invite
 
 
 @pytest.fixture(scope="module")
-def vectors():
-    return json.loads(VECTORS_PATH.read_text())
+def shared():
+    return json.loads(SHARED_PATH.read_text())
 
 
-class TestSharedVectors:
-    """Cross-language fixtures also exercised by the app's TS test suite."""
+def _fields(code) -> dict:
+    return {
+        "made_by": code.made_by,
+        "version": code.version,
+        "secret": code.secret,
+        "expires_at": int(code.expires_at),
+        "node_id": code.node_id,
+        "relay_url": code.relay_url,
+        "addrs": list(code.addrs),
+        "ws_port": code.ws_port,
+        "iroh": code.iroh,
+        "ws": code.ws,
+    }
 
-    def _ticket_from_vector(self, v: dict) -> PairingTicket:
-        t = v["ticket"]
-        iroh = (
-            build_iroh_section(t["node_id"], t["relay_url"], [])
-            if t["relay_url"]
-            else None
-        )
-        return PairingTicket(
-            node_id=t["node_id"],
-            addrs=t["addrs"],
-            secret=t["secret"],
-            expires_at=float(t["expires_at"]),
-            iroh=iroh,
-        )
 
-    def test_vectors_file_is_non_empty(self, vectors):
-        assert len(vectors) >= 4
+class TestSharedCodes:
+    """The fixtures sleap-app's TS tests decode too."""
 
-    def test_each_vector_encodes_to_its_code(self, vectors):
-        for v in vectors:
-            ticket = self._ticket_from_vector(v)
+    def test_covers_both_makers_old_codes_and_errors(self, shared):
+        good = shared["good"]
+        assert {(g["made_by"], g["version"]) for g in good} == {
+            (MADE_BY_WORKER, 3),
+            (MADE_BY_SLEAP, 3),
+            (MADE_BY_WORKER, 1),
+            (MADE_BY_SLEAP, 2),
+        }
+        assert any(g["expired"] for g in good)
+        assert {b["error"] for b in shared["bad"]} >= {
+            "incomplete",
+            "not_a_code",
+            "unsupported",
+        }
 
-            assert encode_pair_code(ticket) == v["code"], v["description"]
+    def test_good_codes_decode(self, shared):
+        for g in shared["good"]:
+            code = decode_any_code(g["input"])
+            expected = {k: g[k] for k in _fields(code)}
 
-    def test_each_vector_decodes_from_its_code(self, vectors):
-        for v in vectors:
-            ticket = self._ticket_from_vector(v)
+            assert _fields(code) == expected, g["description"]
+            assert code.is_expired(shared["now"]) == g["expired"], g["description"]
 
-            assert decode_pair_code(v["code"]) == ticket, v["description"]
+    def test_good_codes_encode_back(self, shared):
+        for g in shared["good"]:
+            if not g["encodes_back"]:
+                continue
+            code = decode_any_code(g["input"])
+            again = (
+                encode_pair_code(code.to_ticket())
+                if code.made_by == MADE_BY_WORKER
+                else encode_pair_invite(code.to_invite())
+            )
+
+            assert again == g["code"], g["description"]
+
+    def test_each_side_rejects_the_other_sides_codes(self, shared):
+        for g in shared["good"]:
+            reader = (
+                decode_pair_invite
+                if g["made_by"] == MADE_BY_WORKER
+                else decode_pair_code
+            )
+            with pytest.raises(PairCodeError) as e:
+                reader(g["input"])
+            assert e.value.kind == "wrong_side", g["description"]
+
+    def test_bad_codes_fail_with_their_kind(self, shared):
+        for b in shared["bad"]:
+            with pytest.raises(PairCodeError) as e:
+                decode_any_code(b["input"])
+            assert e.value.kind == b["error"], b["description"]

@@ -8,6 +8,7 @@ either signal-based interruption or timeouts that add flakiness for little
 additional coverage.
 """
 
+import re
 import os
 import json
 
@@ -80,7 +81,7 @@ class TestPairCommand:
 
         assert result.exit_code == 0
         lines = [line for line in result.output.splitlines() if line.strip()]
-        code_lines = [line for line in lines if line.startswith("sleap1")]
+        code_lines = [line for line in lines if re.match(r"sleap-[a-z2-7]{20}", line)]
         assert len(code_lines) == 1, result.output
         decode_pair_code(code_lines[0])  # doesn't raise
 
@@ -95,7 +96,7 @@ class TestPairCommand:
         assert isinstance(payload["node_id"], str) and payload["node_id"]
         assert isinstance(payload["secret"], str) and payload["secret"]
         assert isinstance(payload["expires_at"], (int, float))
-        assert payload["code"].startswith("sleap1")
+        assert payload["code"].startswith("sleap-")
         decoded = decode_pair_code(payload["code"])
         assert decoded.node_id == payload["node_id"]
         assert decoded.secret == payload["secret"]
@@ -113,7 +114,7 @@ class TestPairCommand:
 
         assert result.exit_code == 0, result.output
         payload = json.loads(result.output)
-        assert payload["code"].startswith("sleap1")
+        assert payload["code"].startswith("sleap-")
         assert "Active worker" not in result.output
 
     def test_creates_an_identity_if_none_exists_yet(self, tmp_path):
@@ -130,7 +131,7 @@ class TestPairCommand:
         result = runner.invoke(pair, ["--data-dir", str(tmp_path)])
 
         code = next(
-            line for line in result.output.splitlines() if line.startswith("sleap1")
+            line for line in result.output.splitlines() if re.match(r"sleap-[a-z2-7]{20}", line)
         )
         ticket = decode_pair_code(code)
 
@@ -668,7 +669,7 @@ class TestLocalOnly:
 
         assert result.exit_code == 0, result.output
         code = next(
-            line for line in result.output.splitlines() if line.startswith("sleap1")
+            line for line in result.output.splitlines() if re.match(r"sleap-[a-z2-7]{20}", line)
         )
         assert decode_pair_code(code).addrs == ["ws://127.0.0.1:9700"]
         text = " ".join(result.output.split())
@@ -692,7 +693,7 @@ class TestLocalOnly:
             daemon.release_pidfile(tmp_path)
 
         code = next(
-            line for line in result.output.splitlines() if line.startswith("sleap1")
+            line for line in result.output.splitlines() if re.match(r"sleap-[a-z2-7]{20}", line)
         )
         assert decode_pair_code(code).addrs == ["ws://127.0.0.1:19631"]
 

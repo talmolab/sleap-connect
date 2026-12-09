@@ -7,6 +7,7 @@ endpoint dialing *using only what the printed ticket says* — proving the
 ticket's `iroh` section is actually sufficient to reach the worker.
 """
 
+import re
 import asyncio
 import json
 import os
@@ -243,7 +244,7 @@ class TestServeToPairBridge:
 
         result = CliRunner().invoke(pair, ["--data-dir", str(tmp_path)])
         code = next(
-            line for line in result.output.splitlines() if line.startswith("sleap1")
+            line for line in result.output.splitlines() if re.match(r"sleap-[a-z2-7]{20}", line)
         )
         ticket = decode_pair_code(code)
 

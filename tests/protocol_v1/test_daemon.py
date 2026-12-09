@@ -2,6 +2,7 @@
 running-worker registry.
 """
 
+import re
 import json
 import os
 import signal
@@ -376,7 +377,7 @@ class TestDaemonize:
         started = _run_cli(*_serve_args(tmp_path, port))
         assert started.returncode == 0, started.stdout + started.stderr
         try:
-            codes = re.findall(r"sleap1[a-z2-7]+", started.stdout)
+            codes = re.findall(r"sleap-[a-z2-7]{20,}", started.stdout)
             assert len(codes) == 1, started.stdout
             assert "sleap-connect pair" in started.stdout
             ticket = decode_pair_code(codes[0])
@@ -528,7 +529,7 @@ class TestDaemonize:
             if lan_ip is not None:
                 assert not _accepts_connections(port, lan_ip)
                 assert not _accepts_connections(blob_port, lan_ip)
-            codes = re.findall(r"sleap1[a-z2-7]+", started.stdout)
+            codes = re.findall(r"sleap-[a-z2-7]{20,}", started.stdout)
             assert len(codes) == 1, started.stdout
             assert decode_pair_code(codes[0]).addrs == [f"ws://127.0.0.1:{port}"]
             assert f"ssh -L {port}:127.0.0.1:{port}" in started.stdout
@@ -568,7 +569,7 @@ class TestDaemonize:
             assert port and blob_port
             assert _accepts_connections(port, "::1")
             assert _accepts_connections(blob_port, "::1")
-            codes = re.findall(r"sleap1[a-z2-7]+", started.stdout)
+            codes = re.findall(r"sleap-[a-z2-7]{20,}", started.stdout)
             assert decode_pair_code(codes[0]).addrs == [f"ws://[::1]:{port}"]
             assert f"ssh -L {port}:[::1]:{port}" in started.stdout
             status = _run_cli("status", "--data-dir", str(tmp_path))
@@ -781,7 +782,7 @@ class TestNewUxFeatures:
             )
             assert reused.returncode == 0, reused.stdout + reused.stderr
             assert "running in the background" in reused.stdout
-            assert "sleap1" in reused.stdout
+            assert re.search(r"sleap-[a-z2-7]{20}", reused.stdout)
             # ...but says that folder_b is not shared, and how to share it.
             assert f"{folder_b.resolve()} is NOT shared" in _plain(reused.stdout)
             assert "add-folder" in reused.stdout
@@ -1028,7 +1029,7 @@ class TestManagedWorker:
             ticket_json = json.loads(paired_out.stdout)
             assert ticket_json["node_id"] == expected_node_id
             assert ticket_json["addrs"] == [f"ws://127.0.0.1:{port}"]
-            assert ticket_json["code"].startswith("sleap1")
+            assert ticket_json["code"].startswith("sleap-")
             assert isinstance(ticket_json["expires_at"], (int, float))
             decoded = decode_pair_code(ticket_json["code"])
             assert decoded.secret == ticket_json["secret"]
@@ -1141,8 +1142,8 @@ class TestManagedWorker:
         assert "Managed worker ready:" in output
         assert "Sharing: none" in output
         assert "Managed worker stopped." in output
-        # No large ASCII sleap1 box or CLI backgrounding tip in managed mode!
-        assert "sleap1" not in output
+        # No large ASCII pairing-code box or CLI backgrounding tip in managed mode!
+        assert not re.search(r"sleap-[a-z2-7]{20}", output)
         assert "--background" not in output
         assert daemon.read_running(data_dir) is None
 
