@@ -1812,8 +1812,8 @@ async def _complete_pair_invite_async(
     mins = max(1, int((invite.expires_at - time.time()) // 60))
     click.echo("")
     click.echo(
-        f"Ready for SLEAP on ws://127.0.0.1:{port} (waiting up to {mins} min "
-        "for SLEAP to pair automatically)."
+        f"Ready for SLEAP on ws://127.0.0.1:{port}: click Approve in SLEAP when "
+        f"it asks (within {mins} min)."
     )
     if fallback:
         click.echo("  Or paste this worker's code into SLEAP:")
