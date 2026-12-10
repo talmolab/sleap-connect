@@ -743,3 +743,319 @@ class TestPredictOptionsV3Flags:
         assert cmd[:2] == ["sleap-nn", "track"]
         for flag in self._V3_FLAGS:
             assert flag not in cmd
+
+
+# Every classic-only flag sleap-nn refuses with a MOT tracker (sleap-nn's
+# CLASSIC_ONLY_OPTIONS as CLI flags, plus --candidates_method), and the
+# classic-only --features.
+_CLASSIC_ONLY_FLAGS = (
+    "--candidates_method",
+    "--tracking_window_size",
+    "--min_new_track_points",
+    "--min_match_points",
+    "--scoring_reduction",
+    "--robust_best_instance",
+    "--appearance_weight",
+    "--euclidean_scale",
+    "--track_matching_method",
+    "--use_flow",
+    "--of_img_scale",
+    "--of_window_size",
+    "--of_max_levels",
+    "--use_kalman",
+    "--kf_track_features",
+    "--kf_init_frame_count",
+    "--kf_node_indices",
+    "--kf_reset_gap_size",
+    "--tracking_target_instance_count",
+    "--tracking_pre_cull_to_target",
+    "--tracking_pre_cull_iou_threshold",
+    "--tracking_clean_instance_count",
+    "--tracking_clean_iou_threshold",
+    "--post_connect_single_breaks",
+    "--features",
+)
+
+_MOT_ONLY_FLAGS = (
+    "--tracker",
+    "--track_buffer",
+    "--min_hits",
+    "--track_high_threshold",
+    "--track_low_threshold",
+    "--new_track_threshold",
+    "--min_match_similarity",
+    "--appearance_threshold",
+)
+
+# Every classic option an old client may send next to a MOT tracker.
+_CLASSIC_FIELDS = dict(
+    match="greedy",
+    track_window=7,
+    robust=0.9,
+    connect_single_breaks=True,
+    min_match_points=2,
+    min_new_track_points=1,
+    scoring_reduction="max",
+    tracking_target_instance_count=2,
+    tracking_pre_cull_to_target=True,
+    tracking_pre_cull_iou_threshold=0.5,
+    tracking_clean_instance_count=2,
+    tracking_clean_iou_threshold=0.3,
+    of_img_scale=0.5,
+    of_window_size=11,
+    of_max_levels=2,
+    use_kalman=True,
+    kf_track_features="keypoints",
+    kf_init_frame_count=4,
+    kf_node_indices="0,1",
+    kf_reset_gap_size=3,
+    candidates_method="local_queues",
+    appearance_weight=0.3,
+    euclidean_scale=10.0,
+)
+
+
+def _track_cmd(version="0.4.0a2", **fields):
+    spec = TrackJobSpec(data_path="/d/a.slp", model_paths=["/m/1"], **fields)
+    return CommandBuilder(sleap_nn_version=version).build_track_command(spec)
+
+
+def _tracking_tail(cmd):
+    """The argv from `--tracking` on."""
+    return cmd[cmd.index("--tracking") :]
+
+
+class TestTrackOptionsV3:
+    """MOT trackers, their options, identity linking and the newer classic options."""
+
+    def test_default_command_is_unchanged(self):
+        assert _track_cmd(peak_threshold=0.2) == [
+            "sleap-nn",
+            "predict",
+            "--data_path",
+            "/d/a.slp",
+            "--model_paths",
+            "/m/1",
+            "--peak_threshold",
+            "0.2",
+        ]
+
+    def test_classic_command_is_unchanged(self):
+        assert _tracking_tail(
+            _track_cmd(tracker="simple", similarity="iou", max_tracks=2, robust=0.9)
+        ) == [
+            "--tracking",
+            "--features",
+            "bboxes",
+            "--scoring_method",
+            "iou",
+            "--robust_best_instance",
+            "0.9",
+            "--max_tracks",
+            "2",
+        ]
+
+    def test_mot_tracker_with_every_option(self):
+        cmd = _track_cmd(
+            tracker="botsort",
+            similarity="oks",
+            max_tracks=3,
+            track_buffer=40,
+            min_hits=2,
+            track_high_threshold=0.6,
+            track_low_threshold=0.1,
+            new_track_threshold=0.7,
+            min_match_similarity=0.2,
+            appearance_threshold="auto",
+            oks_stddev=0.05,
+            link_tracklets=True,
+            filter_min_instance_score=0.2,
+        )
+        assert _tracking_tail(cmd) == [
+            "--tracking",
+            "--tracker",
+            "botsort",
+            "--scoring_method",
+            "oks",
+            "--max_tracks",
+            "3",
+            "--track_buffer",
+            "40",
+            "--min_hits",
+            "2",
+            "--track_high_threshold",
+            "0.6",
+            "--track_low_threshold",
+            "0.1",
+            "--new_track_threshold",
+            "0.7",
+            "--min_match_similarity",
+            "0.2",
+            "--appearance_threshold",
+            "auto",
+            "--oks_stddev",
+            "0.05",
+            "--link_tracklets",
+            "--filter_min_instance_score",
+            "0.2",
+        ]
+
+    def test_mot_tracker_alone_uses_its_preset(self):
+        assert _tracking_tail(_track_cmd(tracker="bytetrack")) == [
+            "--tracking",
+            "--tracker",
+            "bytetrack",
+        ]
+
+    @pytest.mark.parametrize("tracker", ["sort", "bytetrack", "deepocsort"])
+    def test_mot_tracker_never_gets_classic_only_flags(self, tracker):
+        cmd = _track_cmd(tracker=tracker, similarity="iou", **_CLASSIC_FIELDS)
+        for flag in _CLASSIC_ONLY_FLAGS:
+            assert flag not in cmd, f"{flag} sent with --tracker {tracker}: {cmd}"
+        assert cmd[cmd.index("--scoring_method") + 1] == "iou"
+
+    @pytest.mark.parametrize(
+        "similarity,scoring",
+        [("centroids", "euclidean_dist"), ("euclidean_dist", "euclidean_dist")],
+    )
+    def test_mot_distance_similarity(self, similarity, scoring):
+        cmd = _track_cmd(tracker="sort", similarity=similarity)
+        assert cmd[cmd.index("--scoring_method") + 1] == scoring
+        assert "--features" not in cmd
+
+    def test_mot_appearance_threshold_only_for_appearance_trackers(self):
+        assert "--appearance_threshold" not in _track_cmd(
+            tracker="bytetrack", appearance_threshold=0.4
+        )
+        cmd = _track_cmd(tracker="deepsort", appearance_threshold=0.4)
+        assert cmd[cmd.index("--appearance_threshold") + 1] == "0.4"
+
+    @pytest.mark.parametrize("similarity", [None, "iou", "euclidean_dist"])
+    def test_mot_oks_stddev_only_with_explicit_oks(self, similarity):
+        assert "--oks_stddev" not in _track_cmd(
+            tracker="sort", similarity=similarity, oks_stddev=0.05
+        )
+
+    def test_classic_new_options(self):
+        cmd = _track_cmd(
+            tracker="simple",
+            candidates_method="local_queues",
+            oks_stddev=0.05,
+            appearance_weight=0.25,
+            euclidean_scale=12.0,
+            link_tracklets=True,
+        )
+        assert _tracking_tail(cmd) == [
+            "--tracking",
+            "--candidates_method",
+            "local_queues",
+            "--oks_stddev",
+            "0.05",
+            "--appearance_weight",
+            "0.25",
+            "--euclidean_scale",
+            "12.0",
+            "--link_tracklets",
+        ]
+
+    def test_classic_never_gets_mot_only_flags(self):
+        cmd = _track_cmd(
+            tracker="flow",
+            track_buffer=40,
+            min_hits=2,
+            track_high_threshold=0.6,
+            track_low_threshold=0.1,
+            new_track_threshold=0.7,
+            min_match_similarity=0.2,
+            appearance_threshold=0.5,
+        )
+        for flag in _MOT_ONLY_FLAGS:
+            assert flag not in cmd
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            dict(tracker="flow", appearance_weight=0.3),
+            dict(tracker="kalman", appearance_weight=0.3),
+            dict(use_kalman=True, appearance_weight=0.3),
+            dict(tracker="simple", appearance_weight=0.0, euclidean_scale=5.0),
+        ],
+    )
+    def test_classic_appearance_blend_only_without_motion_model(self, fields):
+        cmd = _track_cmd(**fields)
+        assert "--appearance_weight" not in cmd
+        assert "--euclidean_scale" not in cmd
+
+    def test_classic_oks_stddev_only_when_scoring_by_oks(self):
+        cmd = _track_cmd(tracker="simple", similarity="oks", oks_stddev=0.05)
+        assert cmd[cmd.index("--oks_stddev") + 1] == "0.05"
+        assert "--oks_stddev" not in _track_cmd(
+            tracker="simple", similarity="iou", oks_stddev=0.05
+        )
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            dict(link_tracklets=True),
+            dict(candidates_method="fixed_window"),
+            dict(appearance_weight=0.2),
+        ],
+    )
+    def test_new_classic_options_turn_tracking_on(self, fields):
+        assert "--tracking" in _track_cmd(**fields)
+
+    def test_classic_modifiers_alone_do_not_turn_tracking_on(self):
+        cmd = _track_cmd(oks_stddev=0.05, euclidean_scale=3.0, track_buffer=10)
+        assert "--tracking" not in cmd
+        assert "--oks_stddev" not in cmd
+
+    @pytest.mark.parametrize(
+        "version,fields,message",
+        [
+            (
+                "0.3.4",
+                dict(tracker="bytetrack"),
+                "The bytetrack tracker needs sleap-nn >= 0.3.5",
+            ),
+            ("0.3.1", dict(tracker="sort"), "The sort tracker needs sleap-nn >= 0.3.5"),
+            (
+                "0.3.4",
+                dict(tracker="simple", link_tracklets=True),
+                "Identity linking needs sleap-nn >= 0.3.5",
+            ),
+            (
+                "0.3.3",
+                dict(tracker="simple", appearance_weight=0.2),
+                "Appearance weight needs sleap-nn >= 0.3.4",
+            ),
+        ],
+    )
+    def test_too_old_sleap_nn_fails_up_front(self, version, fields, message):
+        with pytest.raises(ValueError, match=message):
+            _track_cmd(version=version, **fields)
+
+    def test_minimum_versions_are_accepted(self):
+        assert "--tracker" in _track_cmd(version="0.3.5", tracker="ocsort")
+        assert "--appearance_weight" in _track_cmd(
+            version="0.3.4", tracker="simple", appearance_weight=0.2
+        )
+
+    def test_unknown_version_is_not_refused(self, monkeypatch):
+        from sleap_connect.jobs import builder
+
+        monkeypatch.setattr(builder, "detect_sleap_nn_version", lambda: None)
+        monkeypatch.setattr(builder, "sleap_nn_supports_predict", lambda v: True)
+        spec = TrackJobSpec(data_path="/d/a.slp", tracker="sort", link_tracklets=True)
+        cmd = CommandBuilder().build_track_command(spec)
+        assert "--tracker" in cmd and "--link_tracklets" in cmd
+
+    def test_legacy_track_gets_no_new_classic_options(self):
+        cmd = _track_cmd(
+            version="0.3.1",
+            tracker="simple",
+            candidates_method="local_queues",
+            oks_stddev=0.05,
+        )
+        assert cmd[1] == "track"
+        assert "--candidates_method" not in cmd
+        assert "--oks_stddev" not in cmd
