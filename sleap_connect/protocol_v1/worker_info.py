@@ -223,13 +223,11 @@ FEATURES = [
     "predict_options_v3",
 ]
 
-# The job fields added with sleap-nn's MOT trackers: `tracker` naming a MOT
-# tracker, its options (`track_buffer`, `min_hits`, `track_high_threshold`,
-# `track_low_threshold`, `new_track_threshold`, `min_match_similarity`,
-# `appearance_threshold`), `similarity` as its scoring method,
-# `link_tracklets`, and the classic `candidates_method`, `oks_stddev`,
-# `appearance_weight`, `euclidean_scale`. Advertised only when this worker's
-# sleap-nn takes them (>= 0.3.5, or a version it can't read).
+# This worker applies a `TrackJobSpec`'s MOT tracker names and options,
+# `link_tracklets` and the classic tracker's `candidates_method`,
+# `oks_stddev`, `appearance_weight` and `euclidean_scale` (see
+# `sleap_connect.jobs.spec`). Advertised only when its sleap-nn takes them
+# all (>= 0.3.5, or a version it can't read).
 TRACK_OPTIONS_V3 = "track_options_v3"
 
 

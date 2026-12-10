@@ -9,9 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Remote jobs run sleap-nn's MOT trackers and identity linking.** A track job's `tracker` also takes `sort`, `deepsort`, `strongsort`, `bytetrack`, `botsort`, `ocsort` and `deepocsort` (sleap-nn >= 0.3.5), with `similarity` as the tracker's scoring method (`oks`, `iou` or `euclidean_dist`; unset means the tracker's preset). New optional fields, named like sleap-nn's flags: `track_buffer`, `min_hits`, `track_high_threshold`, `track_low_threshold`, `new_track_threshold`, `min_match_similarity`, `appearance_threshold` (a number or `"auto"`), `link_tracklets`, and for the classic tracker `candidates_method`, `oks_stddev`, `appearance_weight` and `euclidean_scale`.
-  - A MOT run is never sent the classic tracker's options (sleap-nn refuses them), and the classic tracker is never sent the MOT ones, whatever else the job holds.
-  - Workers advertise `track_options_v3` in `worker.info.features` when their sleap-nn takes these options. With an older sleap-nn, a job that asks for them fails before it starts, saying which sleap-nn it needs.
+- **Remote jobs run sleap-nn's MOT trackers and identity linking.** A track job's `tracker` also takes `sort`, `deepsort`, `strongsort`, `bytetrack`, `botsort`, `ocsort` and `deepocsort` (sleap-nn >= 0.3.5), with `similarity` as the tracker's scoring method (`oks`, `iou` or `euclidean_dist`; unset means the tracker's preset). New optional fields, named like sleap-nn's flags:
+  - for the MOT trackers: `track_buffer`, `min_hits`, `track_high_threshold`, `track_low_threshold`, `new_track_threshold`, `min_match_similarity`, and `appearance_threshold` (a number or `"auto"`; appearance trackers only);
+  - for either tracker: `link_tracklets`, and `oks_stddev` when scoring by OKS;
+  - for the classic tracker: `candidates_method`, `appearance_weight` (simple tracker only) and `euclidean_scale`.
+  - `jobs.submit` refuses a new option the chosen tracker can't take, as sleap-nn would (for example `track_buffer` with the classic tracker, or `oks_stddev` with a MOT tracker not scoring by OKS). The classic tracker's original options sent next to a MOT tracker are left out of its command, since sleap-nn refuses them.
+  - Workers advertise `track_options_v3` in `worker.info.features` when their sleap-nn takes these options. With an older sleap-nn, `jobs.submit` refuses a job that asks for them, naming the sleap-nn each needs; for a train job, that includes its `post_inference` entries. On sleap-nn older than 0.3.2 (the legacy `track` command), that includes `candidates_method` and `oks_stddev` too.
 
 ### Changed
 
