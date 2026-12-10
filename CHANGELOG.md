@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Remote jobs run sleap-nn's MOT trackers and identity linking.** A track job's `tracker` also takes `sort`, `deepsort`, `strongsort`, `bytetrack`, `botsort`, `ocsort` and `deepocsort` (sleap-nn >= 0.3.5), with `similarity` as the tracker's scoring method (`oks`, `iou` or `euclidean_dist`; unset means the tracker's preset). New optional fields, named like sleap-nn's flags: `track_buffer`, `min_hits`, `track_high_threshold`, `track_low_threshold`, `new_track_threshold`, `min_match_similarity`, `appearance_threshold` (a number or `"auto"`), `link_tracklets`, and for the classic tracker `candidates_method`, `oks_stddev`, `appearance_weight` and `euclidean_scale`.
+  - A MOT run is never sent the classic tracker's options (sleap-nn refuses them), and the classic tracker is never sent the MOT ones, whatever else the job holds.
+  - Workers advertise `track_options_v3` in `worker.info.features` when their sleap-nn takes these options. With an older sleap-nn, a job that asks for them fails before it starts, saying which sleap-nn it needs.
+
+### Changed
+
+- A track job naming an unknown `tracker` is refused instead of running the classic tracker.
+
 ## [0.1.0a2] - 2026-12-08
 
 Settings move to the shared `~/.sleap` folder. Upgrading from 0.1.0a1 moves them for you the first time you run `sleap-connect`.
