@@ -792,3 +792,121 @@ class TestPostInference:
         )
         assert not hasattr(spec, "post_inference")
         assert "run" not in spec.to_dict()
+
+
+class TestTrackJobSpecTrackOptionsV3:
+    """MOT trackers, their options, identity linking and the newer classic options."""
+
+    _BASE = {"type": "track", "data_path": "/d.slp", "model_paths": ["/m"]}
+
+    def _parse(self, **fields):
+        return parse_job_spec(json.dumps({**self._BASE, **fields}))
+
+    @pytest.mark.parametrize(
+        "tracker",
+        [
+            "simple",
+            "flow",
+            "kalman",
+            "sort",
+            "deepsort",
+            "strongsort",
+            "bytetrack",
+            "botsort",
+            "ocsort",
+            "deepocsort",
+        ],
+    )
+    def test_accepts_every_tracker_name(self, tracker):
+        assert self._parse(tracker=tracker).tracker == tracker
+
+    @pytest.mark.parametrize("tracker", ["classic", "ByteTrack", "none", "simplemax"])
+    def test_rejects_unknown_tracker(self, tracker):
+        with pytest.raises(ValueError, match="tracker must be one of"):
+            self._parse(tracker=tracker)
+
+    def test_round_trips_every_new_field(self):
+        fields = {
+            "tracker": "botsort",
+            "similarity": "oks",
+            "track_buffer": 0,
+            "min_hits": 1,
+            "track_high_threshold": 0.6,
+            "track_low_threshold": 0.1,
+            "new_track_threshold": 0.7,
+            "min_match_similarity": 0.2,
+            "appearance_threshold": "auto",
+            "link_tracklets": True,
+            "candidates_method": "local_queues",
+            "oks_stddev": 0.05,
+            "appearance_weight": 0.3,
+            "euclidean_scale": 12.5,
+        }
+        spec = self._parse(**fields)
+        assert {k: spec.to_dict()[k] for k in fields} == fields
+        assert parse_job_spec(spec.to_json()).to_dict() == spec.to_dict()
+
+    def test_new_fields_absent_by_default_and_not_serialized(self):
+        data = self._parse(tracker="simple").to_dict()
+        for name in (
+            "track_buffer",
+            "min_hits",
+            "track_high_threshold",
+            "track_low_threshold",
+            "new_track_threshold",
+            "min_match_similarity",
+            "appearance_threshold",
+            "link_tracklets",
+            "candidates_method",
+            "oks_stddev",
+            "appearance_weight",
+            "euclidean_scale",
+        ):
+            assert name not in data
+
+    @pytest.mark.parametrize("value", [-0.5, 1, "auto"])
+    def test_appearance_threshold_accepts_cosine_or_auto(self, value):
+        assert self._parse(appearance_threshold=value).appearance_threshold == value
+
+    @pytest.mark.parametrize("value", [1.5, -1.01, "AUTO", "0.5", True])
+    def test_appearance_threshold_rejects_other_values(self, value):
+        with pytest.raises(ValueError, match="appearance_threshold"):
+            self._parse(appearance_threshold=value)
+
+    @pytest.mark.parametrize(
+        "field,value",
+        [
+            ("track_buffer", -1),
+            ("track_buffer", 2.5),
+            ("min_hits", 0),
+            ("track_high_threshold", 1.1),
+            ("track_low_threshold", -0.1),
+            ("new_track_threshold", "0.5"),
+            ("min_match_similarity", 2),
+            ("link_tracklets", "yes"),
+            ("candidates_method", "sliding"),
+            ("oks_stddev", 0),
+            ("appearance_weight", 1.5),
+            ("euclidean_scale", 0),
+        ],
+    )
+    def test_rejects_out_of_range_or_wrong_type(self, field, value):
+        with pytest.raises(ValueError, match=field):
+            self._parse(**{field: value})
+
+    @pytest.mark.parametrize(
+        "similarity", ["oks", "iou", "euclidean_dist", "centroids"]
+    )
+    def test_mot_similarity_accepts_scoring_methods(self, similarity):
+        assert (
+            self._parse(tracker="sort", similarity=similarity).similarity == similarity
+        )
+
+    def test_mot_similarity_rejects_classic_only_scores(self):
+        with pytest.raises(ValueError, match="similarity for the bytetrack tracker"):
+            self._parse(tracker="bytetrack", similarity="cosine_sim")
+
+    def test_classic_similarity_is_unchanged(self):
+        assert self._parse(tracker="simple", similarity="cosine_sim").similarity == (
+            "cosine_sim"
+        )

@@ -64,6 +64,34 @@ def _check_bool(name: str, val: Any) -> None:
         raise ValueError(f"{name} must be a boolean, got {type(val).__name__}")
 
 
+# The classic (candidate-window) tracker's modes: `tracker` values that run
+# sleap-nn's classic tracker (no `--tracker` flag).
+CLASSIC_TRACKERS = ("simple", "flow", "kalman")
+# sleap-nn's MOT trackers (`--tracker <name>`, sleap-nn >= 0.3.5).
+MOT_TRACKERS = (
+    "sort",
+    "deepsort",
+    "strongsort",
+    "bytetrack",
+    "botsort",
+    "ocsort",
+    "deepocsort",
+)
+# The MOT trackers that also associate by appearance: the only ones that
+# read `appearance_threshold`.
+APPEARANCE_MOT_TRACKERS = ("deepsort", "strongsort", "botsort", "deepocsort")
+# A MOT tracker's geometric similarity (`--scoring_method`). "centroids" (the
+# classic tracker's name for scoring by centroid distance) means
+# "euclidean_dist" here too.
+MOT_SIMILARITIES = ("oks", "iou", "euclidean_dist", "centroids")
+CANDIDATES_METHODS = ("fixed_window", "local_queues")
+
+
+def is_mot_tracker(tracker: Optional[str]) -> bool:
+    """Whether `tracker` names one of sleap-nn's MOT trackers."""
+    return tracker in MOT_TRACKERS
+
+
 @dataclass
 class TrainJobSpec:
     """Specification for a training job.
@@ -278,8 +306,13 @@ class TrackJobSpec:
     video_index: Optional[int] = None
     path_mappings: Dict[str, str] = field(default_factory=dict)
     # Tracking parameters
-    tracker: Optional[str] = None  # "simple", "flow", or "kalman"
-    similarity: Optional[str] = None  # "oks", "iou", "centroids", "euclidean_dist"
+    # The classic tracker ("simple", "flow", "kalman") or a MOT tracker
+    # (`MOT_TRACKERS`, sleap-nn >= 0.3.5).
+    tracker: Optional[str] = None
+    # Classic: "oks", "iou", "centroids", "euclidean_dist", ... A MOT tracker:
+    # its geometric similarity ("oks", "iou", "euclidean_dist"); unset = the
+    # tracker's preset.
+    similarity: Optional[str] = None
     match: Optional[str] = None  # "hungarian" or "greedy"
     track_window: Optional[int] = None
     robust: Optional[float] = None
@@ -301,6 +334,25 @@ class TrackJobSpec:
     kf_init_frame_count: Optional[int] = None
     kf_node_indices: Optional[str] = None
     kf_reset_gap_size: Optional[int] = None
+    # MOT tracker options (named like sleap-nn's flags; unset = the tracker's
+    # preset). Ignored by the classic tracker.
+    track_buffer: Optional[int] = None
+    min_hits: Optional[int] = None
+    track_high_threshold: Optional[float] = None
+    track_low_threshold: Optional[float] = None
+    new_track_threshold: Optional[float] = None
+    min_match_similarity: Optional[float] = None
+    # A cosine in [-1, 1] or "auto"; only the appearance MOT trackers read it.
+    appearance_threshold: Optional[Union[float, str]] = None
+    # Identity linking after tracking (either tracker family).
+    link_tracklets: bool = False
+    # Classic tracker only: "fixed_window" or "local_queues".
+    candidates_method: Optional[str] = None
+    # OKS keypoint spread (either family; read only when scoring by OKS).
+    oks_stddev: Optional[float] = None
+    # Classic tracker only: blend of appearance into the association score.
+    appearance_weight: Optional[float] = None
+    euclidean_scale: Optional[float] = None
     # Post-processing filters
     filter_overlapping: bool = False
     filter_overlapping_method: Optional[str] = None
@@ -397,7 +449,24 @@ class TrackJobSpec:
         _check_opt_str("frame_filter", self.frame_filter)
         _check_opt_int("video_index", self.video_index, min_val=0)
         _check_opt_str("tracker", self.tracker)
+        if self.tracker is not None and self.tracker not in (
+            *CLASSIC_TRACKERS,
+            *MOT_TRACKERS,
+        ):
+            # An unknown name would otherwise run the classic tracker, silently.
+            raise ValueError(
+                f"tracker must be one of {list(CLASSIC_TRACKERS)} (the classic "
+                f"tracker) or {list(MOT_TRACKERS)} (MOT trackers); "
+                f"got {self.tracker!r}"
+            )
         _check_opt_str("similarity", self.similarity)
+        if is_mot_tracker(self.tracker) and self.similarity is not None:
+            if self.similarity not in MOT_SIMILARITIES:
+                raise ValueError(
+                    f"similarity for the {self.tracker} tracker must be one of "
+                    f"{list(MOT_SIMILARITIES[:3])} or unset (the tracker's "
+                    f"preset); got {self.similarity!r}"
+                )
         _check_opt_str("match", self.match)
         _check_opt_int("track_window", self.track_window, min_val=1)
         _check_opt_float("robust", self.robust, min_val=0.0, max_val=1.0)
@@ -439,6 +508,45 @@ class TrackJobSpec:
         _check_opt_int("kf_init_frame_count", self.kf_init_frame_count, min_val=1)
         _check_opt_str("kf_node_indices", self.kf_node_indices)
         _check_opt_int("kf_reset_gap_size", self.kf_reset_gap_size, min_val=0)
+        _check_opt_int("track_buffer", self.track_buffer, min_val=0)
+        _check_opt_int("min_hits", self.min_hits, min_val=1)
+        for name in (
+            "track_high_threshold",
+            "track_low_threshold",
+            "new_track_threshold",
+            "min_match_similarity",
+        ):
+            _check_opt_float(name, getattr(self, name), min_val=0.0, max_val=1.0)
+        if isinstance(self.appearance_threshold, str):
+            if self.appearance_threshold != "auto":
+                raise ValueError(
+                    "appearance_threshold must be 'auto' or a number in [-1, 1]; "
+                    f"got {self.appearance_threshold!r}"
+                )
+        else:
+            _check_opt_float(
+                "appearance_threshold",
+                self.appearance_threshold,
+                min_val=-1.0,
+                max_val=1.0,
+            )
+        _check_bool("link_tracklets", self.link_tracklets)
+        _check_opt_str("candidates_method", self.candidates_method)
+        if (
+            self.candidates_method is not None
+            and self.candidates_method not in CANDIDATES_METHODS
+        ):
+            raise ValueError(
+                f"candidates_method must be one of {list(CANDIDATES_METHODS)} or "
+                f"unset; got {self.candidates_method!r}"
+            )
+        _check_opt_float("oks_stddev", self.oks_stddev, min_val=0.0, exclusive_min=True)
+        _check_opt_float(
+            "appearance_weight", self.appearance_weight, min_val=0.0, max_val=1.0
+        )
+        _check_opt_float(
+            "euclidean_scale", self.euclidean_scale, min_val=0.0, exclusive_min=True
+        )
         _check_bool("filter_overlapping", self.filter_overlapping)
         _check_opt_str("filter_overlapping_method", self.filter_overlapping_method)
         _check_opt_float(
