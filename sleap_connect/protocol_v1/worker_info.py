@@ -19,7 +19,11 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 from urllib.parse import urlsplit
 
 from sleap_connect.jobs.queue import JobQueue
-from sleap_connect.jobs.sleap_nn import probe_sleap_nn_metadata, sleap_nn_command
+from sleap_connect.jobs.sleap_nn import (
+    probe_sleap_nn_metadata,
+    sleap_nn_command,
+    sleap_nn_supports_mot_trackers,
+)
 from sleap_connect.protocol_v1.errors import (
     AUTH_FORBIDDEN,
     JOB_SPEC_INVALID,
@@ -219,6 +223,24 @@ FEATURES = [
     "predict_options_v3",
 ]
 
+# The job fields added with sleap-nn's MOT trackers: `tracker` naming a MOT
+# tracker, its options (`track_buffer`, `min_hits`, `track_high_threshold`,
+# `track_low_threshold`, `new_track_threshold`, `min_match_similarity`,
+# `appearance_threshold`), `similarity` as its scoring method,
+# `link_tracklets`, and the classic `candidates_method`, `oks_stddev`,
+# `appearance_weight`, `euclidean_scale`. Advertised only when this worker's
+# sleap-nn takes them (>= 0.3.5, or a version it can't read).
+TRACK_OPTIONS_V3 = "track_options_v3"
+
+
+def worker_features(sleap_nn_version: Optional[str]) -> List[str]:
+    """The `worker.info` features, given the worker's sleap-nn version."""
+    features = list(FEATURES)
+    version = None if sleap_nn_version == "unknown" else sleap_nn_version
+    if sleap_nn_supports_mot_trackers(version):
+        features.append(TRACK_OPTIONS_V3)
+    return features
+
 
 class WorkerInfoMethods:
     """Registers `worker.info` and `worker.shutdown` on a server."""
@@ -277,7 +299,7 @@ class WorkerInfoMethods:
         return {
             **self._hardware,
             "busy": self._queue.running > 0,
-            "features": list(FEATURES),
+            "features": worker_features(self._hardware.get("sleap_nn_version")),
             "worker_name": self._worker_name,
             "ephemeral": self._ephemeral,
             "lifecycle": lifecycle_dict,
