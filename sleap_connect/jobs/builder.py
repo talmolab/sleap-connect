@@ -5,10 +5,25 @@ handling config path splitting, Hydra overrides, and optional flags.
 """
 
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, NamedTuple, Optional
 
-from sleap_connect.jobs.sleap_nn import sleap_nn_command, sleap_nn_supports_predict
-from sleap_connect.jobs.spec import TrainJobSpec, TrackJobSpec
+from sleap_connect.jobs.sleap_nn import (
+    MIN_APPEARANCE_WEIGHT_VERSION,
+    MIN_MOT_TRACKER_VERSION,
+    MIN_PREDICT_VERSION,
+    detect_sleap_nn_version,
+    is_older_than,
+    sleap_nn_command,
+    sleap_nn_supports_predict,
+)
+from sleap_connect.jobs.spec import (
+    CLASSIC_TRACKERS,
+    MOT_VALUE_OPTIONS,
+    TrainJobSpec,
+    TrackJobSpec,
+    is_mot_tracker,
+    mot_scoring_method,
+)
 
 # Default ZMQ ports for progress reporting
 DEFAULT_ZMQ_PORTS = {
@@ -26,6 +41,88 @@ _FRAME_FILTER_FLAGS = {
     "user": "--only_labeled_frames",
     "predicted": "--only_predicted_frames",
 }
+
+
+class UnsupportedJobError(ValueError):
+    """The worker's sleap-nn can't run a job as asked (it is too old)."""
+
+
+class _Need(NamedTuple):
+    """A job option that needs a newer sleap-nn than some workers have."""
+
+    what: str
+    minimum: str
+    instead: str  # What to change in the job instead of updating sleap-nn.
+
+
+def _sleap_nn_needs(spec: TrackJobSpec) -> List[_Need]:
+    """The options in `spec` that need more than sleap-nn's oldest `track`."""
+    needs = []
+    if is_mot_tracker(spec.tracker):
+        needs.append(
+            _Need(
+                f"The {spec.tracker} tracker",
+                MIN_MOT_TRACKER_VERSION,
+                f"choose the classic tracker ({' / '.join(CLASSIC_TRACKERS)})",
+            )
+        )
+    else:
+        # The spec already refused MOT-only fields and a blend with a motion
+        # model, so these are classic options that would be sent.
+        if spec.appearance_weight:
+            needs.append(
+                _Need(
+                    "Appearance weight",
+                    MIN_APPEARANCE_WEIGHT_VERSION,
+                    "set appearance_weight to 0",
+                )
+            )
+        for name in ("candidates_method", "oks_stddev"):
+            if getattr(spec, name) is not None:
+                needs.append(
+                    _Need(
+                        f"{name} (sleap-nn predict)",
+                        MIN_PREDICT_VERSION,
+                        f"leave {name} unset",
+                    )
+                )
+    if spec.link_tracklets:
+        needs.append(
+            _Need(
+                "Identity linking (link_tracklets)",
+                MIN_MOT_TRACKER_VERSION,
+                "turn off link_tracklets",
+            )
+        )
+    return needs
+
+
+def _mot_tracking_args(spec: TrackJobSpec) -> List[str]:
+    """`--tracking --tracker <name>` and the options a MOT tracker takes.
+
+    sleap-nn refuses every classic-only flag given with a MOT tracker, even at
+    its default value, so none is emitted here, whatever else the spec holds
+    (`match`, `track_window`, `robust`, flow / Kalman, cull / clean, ...).
+    The spec refuses the combinations a client would set on purpose
+    (`TrackJobSpec._check_tracker_options`).
+    """
+    args = ["--tracking", "--tracker", spec.tracker]
+    scoring = mot_scoring_method(spec.similarity)
+    if scoring:
+        args.extend(["--scoring_method", scoring])
+    if spec.max_tracks is not None:
+        args.extend(["--max_tracks", str(spec.max_tracks)])
+    for name in MOT_VALUE_OPTIONS:
+        value = getattr(spec, name)
+        if value is not None:
+            args.extend([f"--{name}", str(value)])
+    if spec.appearance_threshold is not None:
+        args.extend(["--appearance_threshold", str(spec.appearance_threshold)])
+    if spec.oks_stddev is not None:
+        args.extend(["--oks_stddev", str(spec.oks_stddev)])
+    if spec.link_tracklets:
+        args.append("--link_tracklets")
+    return args
 
 
 class CommandBuilder:
@@ -171,6 +268,7 @@ class CommandBuilder:
             >>> cmd = builder.build_track_command(spec)
             >>> # ['sleap-nn', 'predict', '--data_path', '/vast/data.slp', ...]
         """
+        self.check_supported(spec)
         use_predict = sleap_nn_supports_predict(self._sleap_nn_version)
         subcommand = "predict" if use_predict else "track"
         cmd = [sleap_nn_command(), subcommand]
@@ -297,7 +395,56 @@ class CommandBuilder:
             cmd.extend(["--frames", spec.frames])
 
         # Tracking parameters
+        if is_mot_tracker(spec.tracker):
+            cmd.extend(_mot_tracking_args(spec))
+        else:
+            cmd.extend(self._classic_tracking_args(spec))
+
+        self._add_filter_args(cmd, spec, use_predict)
+        return cmd
+
+    def _sleap_nn_version_for_gating(self) -> Optional[str]:
+        if self._sleap_nn_version is not None:
+            return self._sleap_nn_version
+        return detect_sleap_nn_version()
+
+    def check_supported(self, spec) -> None:
+        """Refuse a job its worker's sleap-nn can't run as asked.
+
+        Checked when the job is submitted and again when its command is
+        built, so it fails with this message instead of a sleap-nn usage
+        error. An unknown version is not refused. Reads the sleap-nn version
+        (a subprocess, once) only when the job uses such an option.
+
+        Raises:
+            UnsupportedJobError: Naming each option, the sleap-nn it needs,
+                and what to change instead.
+        """
+        if not isinstance(spec, TrackJobSpec):
+            return
+        needs = _sleap_nn_needs(spec)
+        if not needs:
+            return
+        version = self._sleap_nn_version_for_gating()
+        blocked = [n for n in needs if is_older_than(version, n.minimum)]
+        if blocked:
+            raise UnsupportedJobError(
+                f"This worker has sleap-nn {version}. "
+                + " ".join(
+                    f"{n.what} needs sleap-nn >= {n.minimum} (or {n.instead})."
+                    for n in blocked
+                )
+                + " Update sleap-nn on the worker to use "
+                + ("it." if len(blocked) == 1 else "them.")
+            )
+
+    def _classic_tracking_args(self, spec: TrackJobSpec) -> List[str]:
+        """The classic tracker's flags (no `--tracker`)."""
+        cmd: List[str] = []
         use_kalman = spec.use_kalman or spec.tracker == "kalman"
+        # 0 is sleap-nn's default, "no blend". The spec refuses a blend with
+        # flow / Kalman.
+        blend_appearance = bool(spec.appearance_weight)
         tracking_enabled = bool(
             spec.tracker
             or spec.similarity
@@ -310,6 +457,9 @@ class CommandBuilder:
             or spec.tracking_target_instance_count is not None
             or spec.tracking_pre_cull_to_target
             or spec.tracking_clean_instance_count is not None
+            or spec.link_tracklets
+            or spec.candidates_method is not None
+            or blend_appearance
         )
         if tracking_enabled:
             cmd.append("--tracking")
@@ -387,6 +537,31 @@ class CommandBuilder:
                     ]
                 )
 
+        # Each sent only when set; `check_supported` keeps them from the
+        # legacy `track` command.
+        if spec.candidates_method is not None:
+            cmd.extend(["--candidates_method", spec.candidates_method])
+        # Only OKS scoring reads it (and OKS is the classic default); sleap-nn
+        # ignores it with another score.
+        if (
+            tracking_enabled
+            and spec.oks_stddev is not None
+            and spec.similarity in (None, "oks")
+        ):
+            cmd.extend(["--oks_stddev", str(spec.oks_stddev)])
+        if blend_appearance:
+            cmd.extend(["--appearance_weight", str(spec.appearance_weight)])
+            # sleap-nn ignores it without a blend.
+            if spec.euclidean_scale is not None:
+                cmd.extend(["--euclidean_scale", str(spec.euclidean_scale)])
+        if spec.link_tracklets:
+            cmd.append("--link_tracklets")
+        return cmd
+
+    def _add_filter_args(
+        self, cmd: List[str], spec: TrackJobSpec, use_predict: bool
+    ) -> None:
+        """Post-processing filters and preprocessing, appended to `cmd`."""
         # Post-processing filters
         if spec.filter_overlapping:
             cmd.append("--filter_overlapping")
@@ -433,8 +608,6 @@ class CommandBuilder:
             cmd.append("--ensure_rgb")
         elif spec.ensure_channels == "grayscale":
             cmd.append("--ensure_grayscale")
-
-        return cmd
 
     def build_command(
         self,

@@ -26,7 +26,11 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence
 
-from sleap_connect.jobs.builder import DEFAULT_ZMQ_PORTS, CommandBuilder
+from sleap_connect.jobs.builder import (
+    DEFAULT_ZMQ_PORTS,
+    CommandBuilder,
+    UnsupportedJobError,
+)
 from sleap_connect.jobs.process import (
     is_alive,
     read_exit_code,
@@ -306,7 +310,7 @@ class JobMethods:
                             f"post_inference[{idx}] must be an object",
                         )
                     try:
-                        TrackJobSpec.from_dict(
+                        chained = TrackJobSpec.from_dict(
                             {
                                 **entry,
                                 "type": "track",
@@ -320,12 +324,15 @@ class JobMethods:
                             JOB_SPEC_INVALID,
                             f"Invalid post_inference[{idx}] spec: {e}",
                         ) from None
+                    # Before training for hours, not when the chained job starts.
+                    await self._check_supported(chained, f"post_inference[{idx}]: ")
 
         elif isinstance(spec, TrackJobSpec):
             if spec.batch_size is not None and spec.batch_size < 1:
                 raise ProtocolError(JOB_SPEC_INVALID, "batch_size must be >= 1")
             if spec.peak_threshold is not None and spec.peak_threshold < 0:
                 raise ProtocolError(JOB_SPEC_INVALID, "peak_threshold must be >= 0")
+            await self._check_supported(spec)
 
         if self.path_policy is not None:
             self.path_policy.check(spec)
@@ -335,6 +342,17 @@ class JobMethods:
                 spec, submitted_by=getattr(conn, "peer_node_id", None)
             )
         }
+
+    async def _check_supported(self, spec: TrackJobSpec, prefix: str = "") -> None:
+        """Refuse a track spec this worker's sleap-nn can't run as asked."""
+        check = getattr(self._builder, "check_supported", None)
+        if check is None:
+            return
+        try:
+            # May read the sleap-nn version in a subprocess (once).
+            await asyncio.to_thread(check, spec)
+        except UnsupportedJobError as e:
+            raise ProtocolError(JOB_SPEC_INVALID, f"{prefix}{e}") from None
 
     async def _submit_spec(self, spec, submitted_by: Optional[str] = None) -> str:
         """Create a sanitized job record in SQLite and run the full spec in the background."""

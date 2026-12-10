@@ -25,5 +25,5 @@ jobs:
         uses: codespell-project/actions-codespell@v2
         with:
           skip: ".git*,*.css,openspec"
-          ignore_words_list: "doesnt,bistream"
+          ignore_words_list: "doesnt,bistream,mot"
           check_hidden: true

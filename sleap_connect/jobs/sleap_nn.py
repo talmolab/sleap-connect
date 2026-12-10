@@ -29,6 +29,14 @@ _PYTHON = "python.exe" if sys.platform == "win32" else "python"
 # (matches sleap-app's MIN_SLEAP_NN_PREDICT_VERSION).
 MIN_PREDICT_VERSION = "0.3.2"
 
+# First sleap-nn with `predict --tracker` (the MOT trackers), their options
+# and `--link_tracklets` (matches sleap-app's MIN_SLEAP_NN_MOT_TRACKER_VERSION).
+MIN_MOT_TRACKER_VERSION = "0.3.5"
+
+# First sleap-nn with `--appearance_weight` / `--euclidean_scale` (matches
+# sleap-app's MIN_SLEAP_NN_APPEARANCE_WEIGHT_VERSION).
+MIN_APPEARANCE_WEIGHT_VERSION = "0.3.4"
+
 # The oldest sleap-nn this worker supports fully (bbox_detr, pretrained
 # backbones, and SLP 3.0). Keep in step with the `nn` extra's floor in
 # pyproject.toml; the app reads the version from `worker.info`.
@@ -202,6 +210,16 @@ def sleap_nn_supports_predict(version: Optional[str] = None) -> bool:
         return True
     cmp = compare_pep440(ver, MIN_PREDICT_VERSION)
     return True if cmp is None else cmp >= 0
+
+
+def sleap_nn_supports_mot_trackers(version: Optional[str]) -> bool:
+    """Whether `sleap-nn` takes `--tracker` and the MOT options (>= 0.3.5).
+
+    True when the version is unknown or unparsable, like
+    `sleap_nn_supports_predict`: a job then reaches sleap-nn, which refuses
+    flags it does not know with a usage error rather than ignoring them.
+    """
+    return not is_older_than(version, MIN_MOT_TRACKER_VERSION)
 
 
 def probe_sleap_nn_metadata(timeout: float = 15.0) -> Dict[str, object]:
