@@ -4,7 +4,11 @@ import pytest
 import yaml
 
 from sleap_connect.jobs.spec import TrainJobSpec, TrackJobSpec
-from sleap_connect.jobs.builder import CommandBuilder, DEFAULT_ZMQ_PORTS
+from sleap_connect.jobs.builder import (
+    DEFAULT_ZMQ_PORTS,
+    CommandBuilder,
+    UnsupportedJobError,
+)
 
 
 class TestBuildTrainCommand:
@@ -776,19 +780,10 @@ _CLASSIC_ONLY_FLAGS = (
     "--features",
 )
 
-_MOT_ONLY_FLAGS = (
-    "--tracker",
-    "--track_buffer",
-    "--min_hits",
-    "--track_high_threshold",
-    "--track_low_threshold",
-    "--new_track_threshold",
-    "--min_match_similarity",
-    "--appearance_threshold",
-)
-
-# Every classic option an old client may send next to a MOT tracker.
-_CLASSIC_FIELDS = dict(
+# The classic tracker's original options. The spec accepts them next to a MOT
+# tracker (a client may keep them from the classic tracker's settings), and
+# the builder leaves them out of the command.
+_ORIGINAL_CLASSIC_FIELDS = dict(
     match="greedy",
     track_window=7,
     robust=0.9,
@@ -809,9 +804,6 @@ _CLASSIC_FIELDS = dict(
     kf_init_frame_count=4,
     kf_node_indices="0,1",
     kf_reset_gap_size=3,
-    candidates_method="local_queues",
-    appearance_weight=0.3,
-    euclidean_scale=10.0,
 )
 
 
@@ -854,6 +846,9 @@ class TestTrackOptionsV3:
             "--max_tracks",
             "2",
         ]
+
+    def test_empty_tracker_does_not_track(self):
+        assert "--tracking" not in _track_cmd(tracker="")
 
     def test_mot_tracker_with_every_option(self):
         cmd = _track_cmd(
@@ -909,7 +904,12 @@ class TestTrackOptionsV3:
 
     @pytest.mark.parametrize("tracker", ["sort", "bytetrack", "deepocsort"])
     def test_mot_tracker_never_gets_classic_only_flags(self, tracker):
-        cmd = _track_cmd(tracker=tracker, similarity="iou", **_CLASSIC_FIELDS)
+        cmd = _track_cmd(
+            tracker=tracker,
+            similarity="iou",
+            appearance_weight=0.0,
+            **_ORIGINAL_CLASSIC_FIELDS,
+        )
         for flag in _CLASSIC_ONLY_FLAGS:
             assert flag not in cmd, f"{flag} sent with --tracker {tracker}: {cmd}"
         assert cmd[cmd.index("--scoring_method") + 1] == "iou"
@@ -923,18 +923,9 @@ class TestTrackOptionsV3:
         assert cmd[cmd.index("--scoring_method") + 1] == scoring
         assert "--features" not in cmd
 
-    def test_mot_appearance_threshold_only_for_appearance_trackers(self):
-        assert "--appearance_threshold" not in _track_cmd(
-            tracker="bytetrack", appearance_threshold=0.4
-        )
+    def test_mot_appearance_threshold(self):
         cmd = _track_cmd(tracker="deepsort", appearance_threshold=0.4)
         assert cmd[cmd.index("--appearance_threshold") + 1] == "0.4"
-
-    @pytest.mark.parametrize("similarity", [None, "iou", "euclidean_dist"])
-    def test_mot_oks_stddev_only_with_explicit_oks(self, similarity):
-        assert "--oks_stddev" not in _track_cmd(
-            tracker="sort", similarity=similarity, oks_stddev=0.05
-        )
 
     def test_classic_new_options(self):
         cmd = _track_cmd(
@@ -958,31 +949,8 @@ class TestTrackOptionsV3:
             "--link_tracklets",
         ]
 
-    def test_classic_never_gets_mot_only_flags(self):
-        cmd = _track_cmd(
-            tracker="flow",
-            track_buffer=40,
-            min_hits=2,
-            track_high_threshold=0.6,
-            track_low_threshold=0.1,
-            new_track_threshold=0.7,
-            min_match_similarity=0.2,
-            appearance_threshold=0.5,
-        )
-        for flag in _MOT_ONLY_FLAGS:
-            assert flag not in cmd
-
-    @pytest.mark.parametrize(
-        "fields",
-        [
-            dict(tracker="flow", appearance_weight=0.3),
-            dict(tracker="kalman", appearance_weight=0.3),
-            dict(use_kalman=True, appearance_weight=0.3),
-            dict(tracker="simple", appearance_weight=0.0, euclidean_scale=5.0),
-        ],
-    )
-    def test_classic_appearance_blend_only_without_motion_model(self, fields):
-        cmd = _track_cmd(**fields)
+    def test_classic_euclidean_scale_only_with_a_blend(self):
+        cmd = _track_cmd(tracker="simple", appearance_weight=0.0, euclidean_scale=5.0)
         assert "--appearance_weight" not in cmd
         assert "--euclidean_scale" not in cmd
 
@@ -1005,9 +973,13 @@ class TestTrackOptionsV3:
         assert "--tracking" in _track_cmd(**fields)
 
     def test_classic_modifiers_alone_do_not_turn_tracking_on(self):
-        cmd = _track_cmd(oks_stddev=0.05, euclidean_scale=3.0, track_buffer=10)
+        cmd = _track_cmd(oks_stddev=0.05, euclidean_scale=3.0)
         assert "--tracking" not in cmd
         assert "--oks_stddev" not in cmd
+
+
+class TestCheckSupported:
+    """A job its worker's sleap-nn can't run is refused, naming what to change."""
 
     @pytest.mark.parametrize(
         "version,fields,message",
@@ -1015,29 +987,62 @@ class TestTrackOptionsV3:
             (
                 "0.3.4",
                 dict(tracker="bytetrack"),
-                "The bytetrack tracker needs sleap-nn >= 0.3.5",
+                r"The bytetrack tracker needs sleap-nn >= 0\.3\.5 "
+                r"\(or choose the classic tracker",
             ),
-            ("0.3.1", dict(tracker="sort"), "The sort tracker needs sleap-nn >= 0.3.5"),
+            (
+                "0.3.1",
+                dict(tracker="sort"),
+                r"The sort tracker needs sleap-nn >= 0\.3\.5",
+            ),
             (
                 "0.3.4",
                 dict(tracker="simple", link_tracklets=True),
-                "Identity linking needs sleap-nn >= 0.3.5",
+                r"Identity linking \(link_tracklets\) needs sleap-nn >= 0\.3\.5 "
+                r"\(or turn off link_tracklets\)",
             ),
             (
                 "0.3.3",
                 dict(tracker="simple", appearance_weight=0.2),
-                "Appearance weight needs sleap-nn >= 0.3.4",
+                r"Appearance weight needs sleap-nn >= 0\.3\.4 "
+                r"\(or set appearance_weight to 0\)",
+            ),
+            (
+                "0.3.1",
+                dict(candidates_method="local_queues"),
+                r"candidates_method \(sleap-nn predict\) needs sleap-nn >= 0\.3\.2",
+            ),
+            (
+                "0.3.1",
+                dict(tracker="simple", oks_stddev=0.05),
+                r"oks_stddev \(sleap-nn predict\) needs sleap-nn >= 0\.3\.2",
             ),
         ],
     )
-    def test_too_old_sleap_nn_fails_up_front(self, version, fields, message):
-        with pytest.raises(ValueError, match=message):
-            _track_cmd(version=version, **fields)
+    def test_too_old_sleap_nn_is_refused(self, version, fields, message):
+        spec = TrackJobSpec(data_path="/d/a.slp", **fields)
+        builder = CommandBuilder(sleap_nn_version=version)
+        with pytest.raises(UnsupportedJobError, match=message) as err:
+            builder.check_supported(spec)
+        assert f"This worker has sleap-nn {version}." in str(err.value)
+        with pytest.raises(UnsupportedJobError):
+            builder.build_track_command(spec)
+
+    def test_lists_every_blocked_option(self):
+        spec = TrackJobSpec(data_path="/d/a.slp", tracker="sort", link_tracklets=True)
+        with pytest.raises(UnsupportedJobError) as err:
+            CommandBuilder(sleap_nn_version="0.3.4").check_supported(spec)
+        assert "The sort tracker" in str(err.value)
+        assert "Identity linking" in str(err.value)
+        assert str(err.value).endswith("to use them.")
 
     def test_minimum_versions_are_accepted(self):
         assert "--tracker" in _track_cmd(version="0.3.5", tracker="ocsort")
         assert "--appearance_weight" in _track_cmd(
             version="0.3.4", tracker="simple", appearance_weight=0.2
+        )
+        assert "--candidates_method" in _track_cmd(
+            version="0.3.2", candidates_method="local_queues"
         )
 
     def test_unknown_version_is_not_refused(self, monkeypatch):
@@ -1049,13 +1054,13 @@ class TestTrackOptionsV3:
         cmd = CommandBuilder().build_track_command(spec)
         assert "--tracker" in cmd and "--link_tracklets" in cmd
 
-    def test_legacy_track_gets_no_new_classic_options(self):
-        cmd = _track_cmd(
-            version="0.3.1",
-            tracker="simple",
-            candidates_method="local_queues",
-            oks_stddev=0.05,
-        )
-        assert cmd[1] == "track"
-        assert "--candidates_method" not in cmd
-        assert "--oks_stddev" not in cmd
+    def test_reads_no_version_without_new_options(self, monkeypatch):
+        from sleap_connect.jobs import builder
+
+        def boom():
+            raise AssertionError("version read for a job without new options")
+
+        monkeypatch.setattr(builder, "detect_sleap_nn_version", boom)
+        spec = TrackJobSpec(data_path="/d/a.slp", tracker="flow", track_window=5)
+        CommandBuilder().check_supported(spec)
+        CommandBuilder().check_supported(TrainJobSpec(config_path="/c.yaml"))
