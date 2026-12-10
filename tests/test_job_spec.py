@@ -825,7 +825,10 @@ class TestTrackJobSpecTrackOptionsV3:
         with pytest.raises(ValueError, match="tracker must be one of"):
             self._parse(tracker=tracker)
 
-    def test_round_trips_every_new_field(self):
+    def test_empty_tracker_means_unset(self):
+        assert self._parse(tracker="").tracker is None
+
+    def test_round_trips_mot_fields(self):
         fields = {
             "tracker": "botsort",
             "similarity": "oks",
@@ -836,6 +839,16 @@ class TestTrackJobSpecTrackOptionsV3:
             "new_track_threshold": 0.7,
             "min_match_similarity": 0.2,
             "appearance_threshold": "auto",
+            "link_tracklets": True,
+            "oks_stddev": 0.05,
+        }
+        spec = self._parse(**fields)
+        assert {k: spec.to_dict()[k] for k in fields} == fields
+        assert parse_job_spec(spec.to_json()).to_dict() == spec.to_dict()
+
+    def test_round_trips_classic_fields(self):
+        fields = {
+            "tracker": "simple",
             "link_tracklets": True,
             "candidates_method": "local_queues",
             "oks_stddev": 0.05,
@@ -866,12 +879,13 @@ class TestTrackJobSpecTrackOptionsV3:
 
     @pytest.mark.parametrize("value", [-0.5, 1, "auto"])
     def test_appearance_threshold_accepts_cosine_or_auto(self, value):
-        assert self._parse(appearance_threshold=value).appearance_threshold == value
+        spec = self._parse(tracker="deepsort", appearance_threshold=value)
+        assert spec.appearance_threshold == value
 
     @pytest.mark.parametrize("value", [1.5, -1.01, "AUTO", "0.5", True])
     def test_appearance_threshold_rejects_other_values(self, value):
         with pytest.raises(ValueError, match="appearance_threshold"):
-            self._parse(appearance_threshold=value)
+            self._parse(tracker="deepsort", appearance_threshold=value)
 
     @pytest.mark.parametrize(
         "field,value",
@@ -884,29 +898,117 @@ class TestTrackJobSpecTrackOptionsV3:
             ("new_track_threshold", "0.5"),
             ("min_match_similarity", 2),
             ("link_tracklets", "yes"),
-            ("candidates_method", "sliding"),
             ("oks_stddev", 0),
+        ],
+    )
+    def test_mot_rejects_out_of_range_or_wrong_type(self, field, value):
+        with pytest.raises(ValueError, match=field):
+            self._parse(tracker="sort", similarity="oks", **{field: value})
+
+    @pytest.mark.parametrize(
+        "field,value",
+        [
+            ("candidates_method", "sliding"),
+            ("oks_stddev", -1.0),
             ("appearance_weight", 1.5),
             ("euclidean_scale", 0),
         ],
     )
-    def test_rejects_out_of_range_or_wrong_type(self, field, value):
+    def test_classic_rejects_out_of_range_or_wrong_type(self, field, value):
         with pytest.raises(ValueError, match=field):
-            self._parse(**{field: value})
+            self._parse(tracker="simple", **{field: value})
 
     @pytest.mark.parametrize(
         "similarity", ["oks", "iou", "euclidean_dist", "centroids"]
     )
     def test_mot_similarity_accepts_scoring_methods(self, similarity):
-        assert (
-            self._parse(tracker="sort", similarity=similarity).similarity == similarity
-        )
+        spec = self._parse(tracker="sort", similarity=similarity)
+        assert spec.similarity == similarity
 
     def test_mot_similarity_rejects_classic_only_scores(self):
         with pytest.raises(ValueError, match="similarity for the bytetrack tracker"):
             self._parse(tracker="bytetrack", similarity="cosine_sim")
 
+    def test_mot_empty_similarity_means_preset(self):
+        assert self._parse(tracker="sort", similarity="").similarity == ""
+
     def test_classic_similarity_is_unchanged(self):
-        assert self._parse(tracker="simple", similarity="cosine_sim").similarity == (
-            "cosine_sim"
+        spec = self._parse(tracker="simple", similarity="cosine_sim")
+        assert spec.similarity == "cosine_sim"
+
+    @pytest.mark.parametrize("tracker", [None, "simple", "flow", "kalman"])
+    @pytest.mark.parametrize(
+        "field,value",
+        [
+            ("track_buffer", 5),
+            ("min_hits", 2),
+            ("track_high_threshold", 0.6),
+            ("track_low_threshold", 0.1),
+            ("new_track_threshold", 0.6),
+            ("min_match_similarity", 0.2),
+            ("appearance_threshold", "auto"),
+        ],
+    )
+    def test_classic_rejects_mot_only_fields(self, tracker, field, value):
+        fields = {field: value}
+        if tracker is not None:
+            fields["tracker"] = tracker
+        with pytest.raises(ValueError, match=f"{field} only applies to the MOT"):
+            self._parse(**fields)
+
+    @pytest.mark.parametrize("tracker", ["sort", "bytetrack", "ocsort"])
+    def test_geometry_mot_tracker_rejects_appearance_threshold(self, tracker):
+        with pytest.raises(ValueError, match="appearance_threshold only applies"):
+            self._parse(tracker=tracker, appearance_threshold=0.3)
+
+    @pytest.mark.parametrize("similarity", [None, "iou", "euclidean_dist", "centroids"])
+    def test_mot_rejects_oks_stddev_unless_scoring_by_oks(self, similarity):
+        fields = {"tracker": "sort", "oks_stddev": 0.05}
+        if similarity:
+            fields["similarity"] = similarity
+        with pytest.raises(ValueError, match="oks_stddev only applies"):
+            self._parse(**fields)
+
+    @pytest.mark.parametrize(
+        "field,value",
+        [
+            ("candidates_method", "fixed_window"),
+            ("appearance_weight", 0.2),
+            ("euclidean_scale", 5.0),
+        ],
+    )
+    def test_mot_rejects_classic_new_options(self, field, value):
+        with pytest.raises(ValueError, match=f"{field} is an option of the classic"):
+            self._parse(tracker="bytetrack", **{field: value})
+
+    def test_mot_accepts_zero_appearance_weight(self):
+        spec = self._parse(tracker="sort", appearance_weight=0.0)
+        assert spec.appearance_weight == 0
+
+    def test_mot_lists_every_problem(self):
+        with pytest.raises(ValueError) as err:
+            self._parse(
+                tracker="sort", candidates_method="local_queues", oks_stddev=1.0
+            )
+        assert "candidates_method" in str(err.value)
+        assert "oks_stddev" in str(err.value)
+
+    def test_mot_lets_original_classic_fields_through(self):
+        """They are left out of the command, not refused."""
+        spec = self._parse(
+            tracker="bytetrack", match="greedy", track_window=5, use_kalman=True
         )
+        assert spec.track_window == 5
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {"tracker": "flow"},
+            {"tracker": "kalman"},
+            {"use_kalman": True},
+            {"tracker": "simple", "use_kalman": True},
+        ],
+    )
+    def test_appearance_weight_rejected_with_motion_model(self, fields):
+        with pytest.raises(ValueError, match="appearance_weight can't be used"):
+            self._parse(appearance_weight=0.3, **fields)
