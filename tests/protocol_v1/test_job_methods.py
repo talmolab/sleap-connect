@@ -2270,3 +2270,63 @@ class TestPredictOptionsV3Rpc:
         with pytest.raises(ProtocolError) as train_exc:
             await methods.submit({"spec": train_payload}, conn=None)
         assert train_exc.value.code == "job.spec_invalid"
+
+
+class TestSubmitRefusesOptionsTheWorkersSleapNnLacks:
+    """`jobs.submit` refuses up front what the worker's sleap-nn can't run."""
+
+    def _methods(self, store, tmp_path, version="0.3.1"):
+        from sleap_connect.jobs.builder import CommandBuilder
+
+        return JobMethods(
+            ProtocolV1Server(node_id="test-node"),
+            store,
+            JobQueue(max_concurrent=1),
+            log_dir=tmp_path / "logs",
+            command_builder=CommandBuilder(sleap_nn_version=version),
+        )
+
+    async def test_refuses_mot_track_job(self, store, tmp_path):
+        methods = self._methods(store, tmp_path)
+        payload = {
+            "type": "track",
+            "data_path": "/data/labels.slp",
+            "model_paths": ["/models/pose"],
+            "tracker": "bytetrack",
+        }
+        with pytest.raises(ProtocolError) as exc:
+            await methods.submit({"spec": payload}, conn=None)
+        assert exc.value.code == "job.spec_invalid"
+        assert "The bytetrack tracker needs sleap-nn >= 0.3.5" in str(exc.value)
+        assert await store.list_jobs() == []
+
+    async def test_refuses_train_job_whose_post_inference_needs_more(
+        self, store, tmp_path
+    ):
+        """Before training for hours, not when the chained job starts."""
+        methods = self._methods(store, tmp_path)
+        payload = {
+            "type": "train",
+            "config_path": "/data/centroid.yaml",
+            "post_inference": [{"tracker": "simple"}, {"tracker": "sort"}],
+        }
+        with pytest.raises(ProtocolError) as exc:
+            await methods.submit({"spec": payload}, conn=None)
+        assert exc.value.code == "job.spec_invalid"
+        assert "post_inference[1]: " in str(exc.value)
+        assert "The sort tracker needs sleap-nn >= 0.3.5" in str(exc.value)
+        assert await store.list_jobs() == []
+
+    async def test_refuses_inapplicable_option(self, store, tmp_path):
+        methods = self._methods(store, tmp_path, version="0.4.0a2")
+        payload = {
+            "type": "track",
+            "data_path": "/data/labels.slp",
+            "model_paths": ["/models/pose"],
+            "tracker": "sort",
+            "oks_stddev": 0.05,
+        }
+        with pytest.raises(ProtocolError) as exc:
+            await methods.submit({"spec": payload}, conn=None)
+        assert exc.value.code == "job.spec_invalid"
+        assert "oks_stddev only applies" in str(exc.value)

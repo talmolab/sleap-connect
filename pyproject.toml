@@ -98,7 +98,7 @@ asyncio_mode = "auto"
 [tool.codespell]
 # Ref: https://github.com/codespell-project/codespell#using-a-config-file
 skip = '.git*,*.css,openspec'
-ignore-words-list = 'doesnt,bistream'
+ignore-words-list = 'doesnt,bistream,mot'
 check-hidden = true
 # ignore-regex = ''
 # ignore-words-list = ''

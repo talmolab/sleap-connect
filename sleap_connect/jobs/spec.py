@@ -64,6 +64,54 @@ def _check_bool(name: str, val: Any) -> None:
         raise ValueError(f"{name} must be a boolean, got {type(val).__name__}")
 
 
+# The classic (candidate-window) tracker's modes: `tracker` values that run
+# sleap-nn's classic tracker (no `--tracker` flag).
+CLASSIC_TRACKERS = ("simple", "flow", "kalman")
+# sleap-nn's MOT trackers (`--tracker <name>`, sleap-nn >= 0.3.5).
+MOT_TRACKERS = (
+    "sort",
+    "deepsort",
+    "strongsort",
+    "bytetrack",
+    "botsort",
+    "ocsort",
+    "deepocsort",
+)
+# The MOT trackers that also associate by appearance: the only ones that
+# read `appearance_threshold`.
+APPEARANCE_MOT_TRACKERS = ("deepsort", "strongsort", "botsort", "deepocsort")
+# A MOT tracker's geometric similarity: `similarity` -> `--scoring_method`.
+MOT_SCORING_METHODS = {"oks": "oks", "iou": "iou", "euclidean_dist": "euclidean_dist"}
+# Other `similarity` names a MOT tracker takes: "centroids" is the classic
+# tracker's name for scoring by centroid distance.
+MOT_SIMILARITY_ALIASES = {"centroids": "euclidean_dist"}
+CANDIDATES_METHODS = ("fixed_window", "local_queues")
+
+# MOT options in [0, 1].
+MOT_THRESHOLD_OPTIONS = (
+    "track_high_threshold",
+    "track_low_threshold",
+    "new_track_threshold",
+    "min_match_similarity",
+)
+# MOT options passed to sleap-nn as `--<name> <value>`.
+MOT_VALUE_OPTIONS = ("track_buffer", "min_hits", *MOT_THRESHOLD_OPTIONS)
+# Fields only a MOT tracker reads (sleap-nn refuses them with the classic one).
+MOT_ONLY_FIELDS = (*MOT_VALUE_OPTIONS, "appearance_threshold")
+
+
+def is_mot_tracker(tracker: Optional[str]) -> bool:
+    """Whether `tracker` names one of sleap-nn's MOT trackers."""
+    return tracker in MOT_TRACKERS
+
+
+def mot_scoring_method(similarity: Optional[str]) -> Optional[str]:
+    """A MOT tracker's `--scoring_method` for `similarity`; None if unset/unknown."""
+    if not similarity:
+        return None
+    return MOT_SCORING_METHODS.get(similarity, MOT_SIMILARITY_ALIASES.get(similarity))
+
+
 @dataclass
 class TrainJobSpec:
     """Specification for a training job.
@@ -278,8 +326,13 @@ class TrackJobSpec:
     video_index: Optional[int] = None
     path_mappings: Dict[str, str] = field(default_factory=dict)
     # Tracking parameters
-    tracker: Optional[str] = None  # "simple", "flow", or "kalman"
-    similarity: Optional[str] = None  # "oks", "iou", "centroids", "euclidean_dist"
+    # The classic tracker ("simple", "flow", "kalman") or a MOT tracker
+    # (`MOT_TRACKERS`, sleap-nn >= 0.3.5).
+    tracker: Optional[str] = None
+    # Classic: "oks", "iou", "centroids", "euclidean_dist", ... A MOT tracker:
+    # its geometric similarity ("oks", "iou", "euclidean_dist"); unset = the
+    # tracker's preset.
+    similarity: Optional[str] = None
     match: Optional[str] = None  # "hungarian" or "greedy"
     track_window: Optional[int] = None
     robust: Optional[float] = None
@@ -301,6 +354,25 @@ class TrackJobSpec:
     kf_init_frame_count: Optional[int] = None
     kf_node_indices: Optional[str] = None
     kf_reset_gap_size: Optional[int] = None
+    # MOT tracker options (named like sleap-nn's flags; unset = the tracker's
+    # preset). Ignored by the classic tracker.
+    track_buffer: Optional[int] = None
+    min_hits: Optional[int] = None
+    track_high_threshold: Optional[float] = None
+    track_low_threshold: Optional[float] = None
+    new_track_threshold: Optional[float] = None
+    min_match_similarity: Optional[float] = None
+    # A cosine in [-1, 1] or "auto"; only the appearance MOT trackers read it.
+    appearance_threshold: Optional[Union[float, str]] = None
+    # Identity linking after tracking (either tracker family).
+    link_tracklets: bool = False
+    # Classic tracker only: "fixed_window" or "local_queues".
+    candidates_method: Optional[str] = None
+    # OKS keypoint spread (either family; read only when scoring by OKS).
+    oks_stddev: Optional[float] = None
+    # Classic tracker only: blend of appearance into the association score.
+    appearance_weight: Optional[float] = None
+    euclidean_scale: Optional[float] = None
     # Post-processing filters
     filter_overlapping: bool = False
     filter_overlapping_method: Optional[str] = None
@@ -397,7 +469,28 @@ class TrackJobSpec:
         _check_opt_str("frame_filter", self.frame_filter)
         _check_opt_int("video_index", self.video_index, min_val=0)
         _check_opt_str("tracker", self.tracker)
+        if self.tracker == "":
+            self.tracker = None  # Empty means unset, as it always has.
+        if self.tracker is not None and self.tracker not in (
+            *CLASSIC_TRACKERS,
+            *MOT_TRACKERS,
+        ):
+            raise ValueError(
+                f"tracker must be one of {list(CLASSIC_TRACKERS)} (the classic "
+                f"tracker) or {list(MOT_TRACKERS)} (MOT trackers); "
+                f"got {self.tracker!r}"
+            )
         _check_opt_str("similarity", self.similarity)
+        if (
+            is_mot_tracker(self.tracker)
+            and self.similarity
+            and mot_scoring_method(self.similarity) is None
+        ):
+            raise ValueError(
+                f"similarity for the {self.tracker} tracker must be one of "
+                f"{list(MOT_SCORING_METHODS)} or unset (the tracker's preset); "
+                f"got {self.similarity!r}"
+            )
         _check_opt_str("match", self.match)
         _check_opt_int("track_window", self.track_window, min_val=1)
         _check_opt_float("robust", self.robust, min_val=0.0, max_val=1.0)
@@ -439,6 +532,41 @@ class TrackJobSpec:
         _check_opt_int("kf_init_frame_count", self.kf_init_frame_count, min_val=1)
         _check_opt_str("kf_node_indices", self.kf_node_indices)
         _check_opt_int("kf_reset_gap_size", self.kf_reset_gap_size, min_val=0)
+        _check_opt_int("track_buffer", self.track_buffer, min_val=0)
+        _check_opt_int("min_hits", self.min_hits, min_val=1)
+        for name in MOT_THRESHOLD_OPTIONS:
+            _check_opt_float(name, getattr(self, name), min_val=0.0, max_val=1.0)
+        if isinstance(self.appearance_threshold, str):
+            if self.appearance_threshold != "auto":
+                raise ValueError(
+                    "appearance_threshold must be 'auto' or a number in [-1, 1]; "
+                    f"got {self.appearance_threshold!r}"
+                )
+        else:
+            _check_opt_float(
+                "appearance_threshold",
+                self.appearance_threshold,
+                min_val=-1.0,
+                max_val=1.0,
+            )
+        _check_bool("link_tracklets", self.link_tracklets)
+        _check_opt_str("candidates_method", self.candidates_method)
+        if (
+            self.candidates_method is not None
+            and self.candidates_method not in CANDIDATES_METHODS
+        ):
+            raise ValueError(
+                f"candidates_method must be one of {list(CANDIDATES_METHODS)} or "
+                f"unset; got {self.candidates_method!r}"
+            )
+        _check_opt_float("oks_stddev", self.oks_stddev, min_val=0.0, exclusive_min=True)
+        _check_opt_float(
+            "appearance_weight", self.appearance_weight, min_val=0.0, max_val=1.0
+        )
+        _check_opt_float(
+            "euclidean_scale", self.euclidean_scale, min_val=0.0, exclusive_min=True
+        )
+        self._check_tracker_options()
         _check_bool("filter_overlapping", self.filter_overlapping)
         _check_opt_str("filter_overlapping_method", self.filter_overlapping_method)
         _check_opt_float(
@@ -477,6 +605,53 @@ class TrackJobSpec:
             raise ValueError(
                 f"frame_filter must be one of {valid} or None; "
                 f"got {self.frame_filter!r}"
+            )
+
+    def _check_tracker_options(self) -> None:
+        """Refuse tracker options the chosen tracker can't take.
+
+        sleap-nn refuses each of these with a usage error, so they are refused
+        here, when the job is submitted. The classic tracker's original
+        options next to a MOT tracker are not refused: they are not sent.
+        """
+        if is_mot_tracker(self.tracker):
+            problems = [
+                f"{name} is an option of the classic tracker"
+                for name in ("candidates_method", "euclidean_scale")
+                if getattr(self, name) is not None
+            ]
+            if self.appearance_weight:
+                problems.append("appearance_weight is an option of the classic tracker")
+            if (
+                self.appearance_threshold is not None
+                and self.tracker not in APPEARANCE_MOT_TRACKERS
+            ):
+                problems.append(
+                    "appearance_threshold only applies to the appearance "
+                    f"trackers ({', '.join(APPEARANCE_MOT_TRACKERS)})"
+                )
+            if self.oks_stddev is not None and self.similarity != "oks":
+                problems.append(
+                    "oks_stddev only applies with similarity 'oks' "
+                    "(a tracker's preset never scores by OKS)"
+                )
+            if problems:
+                raise ValueError(
+                    f"with tracker {self.tracker!r}: {'; '.join(problems)}"
+                )
+            return
+        mot_only = [name for name in MOT_ONLY_FIELDS if getattr(self, name) is not None]
+        if mot_only:
+            raise ValueError(
+                f"{', '.join(mot_only)} only appl"
+                f"{'ies' if len(mot_only) == 1 else 'y'} to the MOT trackers "
+                f"({', '.join(MOT_TRACKERS)}), not the classic tracker"
+            )
+        motion = "kalman" if self.use_kalman else self.tracker
+        if self.appearance_weight and motion in ("flow", "kalman"):
+            raise ValueError(
+                f"appearance_weight can't be used with the {motion} tracker; "
+                "use the simple tracker, or set appearance_weight to 0"
             )
 
     def to_json(self) -> str:

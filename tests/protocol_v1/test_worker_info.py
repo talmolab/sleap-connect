@@ -120,3 +120,33 @@ async def test_managed_lifecycle_serializes_and_blocks_remote_stop(monkeypatch):
     res = await methods.shutdown({"cancel_jobs": True}, conn=local_admin)
     assert res == {"stopping": True, "surviving_jobs": 0}
     assert shutdown_calls == [True]
+
+
+async def test_advertises_track_options_v3_when_sleap_nn_has_mot_trackers(monkeypatch):
+    hardware = {**_FAKE_HARDWARE, "sleap_nn_version": "0.4.0a2"}
+    monkeypatch.setattr(worker_info, "_detect_hardware", lambda: dict(hardware))
+    methods = WorkerInfoMethods(ProtocolV1Server(node_id="n"), JobQueue())
+    assert "track_options_v3" in (await methods.info({}, conn=None))["features"]
+
+
+async def test_no_track_options_v3_with_an_older_sleap_nn(monkeypatch):
+    # _FAKE_HARDWARE has sleap-nn 0.3.3: no `--tracker`.
+    monkeypatch.setattr(worker_info, "_detect_hardware", lambda: dict(_FAKE_HARDWARE))
+    methods = WorkerInfoMethods(ProtocolV1Server(node_id="n"), JobQueue())
+    features = (await methods.info({}, conn=None))["features"]
+    assert "track_options_v3" not in features
+    assert "track_options_v2" in features
+
+
+def test_track_options_v3_version_gate():
+    def has_v3(version):
+        return "track_options_v3" in worker_info.worker_features(version)
+
+    assert not has_v3("0.3.4")
+    assert has_v3("0.3.5")
+    assert has_v3("0.4.0a0")
+    # An unreadable version isn't held back (sleap-nn then refuses what it
+    # lacks with a usage error, never silently).
+    assert has_v3("unknown")
+    assert has_v3(None)
+    assert "track_options_v3" not in worker_info.FEATURES
