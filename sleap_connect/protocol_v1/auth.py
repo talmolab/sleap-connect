@@ -220,6 +220,12 @@ class AuthMethods:
 
         if not self.pending_pairings.claim(secret, peer_key=peer_key):
             self._rate_limiter.record_failure(peer_key)
+            if self.pending_pairings.was_retired(secret):
+                raise ProtocolError(
+                    AUTH_PAIRING_EXPIRED,
+                    "This worker already paired another way, so this code no longer "
+                    "works. Get a fresh code from the worker if you need one.",
+                )
             raise ProtocolError(
                 AUTH_PAIRING_EXPIRED, "Pairing secret is invalid or already used"
             )
