@@ -1,6 +1,7 @@
 """Box inference options (`predict_options_v4`): spec, command and gating."""
 
 import json
+import os
 import subprocess
 import sys
 
@@ -145,7 +146,8 @@ def _run_probe(tmp_path, hub_source):
         [sys.executable, "-S", "-c", _FAST_META_SCRIPT],
         capture_output=True,
         text=True,
-        env={"PYTHONPATH": str(tmp_path)},
+        # Keep the rest of the environment: Windows Python needs SYSTEMROOT.
+        env={**os.environ, "PYTHONPATH": str(tmp_path)},
         timeout=60,
     )
     assert out.returncode == 0, out.stderr
