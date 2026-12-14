@@ -304,7 +304,15 @@ class TrackJobSpec:
     upload_batches: bool = False
     flip_test: bool = False
     rescore: bool = False
+    # `--rescore_threshold` (sleap-nn >= 0.4.0a0); sent only with `rescore`.
+    rescore_threshold: Optional[float] = None
     bbox_nms_iou: Optional[float] = None
+    # A box detector's input size (`--max_height` / `--max_width`).
+    max_height: Optional[int] = None
+    max_width: Optional[int] = None
+    # False = `--no-trim_instances` (sleap-nn >= 0.4.0a3); unset = sleap-nn's
+    # default (trim unused instance slots).
+    trim_instances: Optional[bool] = None
     bbox_vis_beta: Optional[float] = None
     probpose_threshold: Optional[float] = None
     chirality_view: Optional[str] = None
@@ -401,6 +409,8 @@ class TrackJobSpec:
         "predicted",
         "random",
     }
+    # Optional booleans whose False is a choice, not the default (unset).
+    _KEEP_FALSE: ClassVar[Set[str]] = {"trim_instances"}
     _VALID_CHIRALITY_VIEWS: ClassVar[Set[Optional[str]]] = {
         None,
         "auto",
@@ -428,7 +438,14 @@ class TrackJobSpec:
         _check_bool("upload_batches", self.upload_batches)
         _check_bool("flip_test", self.flip_test)
         _check_bool("rescore", self.rescore)
+        _check_opt_float(
+            "rescore_threshold", self.rescore_threshold, min_val=0.0, max_val=1.0
+        )
         _check_opt_float("bbox_nms_iou", self.bbox_nms_iou, min_val=0.0, max_val=1.0)
+        _check_opt_int("max_height", self.max_height, min_val=1)
+        _check_opt_int("max_width", self.max_width, min_val=1)
+        if self.trim_instances is not None:
+            _check_bool("trim_instances", self.trim_instances)
         _check_opt_float("bbox_vis_beta", self.bbox_vis_beta, min_val=0.0)
         _check_opt_float(
             "probpose_threshold", self.probpose_threshold, min_val=0.0, max_val=1.0
@@ -661,7 +678,7 @@ class TrackJobSpec:
         data = {
             k: v
             for k, v in data.items()
-            if v is not None and v is not False and v != []
+            if v is not None and (v is not False or k in self._KEEP_FALSE) and v != []
         }
         # Always include model_paths even if empty (it's required)
         if "model_paths" not in data:
@@ -683,7 +700,7 @@ class TrackJobSpec:
         return {
             k: v
             for k, v in data.items()
-            if v is not None and v is not False and v != []
+            if v is not None and (v is not False or k in self._KEEP_FALSE) and v != []
         }
 
     @classmethod

@@ -37,6 +37,13 @@ MIN_MOT_TRACKER_VERSION = "0.3.5"
 # sleap-app's MIN_SLEAP_NN_APPEARANCE_WEIGHT_VERSION).
 MIN_APPEARANCE_WEIGHT_VERSION = "0.3.4"
 
+# First sleap-nn with `predict --rescore_threshold` (and `--rescore`).
+MIN_RESCORE_THRESHOLD_VERSION = "0.4.0a0"
+
+# First sleap-nn with `predict --no-trim_instances` (matches sleap-app's
+# MIN_SLEAP_NN_A3_VERSION).
+MIN_TRIM_INSTANCES_VERSION = "0.4.0a3"
+
 # The oldest sleap-nn this worker supports fully (bbox_detr, pretrained
 # backbones, and SLP 3.0). Keep in step with the `nn` extra's floor in
 # pyproject.toml; the app reads the version from `worker.info`.
@@ -94,6 +101,19 @@ def _ver(name):
         return None
 def _has(*mods):
     return all(importlib.util.find_spec(m) is not None for m in mods)
+def _hf_logged_in():
+    # Whether a Hugging Face token is set (HF_TOKEN or `hf auth login`), for
+    # gated models. Only the yes/no leaves this process, never the token.
+    if importlib.util.find_spec("huggingface_hub") is None:
+        return None
+    try:
+        import huggingface_hub
+        get_token = getattr(huggingface_hub, "get_token", None)
+        if get_token is None:
+            get_token = huggingface_hub.HfFolder.get_token
+        return bool(get_token())
+    except Exception:
+        return None
 print(json.dumps({
     "sleap_nn_version": _ver("sleap-nn"),
     "sleap_io_version": _ver("sleap-io"),
@@ -102,6 +122,7 @@ print(json.dumps({
         "export": _has("onnx", "onnxruntime"),
         "tensorrt": _has("tensorrt"),
     },
+    "hf_logged_in": _hf_logged_in(),
 }))
 """
 
