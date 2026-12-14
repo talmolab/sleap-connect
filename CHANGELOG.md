@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`pair.check`: SLEAP asks before offering a worker for approval.** Before pairing, a client can send `pair.check` with `secret_hash` (SHA-256 hex of `sleap-connect:v2:pair-check:<worker nonce>:<secret>`) and learn `{"pending": true|false}`: whether this worker holds that pairing secret. The secret never travels and nothing is used up; a "no" isn't counted as a failed attempt (calls are rate limited per device instead). Workers announce it as `pair_check` in `hello.features` (new, optional; older clients ignore it) and `worker.info.features`. SLEAP uses it so a worker on `127.0.0.1:9631` that wasn't given SLEAP's code never shows an Approve card.
 - **Remote jobs run sleap-nn's MOT trackers and identity linking.** A track job's `tracker` also takes `sort`, `deepsort`, `strongsort`, `bytetrack`, `botsort`, `ocsort` and `deepocsort` (sleap-nn >= 0.3.5), with `similarity` as the tracker's scoring method (`oks`, `iou` or `euclidean_dist`; unset means the tracker's preset). New optional fields, named like sleap-nn's flags:
   - for the MOT trackers: `track_buffer`, `min_hits`, `track_high_threshold`, `track_low_threshold`, `new_track_threshold`, `min_match_similarity`, and `appearance_threshold` (a number or `"auto"`; appearance trackers only);
   - for either tracker: `link_tracklets`, and `oks_stddev` when scoring by OKS;

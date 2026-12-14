@@ -63,6 +63,28 @@ class TestHello:
 
         assert parsed.blob_port is None
 
+    def test_features_round_trip_and_are_omitted_when_none(self):
+        hello = Hello(
+            proto={"min": 2, "max": 2},
+            agent={},
+            node_id="n",
+            nonce="x",
+            features=["pair_check"],
+        )
+        assert parse_envelope(hello.to_json()).features == ["pair_check"]
+        bare = Hello(proto={"min": 2, "max": 2}, agent={}, node_id="n", nonce="x")
+        assert "features" not in bare.to_dict()
+        assert parse_envelope(bare.to_json()).features is None
+
+    def test_unusable_features_are_ignored_not_refused(self):
+        d = Hello(
+            proto={"min": 2, "max": 2}, agent={}, node_id="n", nonce="x"
+        ).to_dict()
+        d["features"] = "pair_check"
+        assert parse_envelope(json.dumps(d)).features is None
+        d["features"] = ["pair_check", 3, None]
+        assert parse_envelope(json.dumps(d)).features == ["pair_check"]
+
 
 class TestReqRes:
     """Tests for `req`/`res` correlation."""
