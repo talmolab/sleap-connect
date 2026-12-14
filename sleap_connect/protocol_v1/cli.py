@@ -1644,6 +1644,9 @@ async def _redeem_at_prompt(line: str) -> str:
     return await client.redeem(line)
 
 
+_SHORT_CODE_ALLOCATE_SECS = 3.0
+
+
 async def _offer_short_code(client, long_code: str, ttl: float):
     """Put `long_code` on offer under a short code; `None` (with a note) if not."""
     from sleap_connect.protocol_v1.short_code import ShortCodeError
@@ -1651,7 +1654,14 @@ async def _offer_short_code(client, long_code: str, ttl: float):
     if client is None or ttl < 1:
         return None
     try:
-        return await client.offer(long_code, ttl=ttl)
+        # Never hold up the long code for long: it's printed after this.
+        return await asyncio.wait_for(
+            client.offer(long_code, ttl=ttl), _SHORT_CODE_ALLOCATE_SECS
+        )
+    except asyncio.TimeoutError:
+        msg = "the pairing service didn't answer in time"
+        click.echo(click.style(f"(No short code: {msg}.)", fg="yellow"))
+        return None
     except ShortCodeError as e:
         click.echo(click.style(f"(No short code: {e})", fg="yellow"))
         return None

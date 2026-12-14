@@ -77,16 +77,48 @@ def test_no_short_code_when_off(tmp_path, capsys):
 def test_unreachable_service_still_prints_the_long_code(tmp_path, capsys, monkeypatch):
     monkeypatch.setenv("SLEAP_CODES_URL", "http://127.0.0.1:9")
 
+    seen = []
+
     async def run():
         s = _Session(tmp_path).start()
-        await _until(lambda: s.pending().pending_count() == 1)
-        await asyncio.sleep(0.05)
+        # A refused connection can take seconds on Windows.
+        await _until(
+            lambda: seen.append(capsys.readouterr().out)
+            or "".join(seen).count("sleap-") >= 1
+            and cli.PAIR_PROMPT in "".join(seen),
+            timeout=15,
+        )
         s.task.cancel()
 
     asyncio.run(run())
-    out = capsys.readouterr().out
+    out = "".join(seen)
     assert len(_codes(out)) == 1
-    assert "(No short code: Can't reach the pairing service" in out
+    assert "(No short code: " in out
+
+
+def test_a_slow_service_never_holds_up_the_long_code(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("SLEAP_CODES_URL", "http://127.0.0.1:9650")
+    monkeypatch.setattr(cli, "_SHORT_CODE_ALLOCATE_SECS", 0.1)
+
+    async def hang(self, *a, **kw):
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(CodesClient, "offer", hang)
+    seen = []
+
+    async def run():
+        s = _Session(tmp_path).start()
+        await _until(
+            lambda: seen.append(capsys.readouterr().out)
+            or cli.PAIR_PROMPT in "".join(seen),
+            timeout=5,
+        )
+        s.task.cancel()
+
+    asyncio.run(run())
+    out = "".join(seen)
+    assert len(_codes(out)) == 1
+    assert "didn't answer in time" in out
 
 
 def test_a_short_code_from_sleap_at_the_prompt_pairs(tmp_path, monkeypatch):
