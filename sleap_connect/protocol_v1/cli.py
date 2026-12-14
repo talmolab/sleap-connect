@@ -1137,8 +1137,14 @@ def serve(
         session_specs.append((resolved, m_label))
 
     invite_obj = None
+    # A short code works once, so it is only redeemed once this worker can
+    # start (its ports are free) or once it hands the code to a running one.
+    short_pair: Optional[str] = None
     if pair_invite and not is_daemon_child:
-        invite_obj = _parse_pair_invite(_redeem_pair_option(pair_invite))
+        short_pair = _check_short_pair_option(pair_invite)
+        if short_pair is None:
+            invite_obj = _parse_pair_invite(pair_invite)
+    has_invite = invite_obj is not None or short_pair is not None
 
     effective_worker_name = _default_worker_name(worker_name, ephemeral)
 
@@ -1206,7 +1212,7 @@ def serve(
                         )
                     )
 
-                asked = not (replace or reuse or invite_obj is not None)
+                asked = not (replace or reuse or has_invite)
                 if asked:  # Prompts; exits after [s], or with 3 if it can't ask.
                     choice = _ask_about_running_worker(
                         data_dir_path, running, is_background, force_stale
@@ -1215,7 +1221,7 @@ def serve(
 
                 if replace:
                     _stop_one(data_dir_path, cancel_jobs=False, force_stale=force_stale)
-                elif invite_obj is not None or reuse:
+                elif has_invite or reuse:
                     if not asked:
                         _print_worker_status(data_dir_path, running, show_footer=False)
                     # Never silently append CWD to shared_folders.json on daemon reuse!
@@ -1227,6 +1233,8 @@ def serve(
                         _print_unshared_folders(
                             data_dir_path, [spath for spath, _ in session_specs]
                         )
+                    if short_pair is not None:
+                        invite_obj = _parse_pair_invite(_redeem_pair_option(short_pair))
                     if invite_obj is not None:
                         if invite_obj.has_local_ws:
                             from sleap_connect.protocol_v1.pairing import (
@@ -1287,6 +1295,12 @@ def serve(
             sf = make_session_folder(spath, slabel, taken_labels)
             taken_labels.append(sf.label)
             session_folder_objs.append(sf)
+
+    if short_pair is not None:
+        busy = _ports_in_use(effective_host, port, blob_port)
+        if busy:
+            raise click.ClickException(_ports_in_use_message(busy))
+        invite_obj = _parse_pair_invite(_redeem_pair_option(short_pair))
 
     # Register invite secret only when needed for local WS polling (capped TTL).
     if invite_obj is not None and invite_obj.has_local_ws:
@@ -1602,6 +1616,60 @@ def _short_codes_client():
 
     url = codes_url()
     return CodesClient(url) if url else None
+
+
+def _check_short_pair_option(raw: str) -> Optional[str]:
+    """The short code a `--pair` value is, checked locally, or `None`.
+
+    Spelling and whether short codes are on are checked here, before
+    anything is sent, so a typo never uses the code up.
+    """
+    from sleap_connect.protocol_v1.short_code import (
+        MSG_OFF,
+        ShortCodeError,
+        is_short_code,
+        normalize_code,
+        parse_code,
+    )
+
+    if not is_short_code(raw):
+        return None
+    if _short_codes_client() is None:
+        raise click.BadParameter(MSG_OFF, param_hint="--pair")
+    try:
+        parse_code(raw)
+    except ShortCodeError as e:
+        raise click.BadParameter(str(e), param_hint="--pair") from e
+    return normalize_code(raw)
+
+
+def _ports_in_use(host: str, port: int, blob_port: Optional[int]) -> List[int]:
+    """The worker's ports (WebSocket, blob) something already listens on."""
+    import socket
+
+    blob = blob_port if blob_port is not None else port + DEFAULT_BLOB_PORT_OFFSET
+    busy = []
+    for bind_host, p in ((host, port), (DEFAULT_HOST, blob)):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            if sys.platform != "win32":
+                # Like the servers: a port left in TIME_WAIT is free to use.
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind((bind_host, p))
+            except OSError:
+                busy.append(p)
+    return busy
+
+
+def _ports_in_use_message(busy: List[int]) -> str:
+    ports = " and ".join(str(p) for p in busy)
+    noun = "Port" if len(busy) == 1 else "Ports"
+    verb = "is" if len(busy) == 1 else "are"
+    return (
+        f"{noun} {ports} {verb} already in use, probably by another worker. "
+        "The short code is still unused: stop the other worker, or pick free "
+        "ports with --port and --blob-port, then run this again."
+    )
 
 
 def _redeem_pair_option(raw: str) -> str:

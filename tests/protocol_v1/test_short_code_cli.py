@@ -267,3 +267,65 @@ class TestPairCommand:
         monkeypatch.setenv("SLEAP_CODES_URL", "http://127.0.0.1:9650")
         assert self._invoke(tmp_path, "--json").exit_code == 0
         assert calls == []
+
+
+def test_serve_pair_checks_its_ports_before_using_up_a_short_code(tmp_path):
+    """A port clash must not burn SLEAP's short code (it works once)."""
+    import socket
+    import threading
+
+    from click.testing import CliRunner
+
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+
+    def on_loop(coro):
+        return asyncio.run_coroutine_threadsafe(coro, loop)
+
+    fake = FakeCodesService()
+    url = on_loop(fake.start()).result(5)
+    try:
+        offer = on_loop(_client(url).offer(_sleap_code(), ttl=60)).result(5)
+        on_loop(offer.wait())  # SLEAP's side, answering if the code is claimed.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as busy:
+            busy.bind(("127.0.0.1", 0))
+            busy.listen()
+            port = busy.getsockname()[1]
+            result = CliRunner().invoke(
+                cli.serve,
+                [
+                    "--local-only",
+                    "--foreground",
+                    "--no-auto-share-cwd",
+                    "--port",
+                    str(port),
+                    "--data-dir",
+                    str(tmp_path / "worker"),
+                    "--pair",
+                    offer.code,
+                ],
+                env={
+                    "SLEAP_CODES_URL": url,
+                    "SLEAP_CONNECT_SKIP_SLEAP_NN_CHECK": "1",
+                },
+            )
+        assert result.exit_code != 0
+        assert f"Port {port} is already in use" in result.output
+        assert "still unused" in result.output
+        assert fake.claims == 0
+    finally:
+        on_loop(fake.stop()).result(5)
+        loop.call_soon_threadsafe(loop.stop)
+
+
+def test_unreachable_service_message_says_why_in_words(monkeypatch):
+    async def run():
+        with pytest.raises(ShortCodeError) as e:
+            await CodesClient("http://127.0.0.1:9", http_timeout=5).redeem(
+                "7-guitarist-revenge"
+            )
+        return str(e.value)
+
+    msg = asyncio.run(run())
+    assert "Error" not in msg  # No raw exception class names.
+    assert "nothing is listening there" in msg

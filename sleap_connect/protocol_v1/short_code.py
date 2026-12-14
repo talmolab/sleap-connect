@@ -282,7 +282,7 @@ class CodesClient:
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
             raise ShortCodeError(
                 f"Can't reach the pairing service ({self.base_url}): "
-                f"{type(e).__name__}. Use the long sleap-… code instead.",
+                f"{_unreachable_reason(e)}. Use the long sleap-… code instead.",
                 "unreachable",
             )
         if status == 429:
@@ -486,6 +486,19 @@ class ShortCodeOffer:
     async def cancel(self) -> None:
         """Withdraw the code (it stops working at once)."""
         await self.client._close(self._session, "cancelled")
+
+
+def _unreachable_reason(err: BaseException) -> str:
+    """Why the service couldn't be reached, in words (no exception names)."""
+    import aiohttp
+
+    if isinstance(err, asyncio.TimeoutError):
+        return "it didn't answer in time"
+    if isinstance(err, aiohttp.ClientConnectorError):
+        return "nothing is listening there"
+    if isinstance(err, ValueError):
+        return "its reply couldn't be read"
+    return "the connection failed"
 
 
 def _closed_error(reason: Optional[str], *, maker: bool) -> ShortCodeError:
