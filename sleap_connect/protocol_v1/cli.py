@@ -1138,7 +1138,7 @@ def serve(
 
     invite_obj = None
     if pair_invite and not is_daemon_child:
-        invite_obj = _parse_pair_invite(pair_invite)
+        invite_obj = _parse_pair_invite(_redeem_pair_option(pair_invite))
 
     effective_worker_name = _default_worker_name(worker_name, ephemeral)
 
@@ -1594,6 +1594,112 @@ def _parse_pair_invite(raw: str):
         return _read_sleap_code(raw)
     except PairCodeError as e:
         raise click.BadParameter(str(e), param_hint="--pair") from e
+
+
+def _short_codes_client():
+    """A client for the short-code service, or `None` when short codes are off."""
+    from sleap_connect.protocol_v1.short_code import CodesClient, codes_url
+
+    url = codes_url()
+    return CodesClient(url) if url else None
+
+
+def _redeem_pair_option(raw: str) -> str:
+    """The long code a short `--pair` code stands for (other codes unchanged)."""
+    from sleap_connect.protocol_v1.short_code import (
+        MSG_OFF,
+        ShortCodeError,
+        is_short_code,
+    )
+
+    if not is_short_code(raw):
+        return raw
+    client = _short_codes_client()
+    if client is None:
+        raise click.BadParameter(MSG_OFF, param_hint="--pair")
+    try:
+        return asyncio.run(client.redeem(raw))
+    except ShortCodeError as e:
+        raise click.BadParameter(str(e), param_hint="--pair") from e
+
+
+async def _redeem_at_prompt(line: str) -> str:
+    """The long code for a short code typed at the prompt (others unchanged).
+
+    Raises:
+        ShortCodeError: Short codes off, wrong words (the code is burnt), …
+    """
+    from sleap_connect.protocol_v1.short_code import (
+        MSG_OFF,
+        ShortCodeError,
+        is_short_code,
+    )
+
+    if not is_short_code(line):
+        return line
+    client = _short_codes_client()
+    if client is None:
+        raise ShortCodeError(MSG_OFF, "off")
+    click.echo("Checking the short code...")
+    return await client.redeem(line)
+
+
+async def _offer_short_code(client, long_code: str, ttl: float):
+    """Put `long_code` on offer under a short code; `None` (with a note) if not."""
+    from sleap_connect.protocol_v1.short_code import ShortCodeError
+
+    if client is None or ttl < 1:
+        return None
+    try:
+        return await client.offer(long_code, ttl=ttl)
+    except ShortCodeError as e:
+        click.echo(click.style(f"(No short code: {e})", fg="yellow"))
+        return None
+
+
+_SHORT_CODE_RETRIES = 3
+
+
+async def _keep_short_code(client, offer, long_code: str, expires_at: float, again):
+    """Wait on a short-code offer; after a wrong guess, offer a fresh one.
+
+    `again()` reprints the prompt after a message. Returns `True` once a short
+    code was used, else `None`. Never raises (but can be cancelled, which
+    withdraws the code).
+    """
+    from sleap_connect.protocol_v1.short_code import ShortCodeError
+
+    for attempt in range(_SHORT_CODE_RETRIES):
+        try:
+            await offer.wait()
+            return True
+        except ShortCodeError as e:
+            if e.kind != "bad_code":
+                if e.kind not in ("expired", "cancelled"):
+                    click.echo("")
+                    click.echo(click.style(f"(Short code stopped: {e})", fg="yellow"))
+                    again()
+                return
+            click.echo("")
+            click.echo(click.style(str(e), fg="yellow"))
+            if attempt + 1 >= _SHORT_CODE_RETRIES:
+                again()
+                return
+            offer = await _offer_short_code(client, long_code, expires_at - time.time())
+            if offer is None:
+                again()
+                return
+            _print_short_code(offer.code, fresh=True)
+            again()
+
+
+def _print_short_code(code: str, *, fresh: bool = False, indent: str = "") -> None:
+    head = "New short code" if fresh else "Short code"
+    click.echo(
+        f"{indent}{head}: "
+        + click.style(code, bold=True, fg="bright_cyan")
+        + " (type it instead of the long one; works once)"
+    )
 
 
 # Slack on top of the running worker's own invite budget (network + approval) for
@@ -2795,6 +2901,28 @@ def pair(addrs: tuple, ttl: int, data_dir: str, as_json: bool):
     _print_pair_code_box(encode_pair_code(ticket))
     click.echo(f"Paste it into {_paste_target()}. It works once.")
     _warn_if_unreachable(data_dir_path, iroh_section, addrs)
+    codes = _short_codes_client()
+    if codes is not None:
+        asyncio.run(_pair_short_code(codes, encode_pair_code(ticket), ticket))
+
+
+async def _pair_short_code(client, long_code: str, ticket) -> None:
+    """`pair` with short codes on: also offer a short code, and wait for it."""
+    offer = await _offer_short_code(client, long_code, ticket.expires_at - time.time())
+    if offer is None:
+        return
+    _print_short_code(offer.code)
+    click.echo(
+        "Waiting for SLEAP to use it (Ctrl+C stops the short code; the long "
+        "code keeps working)..."
+    )
+    if await _keep_short_code(
+        client, offer, long_code, ticket.expires_at, lambda: None
+    ):
+        click.echo(
+            click.style(_glyph("✓", "*"), fg="green")
+            + " SLEAP has the code; it finishes pairing from there."
+        )
 
 
 def _mint_ticket(data_dir: Path, addrs: tuple = (), ttl: int = PAIR_CODE_TTL_SECS):
@@ -2877,11 +3005,20 @@ def _stdin_lines() -> "asyncio.Queue[Optional[str]]":
     return queue
 
 
-def _print_session_code(code: str, ttl: float, *, prompt: bool, fresh: bool) -> None:
+def _print_session_code(
+    code: str,
+    ttl: float,
+    *,
+    prompt: bool,
+    fresh: bool,
+    short_code: Optional[str] = None,
+) -> None:
     click.echo("")
     head = "New pairing code" if fresh else "Pairing code"
     click.echo(click.style(f"{head} (valid {_format_ttl(ttl)}):", bold=True))
     click.echo(click.style(code, bold=True, fg="bright_cyan"))
+    if short_code:
+        _print_short_code(short_code)
     if prompt:
         click.echo(f"Paste it into {_paste_target()},")
         click.echo(PAIR_PROMPT, nl=False)
@@ -2915,11 +3052,30 @@ async def _pairing_session(
     """
     from sleap_connect.protocol_v1.pair_code import PairCodeError, encode_pair_code
     from sleap_connect.protocol_v1.pairing import PendingPairings
+    from sleap_connect.protocol_v1.short_code import ShortCodeError
 
     pending = PendingPairings(path=pairing_path(data_dir))
     addrs = _local_only_addrs(data_dir)
     watched: List[Tuple[str, float]] = list(watch)
     fresh = False
+    # Short codes (only with SLEAP_CODES_URL): one rides along with each
+    # worker code and is withdrawn with it.
+    codes = _short_codes_client()
+    short_task: "Optional[asyncio.Future]" = None
+
+    def prompt_again() -> None:
+        if lines is not None:
+            click.echo(PAIR_PROMPT_AGAIN, nl=False)
+
+    async def stop_short_code() -> None:
+        nonlocal short_task
+        task, short_task = short_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except BaseException:
+                pass
 
     def paired_by(secrets: Sequence[Tuple[str, float]]) -> bool:
         now = time.time()
@@ -2939,66 +3095,84 @@ async def _pairing_session(
             )
         )
 
-    while True:
-        ticket, iroh_section = _mint_ticket(data_dir, addrs, int(ttl))
-        if not fresh:
-            _warn_if_unreachable(data_dir, iroh_section, addrs)
-        _print_session_code(
-            encode_pair_code(ticket), ttl, prompt=lines is not None, fresh=fresh
-        )
-        fresh = True
-        mine = [(ticket.secret, ticket.expires_at)]
+    try:
         while True:
-            if paired_by(mine + watched):
-                withdraw_all(ticket.secret)
-                echo_paired()
-                return True
-            left = ticket.expires_at - time.time()
-            if left <= 0:
-                break
-            if lines is None:
-                await asyncio.sleep(min(poll_secs, left))
-                continue
-            try:
-                line = await asyncio.wait_for(lines.get(), min(poll_secs, left))
-            except asyncio.TimeoutError:
-                continue
-            if line is None:  # End of input: keep offering the code, stop asking.
-                lines = None
-                click.echo("")
-                continue
-            if not line.strip():
-                click.echo(PAIR_PROMPT_AGAIN, nl=False)
-                continue
-            try:
-                invite = _read_sleap_code(line)
-            except PairCodeError as e:
-                click.echo(click.style(str(e), fg="yellow"))
-                click.echo(PAIR_PROMPT_AGAIN, nl=False)
-                continue
-            if invite.has_local_ws:
-                pending.register(invite.secret, invite.expires_at)
-                watched.append((invite.secret, invite.expires_at))
-            click.echo("")
-            attempt = asyncio.ensure_future(complete_invite(invite))
-            try:
-                while not attempt.done():
-                    if paired_by(mine):  # SLEAP took the worker's code first.
-                        attempt.cancel()
-                        withdraw_all(ticket.secret)
-                        echo_paired()
-                        return True
-                    await asyncio.wait({attempt}, timeout=poll_secs)
-            finally:
-                if not attempt.done():
-                    attempt.cancel()
-            if not attempt.cancelled() and attempt.exception() is None:
-                if attempt.result():
+            ticket, iroh_section = _mint_ticket(data_dir, addrs, int(ttl))
+            if not fresh:
+                _warn_if_unreachable(data_dir, iroh_section, addrs)
+            long_code = encode_pair_code(ticket)
+            offer = await _offer_short_code(
+                codes, long_code, ticket.expires_at - time.time()
+            )
+            _print_session_code(
+                long_code,
+                ttl,
+                prompt=lines is not None,
+                fresh=fresh,
+                short_code=offer.code if offer else None,
+            )
+            if offer is not None:
+                short_task = asyncio.ensure_future(
+                    _keep_short_code(
+                        codes, offer, long_code, ticket.expires_at, prompt_again
+                    )
+                )
+            fresh = True
+            mine = [(ticket.secret, ticket.expires_at)]
+            while True:
+                if paired_by(mine + watched):
                     withdraw_all(ticket.secret)
+                    echo_paired()
                     return True
-            click.echo(PAIR_PROMPT_AGAIN, nl=False)
-        # Expired unused: withdraw it (a late claim fails) and offer a fresh one.
-        pending.remove(ticket.secret)
+                left = ticket.expires_at - time.time()
+                if left <= 0:
+                    break
+                if lines is None:
+                    await asyncio.sleep(min(poll_secs, left))
+                    continue
+                try:
+                    line = await asyncio.wait_for(lines.get(), min(poll_secs, left))
+                except asyncio.TimeoutError:
+                    continue
+                if line is None:  # End of input: keep offering the code, stop asking.
+                    lines = None
+                    click.echo("")
+                    continue
+                if not line.strip():
+                    click.echo(PAIR_PROMPT_AGAIN, nl=False)
+                    continue
+                try:
+                    invite = _read_sleap_code(await _redeem_at_prompt(line))
+                except (PairCodeError, ShortCodeError) as e:
+                    click.echo(click.style(str(e), fg="yellow"))
+                    click.echo(PAIR_PROMPT_AGAIN, nl=False)
+                    continue
+                if invite.has_local_ws:
+                    pending.register(invite.secret, invite.expires_at)
+                    watched.append((invite.secret, invite.expires_at))
+                click.echo("")
+                attempt = asyncio.ensure_future(complete_invite(invite))
+                try:
+                    while not attempt.done():
+                        if paired_by(mine):  # SLEAP took the worker's code first.
+                            attempt.cancel()
+                            withdraw_all(ticket.secret)
+                            echo_paired()
+                            return True
+                        await asyncio.wait({attempt}, timeout=poll_secs)
+                finally:
+                    if not attempt.done():
+                        attempt.cancel()
+                if not attempt.cancelled() and attempt.exception() is None:
+                    if attempt.result():
+                        withdraw_all(ticket.secret)
+                        return True
+                click.echo(PAIR_PROMPT_AGAIN, nl=False)
+            # Expired unused: withdraw it (a late claim fails) and offer a fresh one.
+            await stop_short_code()
+            pending.remove(ticket.secret)
+    finally:
+        await stop_short_code()
 
 
 async def _pairing_session_logged(data_dir: Path, **kwargs) -> None:
