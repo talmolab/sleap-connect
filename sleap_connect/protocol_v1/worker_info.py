@@ -55,8 +55,42 @@ def _run(cmd: List[str]) -> Optional[str]:
     return out.stdout
 
 
+_COMPUTE_CAP_RE = re.compile(r"^\d+\.\d+$")
+
+
+def _nvidia_smi_compute_capability() -> Optional[str]:
+    """The first GPU's compute capability ("8.6") from nvidia-smi, or None.
+
+    Its own query: drivers older than R510 don't know `compute_cap` and
+    reject the whole query, which must not hide the GPU itself.
+    """
+    out = _run(["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"])
+    if not out:
+        return None
+    first = out.strip().splitlines()[0].strip() if out.strip() else ""
+    return first if _COMPUTE_CAP_RE.match(first) else None
+
+
+def _torch_compute_capability() -> Optional[str]:
+    """The first GPU's compute capability from this Python's torch, or None."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            major, minor = torch.cuda.get_device_capability(0)
+            return f"{major}.{minor}"
+    except Exception:
+        pass
+    return None
+
+
 def _detect_gpus() -> Dict[str, Any]:
-    """GPU model, per-GPU memory, count and CUDA version."""
+    """GPU model, per-GPU memory, count, CUDA version and compute capability.
+
+    `gpu_compute_capability` (e.g. "8.6", "10.0") is left out when unknown:
+    bf16 is fast from 8.0 (Ampere), MXFP8/NVFP4 TensorRT engines need 10.0
+    (Blackwell).
+    """
     rows = _run(
         [
             "nvidia-smi",
@@ -68,12 +102,16 @@ def _detect_gpus() -> Dict[str, Any]:
         gpus = [r.split(",") for r in rows.strip().splitlines() if r.strip()]
         header = _run(["nvidia-smi"]) or ""
         cuda = re.search(r"CUDA Version:\s*([\d.]+)", header)
-        return {
+        result = {
             "gpu_model": gpus[0][0].strip(),
             "gpu_memory_mb": int(float(gpus[0][1])) if len(gpus[0]) > 1 else 0,
             "gpu_count": len(gpus),
             "cuda_version": cuda.group(1) if cuda else "unknown",
         }
+        capability = _nvidia_smi_compute_capability() or _torch_compute_capability()
+        if capability:
+            result["gpu_compute_capability"] = capability
+        return result
     try:
         import torch
 
@@ -84,6 +122,7 @@ def _detect_gpus() -> Dict[str, Any]:
                 "gpu_memory_mb": props.total_memory // (1024 * 1024),
                 "gpu_count": torch.cuda.device_count(),
                 "cuda_version": torch.version.cuda or "unknown",
+                "gpu_compute_capability": f"{props.major}.{props.minor}",
             }
     except Exception:
         pass
@@ -116,6 +155,10 @@ def _detect_hardware() -> Dict[str, Any]:
         result["sleap_io_version"] = meta["sleap_io_version"]
     if isinstance(meta.get("extras"), dict):
         result["sleap_nn_extras"] = meta["extras"]
+    # Whether sleap-nn's environment has a Hugging Face token (gated models);
+    # left out when it can't tell (no huggingface_hub, or an older probe).
+    if isinstance(meta.get("hf_logged_in"), bool):
+        result["hf_logged_in"] = meta["hf_logged_in"]
     return result
 
 
@@ -221,6 +264,10 @@ FEATURES = [
     # `probpose_threshold`, `chirality_view`, `pose_nms_oks_threshold`,
     # `pose_nms_box_iou`).
     "predict_options_v3",
+    # Box inference options from sleap-nn 0.4 predict: `rescore_threshold`,
+    # `max_height` / `max_width` (a box detector's input size) and
+    # `trim_instances: false`. Workers without this drop those fields.
+    "predict_options_v4",
     # `pair.check`: a client can ask, before pairing, whether this worker holds
     # its pairing secret (also announced in `hello.features`).
     "pair_check",

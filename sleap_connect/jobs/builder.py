@@ -11,6 +11,8 @@ from sleap_connect.jobs.sleap_nn import (
     MIN_APPEARANCE_WEIGHT_VERSION,
     MIN_MOT_TRACKER_VERSION,
     MIN_PREDICT_VERSION,
+    MIN_RESCORE_THRESHOLD_VERSION,
+    MIN_TRIM_INSTANCES_VERSION,
     detect_sleap_nn_version,
     is_older_than,
     sleap_nn_command,
@@ -92,6 +94,22 @@ def _sleap_nn_needs(spec: TrackJobSpec) -> List[_Need]:
                 "Identity linking (link_tracklets)",
                 MIN_MOT_TRACKER_VERSION,
                 "turn off link_tracklets",
+            )
+        )
+    if spec.rescore and spec.rescore_threshold is not None:
+        needs.append(
+            _Need(
+                "Rescore keypoint threshold (rescore_threshold)",
+                MIN_RESCORE_THRESHOLD_VERSION,
+                "leave rescore_threshold unset",
+            )
+        )
+    if spec.trim_instances is False:
+        needs.append(
+            _Need(
+                "Keeping unused instance slots (trim_instances: false)",
+                MIN_TRIM_INSTANCES_VERSION,
+                "leave trim_instances unset",
             )
         )
     return needs
@@ -340,6 +358,11 @@ class CommandBuilder:
                 cmd.append("--flip_test")
             if spec.rescore:
                 cmd.append("--rescore")
+                # sleap-nn ignores it (with a warning) without --rescore.
+                if spec.rescore_threshold is not None:
+                    cmd.extend(["--rescore_threshold", str(spec.rescore_threshold)])
+            if spec.trim_instances is False:
+                cmd.append("--no-trim_instances")
             if spec.bbox_nms_iou is not None:
                 cmd.extend(["--bbox_nms_iou", str(spec.bbox_nms_iou)])
             if spec.bbox_vis_beta is not None:
@@ -354,6 +377,12 @@ class CommandBuilder:
                 )
             if spec.pose_nms_box_iou is not None:
                 cmd.extend(["--pose_nms_box_iou", str(spec.pose_nms_box_iou)])
+
+        # A box detector's input size; `track` takes these flags too.
+        if spec.max_height is not None:
+            cmd.extend(["--max_height", str(spec.max_height)])
+        if spec.max_width is not None:
+            cmd.extend(["--max_width", str(spec.max_width)])
 
         if spec.slp_version and spec.slp_version != "auto":
             cmd.extend(["--slp_version", spec.slp_version])

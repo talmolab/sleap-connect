@@ -1,5 +1,7 @@
 """Tests for the `worker.info` method."""
 
+import pytest
+
 from sleap_connect.jobs.queue import JobQueue
 from sleap_connect.protocol_v1 import worker_info
 from sleap_connect.protocol_v1.server import ProtocolV1Server
@@ -150,3 +152,68 @@ def test_track_options_v3_version_gate():
     assert has_v3("unknown")
     assert has_v3(None)
     assert "track_options_v3" not in worker_info.FEATURES
+
+
+async def test_advertises_predict_options_v4(monkeypatch):
+    monkeypatch.setattr(worker_info, "_detect_hardware", lambda: dict(_FAKE_HARDWARE))
+    methods = WorkerInfoMethods(ProtocolV1Server(node_id="n"), JobQueue())
+    assert "predict_options_v4" in (await methods.info({}, conn=None))["features"]
+
+
+def _fake_nvidia_smi(compute_cap_out):
+    """A `_run` that answers the nvidia-smi queries `_detect_gpus` makes."""
+
+    def run(cmd):
+        if cmd[0] != "nvidia-smi":
+            return None
+        if cmd[1:] == ["--query-gpu=compute_cap", "--format=csv,noheader"]:
+            return compute_cap_out
+        if len(cmd) > 1 and cmd[1].startswith("--query-gpu=name"):
+            return "NVIDIA RTX PRO 6000, 97887\nNVIDIA RTX PRO 6000, 97887\n"
+        return "| NVIDIA-SMI 580.0   Driver Version: 580.0   CUDA Version: 13.0 |"
+
+    return run
+
+
+def test_reports_compute_capability_from_nvidia_smi(monkeypatch):
+    monkeypatch.setattr(worker_info, "_run", _fake_nvidia_smi("12.0\n12.0\n"))
+    gpus = worker_info._detect_gpus()
+    assert gpus["gpu_compute_capability"] == "12.0"
+    assert gpus["gpu_count"] == 2
+    assert gpus["cuda_version"] == "13.0"
+
+
+def test_old_driver_without_compute_cap_keeps_the_gpu(monkeypatch):
+    # Drivers before R510 reject the field: the query fails (None).
+    monkeypatch.setattr(worker_info, "_run", _fake_nvidia_smi(None))
+    monkeypatch.setattr(worker_info, "_torch_compute_capability", lambda: None)
+    gpus = worker_info._detect_gpus()
+    assert gpus["gpu_model"] == "NVIDIA RTX PRO 6000"
+    assert "gpu_compute_capability" not in gpus
+
+
+def test_garbage_compute_cap_falls_back_to_torch(monkeypatch):
+    monkeypatch.setattr(worker_info, "_run", _fake_nvidia_smi("[N/A]\n"))
+    monkeypatch.setattr(worker_info, "_torch_compute_capability", lambda: "8.6")
+    assert worker_info._detect_gpus()["gpu_compute_capability"] == "8.6"
+
+
+def test_detect_hardware_passes_hf_login_through(monkeypatch):
+    monkeypatch.setattr(
+        worker_info,
+        "probe_sleap_nn_metadata",
+        lambda: {"sleap_nn_version": "0.4.0a5", "hf_logged_in": False},
+    )
+    monkeypatch.setattr(worker_info, "_detect_gpus", lambda: {"gpu_count": 0})
+    assert worker_info._detect_hardware()["hf_logged_in"] is False
+
+
+@pytest.mark.parametrize("meta", [{}, {"hf_logged_in": None}, {"hf_logged_in": "yes"}])
+def test_detect_hardware_leaves_unknown_hf_login_out(monkeypatch, meta):
+    monkeypatch.setattr(
+        worker_info,
+        "probe_sleap_nn_metadata",
+        lambda: {"sleap_nn_version": "0.4.0a5", **meta},
+    )
+    monkeypatch.setattr(worker_info, "_detect_gpus", lambda: {"gpu_count": 0})
+    assert "hf_logged_in" not in worker_info._detect_hardware()
