@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Union
 
+from sleap_connect.auth.keypair import pair_check_digest
 from sleap_connect.protocol_v1.security import (
     DEFAULT_MAX_RATE_LIMIT_BUCKETS,
     PeerFailureRateLimiter,
@@ -219,6 +220,24 @@ class PendingPairings:
                 self._secrets = self._load()
             self._prune_expired()
             return self._find_constant_time(secret) is not None
+
+    def has_pending_digest(self, worker_nonce: str, digest: str) -> bool:
+        """Whether a pending secret matches a `pair.check` digest (consumes nothing).
+
+        `digest` is `pair_check_digest(worker_nonce, secret)`. Retired and
+        expired secrets never match.
+        """
+        if not isinstance(digest, str) or not digest:
+            return False
+        with _file_lock(self._path):
+            if self._path is not None:
+                self._secrets = self._load()
+            self._prune_expired()
+            found = False
+            for key in self._secrets:
+                if hmac.compare_digest(pair_check_digest(worker_nonce, key), digest):
+                    found = True
+            return found
 
     def _check_rate_limit(self, peer_key: str) -> bool:
         return self._rate_limiter.is_allowed(peer_key)

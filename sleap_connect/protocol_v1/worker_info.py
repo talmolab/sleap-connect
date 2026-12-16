@@ -268,6 +268,9 @@ FEATURES = [
     # `max_height` / `max_width` (a box detector's input size) and
     # `trim_instances: false`. Workers without this drop those fields.
     "predict_options_v4",
+    # `pair.check`: a client can ask, before pairing, whether this worker holds
+    # its pairing secret (also announced in `hello.features`).
+    "pair_check",
 ]
 
 # This worker applies a `TrackJobSpec`'s MOT tracker names and options,

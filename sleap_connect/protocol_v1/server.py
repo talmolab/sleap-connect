@@ -78,7 +78,13 @@ DEFAULT_MAX_CONNECTIONS = 64
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 # The only methods an unauthenticated connection may call.
-_UNAUTHENTICATED_METHODS = frozenset({"pair.claim", "auth.prove", "auth.local"})
+_UNAUTHENTICATED_METHODS = frozenset(
+    {"pair.claim", "pair.check", "auth.prove", "auth.local"}
+)
+
+# Announced in this worker's `hello.features`: what a client that hasn't paired
+# yet may rely on (`worker.info` needs a paired connection).
+HELLO_FEATURES = ["pair_check"]
 
 
 class TransportClosed(Exception):
@@ -759,6 +765,7 @@ class ProtocolV1Server:
             nonce=conn.own_nonce,
             blob_port=self.blob_port,
             proof=proof,
+            features=list(HELLO_FEATURES),
         )
         await transport.send(our_hello.to_json())
         return True

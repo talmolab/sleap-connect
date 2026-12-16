@@ -14,6 +14,7 @@ import websockets
 from sleap_connect.auth.keypair import (
     client_auth_payload,
     generate_keypair,
+    pair_check_digest,
     pair_claim_payload,
     public_key_to_b64,
     sign_nonce,
@@ -515,3 +516,207 @@ class TestUnpairing:
         ws2 = await _paired(port, identity, pending_pairings, priv, node_id)
         assert (await _call(ws2, 2, "test.echo", {})).result == {"echoed": {}}
         await ws2.close()
+
+
+def _check(server_nonce: str, secret: str) -> str:
+    return pair_check_digest(server_nonce, secret)
+
+
+class TestPairCheck:
+    """`pair.check`: does this worker hold the caller's secret? (consumes nothing)"""
+
+    async def test_hello_announces_pair_check(self, running_server):
+        _server, port = running_server
+        _priv, node_id = _client_identity()
+        ws, server_hello = await _hello(port, node_id)
+        assert "pair_check" in (server_hello.features or [])
+        await ws.close()
+
+    async def test_yes_for_a_pending_secret_and_nothing_is_consumed(
+        self, running_server, identity, trust_store, pending_pairings
+    ):
+        _server, port = running_server
+        priv, node_id = _client_identity()
+        ticket = pending_pairings.create(identity.node_id, [])
+        ws, server_hello = await _hello(port, node_id)
+
+        reply = await _call(
+            ws,
+            1,
+            "pair.check",
+            {"secret_hash": _check(server_hello.nonce, ticket.secret)},
+        )
+
+        assert reply.result == {"pending": True}
+        assert pending_pairings.is_pending(ticket.secret) is True
+        assert trust_store.is_trusted(node_id) is False
+        # Still unauthenticated: a check is not a pairing.
+        echo = await _call(ws, 2, "test.echo", {})
+        assert echo.error["code"] == "auth.required"
+
+        # ...and the secret still claims afterwards.
+        claim = await _call(
+            ws,
+            3,
+            "pair.claim",
+            {
+                "secret": ticket.secret,
+                "node_id": node_id,
+                "sig": _pair_sig(priv, server_hello.nonce, ticket.secret),
+            },
+        )
+        assert claim.result == {}
+        await ws.close()
+
+    async def test_no_for_an_unknown_secret(
+        self, running_server, identity, pending_pairings
+    ):
+        _server, port = running_server
+        _priv, node_id = _client_identity()
+        pending_pairings.create(identity.node_id, [])
+        ws, server_hello = await _hello(port, node_id)
+
+        reply = await _call(
+            ws,
+            1,
+            "pair.check",
+            {"secret_hash": _check(server_hello.nonce, "not-the-secret")},
+        )
+
+        assert reply.result == {"pending": False}
+        await ws.close()
+
+    async def test_digest_is_bound_to_the_connection_nonce(
+        self, running_server, identity, pending_pairings
+    ):
+        _server, port = running_server
+        _priv, node_id = _client_identity()
+        ticket = pending_pairings.create(identity.node_id, [])
+        ws1, hello1 = await _hello(port, node_id)
+        ws2, hello2 = await _hello(port, node_id)
+        assert hello1.nonce != hello2.nonce
+
+        # A digest made for connection 1 says nothing on connection 2.
+        reply = await _call(
+            ws2, 1, "pair.check", {"secret_hash": _check(hello1.nonce, ticket.secret)}
+        )
+        assert reply.result == {"pending": False}
+        await ws1.close()
+        await ws2.close()
+
+    async def test_no_for_an_expired_or_claimed_secret(
+        self, running_server, identity, pending_pairings
+    ):
+        _server, port = running_server
+        priv, node_id = _client_identity()
+        ticket = pending_pairings.create(identity.node_id, [])
+        assert pending_pairings.claim(ticket.secret) is True
+        ws, server_hello = await _hello(port, node_id)
+
+        reply = await _call(
+            ws,
+            1,
+            "pair.check",
+            {"secret_hash": _check(server_hello.nonce, ticket.secret)},
+        )
+        assert reply.result == {"pending": False}
+        await ws.close()
+
+    async def test_a_no_is_not_a_failed_attempt(
+        self, identity, trust_store, pending_pairings
+    ):
+        # Far more "no" answers than failed claims are allowed: none lock out
+        # the device's real pair.claim.
+        server_obj = ProtocolV1Server(
+            node_id=identity.node_id, sign_nonce=identity.sign
+        )
+        AuthMethods(
+            server_obj,
+            identity,
+            trust_store,
+            pending_pairings,
+            max_auth_failures=3,
+            max_pair_checks=50,
+        )
+        ws_server = await server_obj.serve("127.0.0.1", 0)
+        port = ws_server.sockets[0].getsockname()[1]
+        try:
+            priv, node_id = _client_identity()
+            ticket = pending_pairings.create(identity.node_id, [])
+            ws, server_hello = await _hello(port, node_id)
+            for i in range(10):
+                reply = await _call(
+                    ws,
+                    i + 1,
+                    "pair.check",
+                    {"secret_hash": _check(server_hello.nonce, "nope")},
+                )
+                assert reply.result == {"pending": False}
+            claim = await _call(
+                ws,
+                99,
+                "pair.claim",
+                {
+                    "secret": ticket.secret,
+                    "node_id": node_id,
+                    "sig": _pair_sig(priv, server_hello.nonce, ticket.secret),
+                },
+            )
+            assert claim.result == {}
+            await ws.close()
+        finally:
+            ws_server.close()
+            await ws_server.wait_closed()
+
+    async def test_calls_are_rate_limited(
+        self, identity, trust_store, pending_pairings
+    ):
+        server_obj = ProtocolV1Server(
+            node_id=identity.node_id, sign_nonce=identity.sign
+        )
+        AuthMethods(
+            server_obj, identity, trust_store, pending_pairings, max_pair_checks=3
+        )
+        ws_server = await server_obj.serve("127.0.0.1", 0)
+        port = ws_server.sockets[0].getsockname()[1]
+        try:
+            _priv, node_id = _client_identity()
+            ws, server_hello = await _hello(port, node_id)
+            digest = _check(server_hello.nonce, "nope")
+            for i in range(3):
+                reply = await _call(ws, i + 1, "pair.check", {"secret_hash": digest})
+                assert reply.result == {"pending": False}
+            limited = await _call(ws, 9, "pair.check", {"secret_hash": digest})
+            assert limited.error["code"] == "auth.rate_limited"
+            await ws.close()
+        finally:
+            ws_server.close()
+            await ws_server.wait_closed()
+
+    @pytest.mark.parametrize(
+        "params",
+        [{}, {"secret_hash": "abc"}, {"secret_hash": "A" * 64}, {"secret_hash": 7}],
+    )
+    async def test_malformed_hash_is_refused(self, running_server, params):
+        _server, port = running_server
+        _priv, node_id = _client_identity()
+        ws, _server_hello = await _hello(port, node_id)
+        reply = await _call(ws, 1, "pair.check", params)
+        assert reply.error["code"] == "auth.bad_signature"
+        await ws.close()
+
+    async def test_never_matches_the_plain_secret(
+        self, running_server, identity, pending_pairings
+    ):
+        # Sending the secret itself (or its bare hash) must not work: only the
+        # nonce-bound, domain-separated digest does.
+        import hashlib
+
+        _server, port = running_server
+        _priv, node_id = _client_identity()
+        ticket = pending_pairings.create(identity.node_id, [])
+        ws, _server_hello = await _hello(port, node_id)
+        bare = hashlib.sha256(ticket.secret.encode()).hexdigest()
+        reply = await _call(ws, 1, "pair.check", {"secret_hash": bare})
+        assert reply.result == {"pending": False}
+        await ws.close()

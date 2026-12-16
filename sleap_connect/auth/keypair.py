@@ -2,6 +2,7 @@
 
 import base64
 import binascii
+import hashlib
 import json
 from typing import Optional, Sequence
 
@@ -21,6 +22,8 @@ from cryptography.hazmat.primitives.serialization import (
 DOMAIN_WORKER_HELLO = "sleap-connect:v2:worker-hello:"
 DOMAIN_CLIENT_AUTH = "sleap-connect:v2:client-auth:"
 DOMAIN_PAIR_CLAIM = "sleap-connect:v2:pair-claim:"
+# Hashed, never signed: a client proves it holds a pairing secret (`pair.check`).
+DOMAIN_PAIR_CHECK = "sleap-connect:v2:pair-check:"
 DOMAIN_INVITE_OFFER = "sleap-connect:v2:invite-offer:"
 DOMAIN_INVITE_ACCEPT = "sleap-connect:v2:invite-accept:"
 
@@ -46,6 +49,21 @@ def client_auth_payload(worker_nonce: str) -> str:
     if not is_valid_nonce(worker_nonce):
         raise ValueError("worker_nonce must be a non-empty ASCII string (<= 128 chars)")
     return f"{DOMAIN_CLIENT_AUTH}{worker_nonce}"
+
+
+def pair_check_digest(worker_nonce: str, secret: str) -> str:
+    """The `pair.check` proof that a client holds `secret`, without revealing it.
+
+    SHA-256 (lowercase hex) of `"sleap-connect:v2:pair-check:<nonce>:<secret>"`,
+    bound to this connection's worker nonce so a digest seen on one connection
+    is useless on any other.
+    """
+    if not is_valid_nonce(worker_nonce):
+        raise ValueError("worker_nonce must be a non-empty ASCII string (<= 128 chars)")
+    if not isinstance(secret, str) or not secret:
+        raise ValueError("secret must be a non-empty string")
+    payload = f"{DOMAIN_PAIR_CHECK}{worker_nonce}:{secret}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def pair_claim_payload(worker_nonce: str, secret: str) -> str:
