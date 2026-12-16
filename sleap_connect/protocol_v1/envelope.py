@@ -9,7 +9,7 @@ dispatch and transport live in `server.py`.
 
 import json
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 from sleap_connect.auth.keypair import is_valid_nonce
 
@@ -43,6 +43,9 @@ class Hello:
     nonce: str
     blob_port: Optional[int] = None
     proof: Optional[str] = None
+    # Optional capabilities usable before pairing (e.g. "pair_check"). Peers
+    # that don't know the field ignore it.
+    features: Optional[List[str]] = None
     v: int = PROTOCOL_VERSION
 
     def to_dict(self) -> dict:
@@ -59,6 +62,8 @@ class Hello:
             d["blob_port"] = self.blob_port
         if self.proof is not None:
             d["proof"] = self.proof
+        if self.features is not None:
+            d["features"] = list(self.features)
         return d
 
     def to_json(self) -> str:
@@ -95,6 +100,13 @@ class Hello:
         proof = d.get("proof")
         if proof is not None and not isinstance(proof, str):
             raise EnvelopeError("hello.proof must be a string")
+        raw_features = d.get("features")
+        # Lenient on purpose: an unusable list means "no features", not a bad hello.
+        features = (
+            [f for f in raw_features if isinstance(f, str)]
+            if isinstance(raw_features, list)
+            else None
+        )
         return cls(
             v=v,
             proto=proto,
@@ -103,6 +115,7 @@ class Hello:
             nonce=nonce,
             blob_port=blob_port,
             proof=proof,
+            features=features,
         )
 
 

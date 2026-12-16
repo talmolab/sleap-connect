@@ -9,6 +9,9 @@ Security invariants (Protocol v2):
   transport. Local CLI admin commands authenticate exclusively over loopback WS via
   `auth.local` presenting the per-boot `0o600` `admin.token`.
 - Sliding-window rate limiting on failed authentication and pairing attempts.
+- `pair.check` answers whether a pending secret matches a nonce-bound SHA-256 digest
+  (`sleap-connect:v2:pair-check:<nonce>:<secret>`): the secret never travels, nothing is
+  consumed, and a plain "no" is not a failure (it is call-rate limited instead).
 - `blobs.token` mints 15-minute HMAC-SHA256 capability tokens bound to `(sha256, exp, peer_node_id)`
   for loopback Blob HTTP fetches.
 """
@@ -47,6 +50,9 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 DEFAULT_AUTH_RATE_LIMIT = 20
 DEFAULT_AUTH_RATE_WINDOW_SECS = 60.0
+# `pair.check` calls (answered yes or no) per peer per window. SLEAP asks once
+# per local poll (every 2 s), so this leaves room for a few windows at once.
+DEFAULT_PAIR_CHECK_RATE_LIMIT = 120
 
 
 class _FailureRateLimiter:
@@ -81,7 +87,7 @@ class _FailureRateLimiter:
 
 
 class AuthMethods:
-    """Registers `pair.claim`, `auth.prove`, `auth.local`, `blobs.token`, and `clients.*`."""
+    """Registers `pair.claim`, `pair.check`, `auth.prove`, `auth.local`, `blobs.token`, `clients.*`."""
 
     def __init__(
         self,
@@ -95,6 +101,7 @@ class AuthMethods:
         max_auth_failures: int = DEFAULT_AUTH_RATE_LIMIT,
         auth_rate_window_secs: float = DEFAULT_AUTH_RATE_WINDOW_SECS,
         max_rate_limit_buckets: int = DEFAULT_MAX_RATE_LIMIT_BUCKETS,
+        max_pair_checks: int = DEFAULT_PAIR_CHECK_RATE_LIMIT,
     ):
         """Wire up and register the auth method handlers."""
         self.server = server
@@ -108,8 +115,15 @@ class AuthMethods:
             window_secs=auth_rate_window_secs,
             max_buckets=max_rate_limit_buckets,
         )
+        # Counts every `pair.check` call, not only failed ones.
+        self._pair_check_limiter = PeerFailureRateLimiter(
+            max_failures=max_pair_checks,
+            window_secs=auth_rate_window_secs,
+            max_buckets=max_rate_limit_buckets,
+        )
 
         server.register("pair.claim", self.pair_claim)
+        server.register("pair.check", self.pair_check)
         server.register("auth.prove", self.auth_prove)
         server.register("auth.local", self.auth_local)
         server.register("blobs.token", self.blobs_token)
@@ -235,6 +249,37 @@ class AuthMethods:
         conn.authenticated = True
         self.server.notify_authenticated(conn)
         return {}
+
+    async def pair_check(self, params: dict, conn: Connection) -> dict:
+        """Handle `pair.check` — does this worker hold the caller's pairing secret?
+
+        The caller sends `secret_hash` = SHA-256 hex of
+        `"sleap-connect:v2:pair-check:<worker nonce>:<secret>"` and gets
+        `{"pending": bool}`. Nothing is consumed and a "no" records no failure:
+        SLEAP asks this before offering a worker for approval, and a worker
+        that hasn't been given SLEAP's code yet is the normal case.
+        """
+        peer_key = self._peer_rate_limit_key(conn)
+        self._rate_limiter.check(peer_key)
+        if not self._pair_check_limiter.is_allowed(peer_key):
+            raise ProtocolError(
+                AUTH_RATE_LIMITED, "Too many pairing checks; retry later"
+            )
+        self._pair_check_limiter.record_failure(peer_key)
+        if conn.own_nonce is None:
+            raise ProtocolError(
+                AUTH_REQUIRED, "pair.check requires a completed hello handshake first"
+            )
+        digest = params.get("secret_hash")
+        if not isinstance(digest, str) or not _SHA256_RE.match(digest):
+            self._rate_limiter.record_failure(peer_key)
+            raise ProtocolError(
+                AUTH_BAD_SIGNATURE,
+                "secret_hash must be a 64-character lowercase hex SHA-256 digest",
+            )
+        return {
+            "pending": self.pending_pairings.has_pending_digest(conn.own_nonce, digest)
+        }
 
     async def auth_prove(self, params: dict, conn: Connection) -> dict:
         """Handle `auth.prove` — already-paired client re-proving its Ed25519 identity."""

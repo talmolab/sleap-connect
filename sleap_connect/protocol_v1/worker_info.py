@@ -221,6 +221,9 @@ FEATURES = [
     # `probpose_threshold`, `chirality_view`, `pose_nms_oks_threshold`,
     # `pose_nms_box_iou`).
     "predict_options_v3",
+    # `pair.check`: a client can ask, before pairing, whether this worker holds
+    # its pairing secret (also announced in `hello.features`).
+    "pair_check",
 ]
 
 # This worker applies a `TrackJobSpec`'s MOT tracker names and options,
