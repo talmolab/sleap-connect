@@ -13,5 +13,6 @@ def _isolated_sleap_home(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("SLEAP_CONNECT_HOME", str(tmp_path_factory.mktemp("sleap-home")))
     # `serve` checks sleap-nn imports (seconds, if it's installed here).
     monkeypatch.setenv("SLEAP_CONNECT_SKIP_SLEAP_NN_CHECK", "1")
-    # Short codes stay off unless a test turns them on (never the user's service).
-    monkeypatch.delenv("SLEAP_CODES_URL", raising=False)
+    # Short codes stay off unless a test turns them on (never the real
+    # codes.sleap.ai, which is the default when the variable is unset).
+    monkeypatch.setenv("SLEAP_CODES_URL", "off")

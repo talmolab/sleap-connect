@@ -84,12 +84,26 @@ def test_is_short_code_vs_long_code():
 
 
 def test_codes_url():
-    assert codes_url({}) is None
-    assert codes_url({"SLEAP_CODES_URL": "  "}) is None
+    # Unset: the real service.
+    assert codes_url({}) == "https://codes.sleap.ai"
+    assert codes_url({}) == sc.DEFAULT_CODES_URL
+    assert sc.codes_url_is_default({})
+    # A URL overrides it.
     assert (
         codes_url({"SLEAP_CODES_URL": "http://127.0.0.1:9650/"})
         == "http://127.0.0.1:9650"
     )
+    assert not sc.codes_url_is_default({"SLEAP_CODES_URL": "http://127.0.0.1:9650"})
+    # Empty or an off word turns short codes off.
+    for off in ("", "  ", "off", "OFF", " Off ", "0", "false", "no", "none"):
+        assert codes_url({"SLEAP_CODES_URL": off}) is None, off
+        assert not sc.codes_url_is_default({"SLEAP_CODES_URL": off})
+
+
+def test_tests_never_reach_the_real_service():
+    # tests/conftest.py turns short codes off unless a test points them at a
+    # local fake.
+    assert codes_url() is None
 
 
 # -- SPAKE2 vectors (shared with the app) --------------------------------------
@@ -278,3 +292,33 @@ async def test_unreachable():
         await CodesClient("http://127.0.0.1:9", http_timeout=2).offer(LONG)
     assert e.value.kind == "unreachable"
     assert "long sleap-" in str(e.value)
+
+
+async def test_a_service_that_never_connects_gives_up_fast():
+    """A host that accepts TCP but never finishes TLS (like a black hole or a
+    half-up deploy) fails on the connect timeout, not the request timeout.
+    """
+    import time
+
+    async def silent(reader, writer):
+        await asyncio.sleep(30)
+
+    server = await asyncio.start_server(silent, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        client = CodesClient(
+            f"https://127.0.0.1:{port}", http_timeout=20, connect_timeout=0.5
+        )
+        t0 = time.monotonic()
+        with pytest.raises(ShortCodeError) as e:
+            await client.offer(LONG)
+        assert e.value.kind == "unreachable"
+        assert time.monotonic() - t0 < 5
+    finally:
+        server.close()
+
+
+def test_connect_timeout_defaults_short():
+    client = CodesClient("https://codes.sleap.ai")
+    assert client.connect_timeout == sc.CONNECT_TIMEOUT_SECS <= 3
+    assert not client.default_service

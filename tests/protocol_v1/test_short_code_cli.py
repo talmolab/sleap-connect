@@ -96,6 +96,59 @@ def test_unreachable_service_still_prints_the_long_code(tmp_path, capsys, monkey
     assert "(No short code: " in out
 
 
+def test_default_service_down_is_one_quiet_line(tmp_path, capsys, monkeypatch):
+    """With SLEAP_CODES_URL unset the built-in service is used; when it can't
+    be reached (e.g. not deployed yet) serve prints one plain line, not the
+    error, and the long code as always.
+    """
+    from sleap_connect.protocol_v1 import short_code as sc
+
+    monkeypatch.delenv("SLEAP_CODES_URL", raising=False)
+    monkeypatch.setattr(sc, "DEFAULT_CODES_URL", "http://127.0.0.1:9")
+    seen = []
+
+    async def run():
+        s = _Session(tmp_path).start()
+        await _until(
+            lambda: seen.append(capsys.readouterr().out)
+            or cli.PAIR_PROMPT in "".join(seen),
+            timeout=15,
+        )
+        s.task.cancel()
+
+    asyncio.run(run())
+    out = "".join(seen)
+    assert len(_codes(out)) == 1
+    assert out.count(sc.MSG_UNAVAILABLE) == 1
+    assert "(No short code" not in out
+    assert "127.0.0.1:9" not in out
+
+
+def test_default_service_down_is_said_once(capsys):
+    from sleap_connect.protocol_v1.short_code import MSG_UNAVAILABLE
+
+    client = CodesClient("http://127.0.0.1:9", http_timeout=2, default_service=True)
+
+    async def run():
+        for _ in range(3):
+            assert await cli._offer_short_code(client, "sleap-x", 60) is None
+
+    asyncio.run(run())
+    assert capsys.readouterr().out.count(MSG_UNAVAILABLE) == 1
+
+
+def test_short_codes_on_by_default(monkeypatch):
+    monkeypatch.delenv("SLEAP_CODES_URL", raising=False)
+    client = cli._short_codes_client()
+    assert client is not None
+    assert client.base_url == "https://codes.sleap.ai"
+    assert client.default_service
+    # A short --pair value is now checked against the service, not refused.
+    assert cli._check_short_pair_option("7-guitarist-revenge") == "7-guitarist-revenge"
+    monkeypatch.setenv("SLEAP_CODES_URL", "off")
+    assert cli._short_codes_client() is None
+
+
 def test_a_slow_service_never_holds_up_the_long_code(tmp_path, capsys, monkeypatch):
     monkeypatch.setenv("SLEAP_CODES_URL", "http://127.0.0.1:9650")
     monkeypatch.setattr(cli, "_SHORT_CODE_ALLOCATE_SECS", 0.1)

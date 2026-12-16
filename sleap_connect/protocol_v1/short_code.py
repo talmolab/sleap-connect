@@ -11,8 +11,9 @@ over the long code.
 
 The mailbox (talmolab/sleap-connect-server, ``codes/``) never sees the words
 or a key. A wrong guess burns the code (each nameplate takes one claim), and
-codes expire. Short codes are off unless ``SLEAP_CODES_URL`` is set; the long
-code always works.
+codes expire. The service is ``https://codes.sleap.ai`` unless
+``SLEAP_CODES_URL`` names another (or ``off`` turns short codes off); the long
+code always works, and is what's left when the service can't be reached.
 
 Wire format (the app mirrors it in `src/lib/protocolV1/shortCode.ts`):
 
@@ -48,6 +49,10 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from sleap_connect.protocol_v1.short_code_words import EVEN_WORDS, ODD_WORDS
 
 ENV_CODES_URL = "SLEAP_CODES_URL"
+#: The short-code service used unless ``SLEAP_CODES_URL`` says otherwise.
+DEFAULT_CODES_URL = "https://codes.sleap.ai"
+#: ``SLEAP_CODES_URL`` values (case ignored) that turn short codes off.
+OFF_VALUES = frozenset({"", "off", "0", "false", "no", "none"})
 
 ID_MAKER = b"sleap-codes/maker"
 ID_CLAIMER = b"sleap-codes/claimer"
@@ -63,6 +68,9 @@ MAX_TTL_SECS = 600
 CLAIM_TIMEOUT_SECS = 60.0
 POLL_WAIT_SECS = 20.0
 HTTP_TIMEOUT_SECS = 10.0
+#: Connecting (DNS + TCP + TLS) gives up after this, so a service that's down
+#: or not deployed costs seconds, not a full request timeout.
+CONNECT_TIMEOUT_SECS = 3.0
 
 _ODD = {w: i for i, w in enumerate(ODD_WORDS)}
 _EVEN = {w: i for i, w in enumerate(EVEN_WORDS)}
@@ -80,9 +88,10 @@ MSG_NO_SUCH_CODE = "That code has expired or was already used. Get a new one."
 MSG_EXPIRED = "The short code expired."
 MSG_RATE_LIMITED = "Too many tries. Wait a minute, then try again."
 MSG_OFF = (
-    "That's a short code, but short codes are off on this worker (set "
-    "SLEAP_CODES_URL). Use SLEAP's long sleap-… code instead."
+    "That's a short code, but short codes are off on this worker "
+    "(SLEAP_CODES_URL=off). Use SLEAP's long sleap-… code instead."
 )
+MSG_UNAVAILABLE = "(Short codes aren't available right now; use the long code.)"
 
 
 class ShortCodeError(Exception):
@@ -105,11 +114,24 @@ class ShortCodeError(Exception):
 
 
 def codes_url(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
-    """The mailbox base URL from ``SLEAP_CODES_URL``, or `None` (short codes off)."""
-    raw = (env if env is not None else os.environ).get(ENV_CODES_URL, "").strip()
-    if not raw:
+    """The mailbox base URL, or `None` when short codes are turned off.
+
+    Unset ``SLEAP_CODES_URL`` means `DEFAULT_CODES_URL`; a URL overrides it;
+    an empty value or ``off`` (also ``0``, ``false``, ``no``, ``none``) turns
+    short codes off.
+    """
+    raw = (env if env is not None else os.environ).get(ENV_CODES_URL)
+    if raw is None:
+        return DEFAULT_CODES_URL
+    raw = raw.strip()
+    if raw.lower() in OFF_VALUES:
         return None
     return raw.rstrip("/")
+
+
+def codes_url_is_default(env: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether `codes_url` is the built-in default (``SLEAP_CODES_URL`` unset)."""
+    return (env if env is not None else os.environ).get(ENV_CODES_URL) is None
 
 
 def make_code(nameplate: int, rng: Optional[Any] = None) -> str:
@@ -245,7 +267,12 @@ class _Session:
 
 
 class CodesClient:
-    """Talks to the sleap-codes mailbox at `base_url` (``SLEAP_CODES_URL``)."""
+    """Talks to the sleap-codes mailbox at `base_url` (see `codes_url`).
+
+    `default_service` marks the built-in service (nobody asked for it), so
+    callers keep quiet when it can't be reached: one plain line, then the
+    long code.
+    """
 
     def __init__(
         self,
@@ -253,10 +280,16 @@ class CodesClient:
         *,
         poll_wait: float = POLL_WAIT_SECS,
         http_timeout: float = HTTP_TIMEOUT_SECS,
+        connect_timeout: float = CONNECT_TIMEOUT_SECS,
+        default_service: bool = False,
     ):
         self.base_url = base_url.rstrip("/")
         self.poll_wait = poll_wait
         self.http_timeout = http_timeout
+        self.connect_timeout = min(connect_timeout, http_timeout)
+        self.default_service = default_service
+        #: Set once the "not available" line was shown (it isn't repeated).
+        self.said_unavailable = False
 
     async def _request(
         self,
@@ -270,7 +303,9 @@ class CodesClient:
         import aiohttp
 
         headers = {"Authorization": f"Bearer {token}"} if token else {}
-        timeout = aiohttp.ClientTimeout(total=self.http_timeout + extra_wait)
+        timeout = aiohttp.ClientTimeout(
+            total=self.http_timeout + extra_wait, connect=self.connect_timeout
+        )
         try:
             async with aiohttp.ClientSession(timeout=timeout) as http:
                 async with http.request(

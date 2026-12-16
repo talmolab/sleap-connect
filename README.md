@@ -68,11 +68,12 @@ folder you start it in (and its subfolders) with paired devices for this session
   `$SLURM_TMPDIR` when set, that keeps your paired devices) and optionally `--worker-name "Node 1"`.
   `serve` also reads SLEAP's code from `SLEAP_CONNECT_PAIR=sleap-...`, or from stdin with
   `--pair-stdin`, which keeps it out of `ps` and shell history.
-- **Short codes (preview, off by default):** with `SLEAP_CODES_URL` set to a sleap-codes service
-  (talmolab/sleap-connect-server), `serve` and `pair` also print a short code like
-  `7-guitarist-revenge` that you can type into SLEAP instead of the long one, and the prompt and
-  `serve --pair` take SLEAP's short code. It works once; a wrong guess cancels it. The long
-  `sleap-...` code always works.
+- **Short codes:** `serve` and `pair` also print a short code like `7-guitarist-revenge` that you
+  can type into SLEAP instead of the long one, and the prompt and `serve --pair` take SLEAP's short
+  code. It works once; a wrong guess cancels it. The long `sleap-...` code always works, and is all
+  you get (with one plain line) when the short-code service `https://codes.sleap.ai` can't be
+  reached. `SLEAP_CODES_URL` points at another sleap-codes service
+  (talmolab/sleap-connect-server); `SLEAP_CODES_URL=off` turns short codes off.
 - **Optional terminal reminder:** `sleap-connect shell-hook install` adds a one-line notice to new
   terminals while a worker is running (`shell-hook uninstall` removes it).
 

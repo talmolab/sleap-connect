@@ -18,3 +18,5 @@ def _never_the_real_settings_folder(tmp_path_factory, monkeypatch):
     )
     monkeypatch.delenv("SLEAP_RTC_HOME", raising=False)
     monkeypatch.delenv("SLEAP_HOME", raising=False)
+    # Unset means the real https://codes.sleap.ai; no test may reach it.
+    monkeypatch.setenv("SLEAP_CODES_URL", "off")

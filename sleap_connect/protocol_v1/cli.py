@@ -1612,10 +1612,16 @@ def _parse_pair_invite(raw: str):
 
 def _short_codes_client():
     """A client for the short-code service, or `None` when short codes are off."""
-    from sleap_connect.protocol_v1.short_code import CodesClient, codes_url
+    from sleap_connect.protocol_v1.short_code import (
+        CodesClient,
+        codes_url,
+        codes_url_is_default,
+    )
 
     url = codes_url()
-    return CodesClient(url) if url else None
+    if not url:
+        return None
+    return CodesClient(url, default_service=codes_url_is_default())
 
 
 def _check_short_pair_option(raw: str) -> Optional[str]:
@@ -1717,7 +1723,7 @@ _SHORT_CODE_ALLOCATE_SECS = 3.0
 
 async def _offer_short_code(client, long_code: str, ttl: float):
     """Put `long_code` on offer under a short code; `None` (with a note) if not."""
-    from sleap_connect.protocol_v1.short_code import ShortCodeError
+    from sleap_connect.protocol_v1.short_code import MSG_UNAVAILABLE, ShortCodeError
 
     if client is None or ttl < 1:
         return None
@@ -1726,12 +1732,20 @@ async def _offer_short_code(client, long_code: str, ttl: float):
         return await asyncio.wait_for(
             client.offer(long_code, ttl=ttl), _SHORT_CODE_ALLOCATE_SECS
         )
-    except asyncio.TimeoutError:
-        msg = "the pairing service didn't answer in time"
-        click.echo(click.style(f"(No short code: {msg}.)", fg="yellow"))
-        return None
-    except ShortCodeError as e:
-        click.echo(click.style(f"(No short code: {e})", fg="yellow"))
+    except (asyncio.TimeoutError, ShortCodeError) as e:
+        unreachable = not isinstance(e, ShortCodeError) or e.kind == "unreachable"
+        if unreachable and getattr(client, "default_service", False):
+            # The built-in service is down (or not deployed yet): one quiet
+            # line the first time, then just the long code.
+            if not getattr(client, "said_unavailable", False):
+                client.said_unavailable = True
+                click.echo(click.style(MSG_UNAVAILABLE, dim=True))
+            return None
+        if isinstance(e, ShortCodeError):
+            click.echo(click.style(f"(No short code: {e})", fg="yellow"))
+        else:
+            msg = "the pairing service didn't answer in time"
+            click.echo(click.style(f"(No short code: {msg}.)", fg="yellow"))
         return None
 
 
@@ -3136,7 +3150,7 @@ async def _pairing_session(
     addrs = _local_only_addrs(data_dir)
     watched: List[Tuple[str, float]] = list(watch)
     fresh = False
-    # Short codes (only with SLEAP_CODES_URL): one rides along with each
+    # Short codes (unless SLEAP_CODES_URL=off): one rides along with each
     # worker code and is withdrawn with it.
     codes = _short_codes_client()
     short_task: "Optional[asyncio.Future]" = None
