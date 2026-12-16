@@ -382,3 +382,19 @@ def test_unreachable_service_message_says_why_in_words(monkeypatch):
     msg = asyncio.run(run())
     assert "Error" not in msg  # No raw exception class names.
     assert "nothing is listening there" in msg
+
+
+def test_a_name_that_does_not_resolve_says_so_in_words():
+    """codes.sleap.ai before it's deployed: the name doesn't resolve."""
+
+    async def run():
+        with pytest.raises(ShortCodeError) as e:
+            await CodesClient("http://codes.invalid", http_timeout=5).redeem(
+                "7-guitarist-revenge"
+            )
+        return e.value
+
+    err = asyncio.run(run())
+    assert err.kind == "unreachable"
+    assert "Error" not in str(err)
+    assert "couldn't be found" in str(err)

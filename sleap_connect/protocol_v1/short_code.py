@@ -529,6 +529,9 @@ def _unreachable_reason(err: BaseException) -> str:
 
     if isinstance(err, asyncio.TimeoutError):
         return "it didn't answer in time"
+    dns_error = getattr(aiohttp, "ClientConnectorDNSError", None)  # aiohttp >= 3.10
+    if dns_error is not None and isinstance(err, dns_error):
+        return "its address couldn't be found"
     if isinstance(err, aiohttp.ClientConnectorError):
         return "nothing is listening there"
     if isinstance(err, ValueError):
