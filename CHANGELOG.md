@@ -7,25 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0a3] - 2026-12-17
+
+One `sleap-` pairing code for both directions. Upgrade workers along with SLEAP: a code SLEAP makes now needs this version (SLEAP's command pins it).
+
 ### Added
 
-- **`pair.check`: SLEAP asks before offering a worker for approval.** Before pairing, a client can send `pair.check` with `secret_hash` (SHA-256 hex of `sleap-connect:v2:pair-check:<worker nonce>:<secret>`) and learn `{"pending": true|false}`: whether this worker holds that pairing secret. The secret never travels and nothing is used up; a "no" isn't counted as a failed attempt (calls are rate limited per device instead). Workers announce it as `pair_check` in `hello.features` (new, optional; older clients ignore it) and `worker.info.features`. SLEAP uses it so a worker on `127.0.0.1:9631` that wasn't given SLEAP's code never shows an Approve card.
-- **Remote jobs run sleap-nn's MOT trackers and identity linking.** A track job's `tracker` also takes `sort`, `deepsort`, `strongsort`, `bytetrack`, `botsort`, `ocsort` and `deepocsort` (sleap-nn >= 0.3.5), with `similarity` as the tracker's scoring method (`oks`, `iou` or `euclidean_dist`; unset means the tracker's preset). New optional fields, named like sleap-nn's flags:
+- **`pair.check`: SLEAP asks before offering a worker for approval.** Before pairing, a client can send `pair.check` with `secret_hash` (SHA-256 hex of `sleap-connect:v2:pair-check:<worker nonce>:<secret>`) and learn `{"pending": true|false}`: whether this worker holds that pairing secret. The secret never travels and nothing is used up; a "no" isn't counted as a failed attempt (calls are rate limited per device instead). Workers announce it as `pair_check` in `hello.features` (new, optional; older clients ignore it) and `worker.info.features`. SLEAP uses it so a worker on `127.0.0.1:9631` that wasn't given SLEAP's code never shows an Approve card. ([#153](https://github.com/talmolab/sleap-connect/pull/153))
+- **Remote jobs run sleap-nn's MOT trackers and identity linking.** A track job's `tracker` also takes `sort`, `deepsort`, `strongsort`, `bytetrack`, `botsort`, `ocsort` and `deepocsort` (sleap-nn >= 0.3.5), with `similarity` as the tracker's scoring method (`oks`, `iou` or `euclidean_dist`; unset means the tracker's preset). ([#150](https://github.com/talmolab/sleap-connect/pull/150)) New optional fields, named like sleap-nn's flags:
   - for the MOT trackers: `track_buffer`, `min_hits`, `track_high_threshold`, `track_low_threshold`, `new_track_threshold`, `min_match_similarity`, and `appearance_threshold` (a number or `"auto"`; appearance trackers only);
   - for either tracker: `link_tracklets`, and `oks_stddev` when scoring by OKS;
   - for the classic tracker: `candidates_method`, `appearance_weight` (simple tracker only) and `euclidean_scale`.
   - `jobs.submit` refuses a new option the chosen tracker can't take, as sleap-nn would (for example `track_buffer` with the classic tracker, or `oks_stddev` with a MOT tracker not scoring by OKS). The classic tracker's original options sent next to a MOT tracker are left out of its command, since sleap-nn refuses them.
   - Workers advertise `track_options_v3` in `worker.info.features` when their sleap-nn takes these options. With an older sleap-nn, `jobs.submit` refuses a job that asks for them, naming the sleap-nn each needs; for a train job, that includes its `post_inference` entries. On sleap-nn older than 0.3.2 (the legacy `track` command), that includes `candidates_method` and `oks_stddev` too.
-- **Box inference options in track jobs.** New optional fields, named like sleap-nn's flags: `rescore_threshold` (with `rescore`; sleap-nn >= 0.4.0a0), `max_height` / `max_width` (a box detector's input size) and `trim_instances: false` (`--no-trim_instances`; sleap-nn >= 0.4.0a3). SLEAP already sent them; older workers dropped them. Workers advertise `predict_options_v4` in `worker.info.features`; with an older sleap-nn, `jobs.submit` refuses a job that asks for the last two.
-- **`worker.info` reports more about the machine,** for SLEAP to grey out what a worker can't run: `gpu_compute_capability` (e.g. `"8.6"`; bf16 is fast from 8.0, MXFP8/NVFP4 engines need 10.0) and `hf_logged_in` (whether sleap-nn's environment has a Hugging Face token, needed for gated models; only the yes/no is reported, never the token). Both are left out when unknown.
+- **Box inference options in track jobs.** New optional fields, named like sleap-nn's flags: `rescore_threshold` (with `rescore`; sleap-nn >= 0.4.0a0), `max_height` / `max_width` (a box detector's input size) and `trim_instances: false` (`--no-trim_instances`; sleap-nn >= 0.4.0a3). SLEAP already sent them; older workers dropped them. Workers advertise `predict_options_v4` in `worker.info.features`; with an older sleap-nn, `jobs.submit` refuses a job that asks for the last two. ([#151](https://github.com/talmolab/sleap-connect/pull/151))
+- **`worker.info` reports more about the machine,** for SLEAP to grey out what a worker can't run: `gpu_compute_capability` (e.g. `"8.6"`; bf16 is fast from 8.0, MXFP8/NVFP4 engines need 10.0) and `hf_logged_in` (whether sleap-nn's environment has a Hugging Face token, needed for gated models; only the yes/no is reported, never the token). Both are left out when unknown. ([#151](https://github.com/talmolab/sleap-connect/pull/151))
 
 ### Changed
 
 - **One pairing code for both directions.** Both sides now make the same `sleap-...` code, and it is always pasted on the other side. A worker's code (`serve`, `pair`) goes into SLEAP; SLEAP's code goes to `serve --pair` or the worker's prompt. Pasted on the wrong side, a code says so; an expired or incomplete paste says that too. ([#145](https://github.com/talmolab/sleap-connect/pull/145))
-  - Old `sleap1...` and `sleap2...` codes are still accepted for this release, but no longer printed.
+  - The separate `sleap1...` (worker) and `sleap2...` (SLEAP) codes are gone: every code is `sleap-...`. Old codes are still read for this release, so a worker and an app upgraded at different times can pair, but they are never printed.
   - A SLEAP code from this version needs this worker version (SLEAP's command already pins it).
 - **Plain `serve` in a terminal asks for SLEAP's code** as well as printing its own: whichever pairs first wins, and the other code stops working ("already paired"). Without a terminal it only prints. Its code is replaced by a fresh one every 5 minutes until a device pairs. ([#146](https://github.com/talmolab/sleap-connect/pull/146))
-- A track job naming an unknown `tracker` is refused instead of running the classic tracker.
+- A track job naming an unknown `tracker` is refused instead of running the classic tracker. ([#150](https://github.com/talmolab/sleap-connect/pull/150))
 
 ## [0.1.0a2] - 2026-12-08
 

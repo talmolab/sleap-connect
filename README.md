@@ -32,17 +32,17 @@ On this computer, or on a machine you reach through an SSH tunnel:
 
 ```bash
 cd /path/to/your/data
-uvx --python 3.11 --from "sleap-connect[nn]>=0.1.0a0" --torch-backend auto sleap-connect serve --local-only --pair sleap-...
+uvx --python 3.11 --from "sleap-connect[nn]>=0.1.0a3" --torch-backend auto sleap-connect serve --local-only --pair sleap-...
 ```
 
 On a remote machine anywhere (SLEAP desktop app):
 
 ```bash
-uvx --python 3.11 --from "sleap-connect[nn]>=0.1.0a0" --torch-backend auto sleap-connect serve --remote --pair sleap-...
+uvx --python 3.11 --from "sleap-connect[nn]>=0.1.0a3" --torch-backend auto sleap-connect serve --remote --pair sleap-...
 ```
 
-Keep the `>=0.1.0a0`: without it, uv and pip install sleap-connect 0.0.8, which can't talk to
-sleap-app 0.2.
+Keep the `>=0.1.0a3`: without it, uv and pip install sleap-connect 0.0.8, which can't talk to
+sleap-app 0.2, and an older 0.1 pre-release can't take SLEAP's `sleap-` code.
 
 `serve` runs in the foreground: press Ctrl-C to stop the worker. Training and inference jobs
 already running on the GPU keep going, and running `serve` again picks them back up. It shares the
@@ -50,18 +50,19 @@ folder you start it in (and its subfolders) with paired devices for this session
 
 - **Without `--pair`**, `serve` prints its own one-time `sleap-...` code (valid 5 minutes) to paste
   into **SLEAP ▸ Connect ▸ Add Worker**. In a terminal it also asks for a code from SLEAP: paste
-  SLEAP's code there instead (the **Copy code only** button). Whichever pairs first wins. Every 5
+  SLEAP's code there instead (**Worker already running? ▸ Copy code** in Add Worker). Whichever pairs first wins. Every 5
   minutes a fresh code replaces the old one, which stops working, until a device pairs. With no
   terminal (a service or a batch job) it only prints the codes. `sleap-connect pair` prints another.
-- **One code format, either side.** A code is always pasted on the other side from the one that
-  made it; pasted on the wrong side, it says so. Older `sleap1...` and `sleap2...` codes are still
-  accepted for this release.
+- **One code format, either side.** Every code starts with `sleap-`, whichever side made it; there
+  are no separate `sleap1...` and `sleap2...` codes anymore. A code is always pasted on the other
+  side from the one that made it; pasted on the wrong side, it says so. A worker that prints or asks
+  for a `sleap1...` or `sleap2...` code is an older release: start it again with SLEAP's command.
 - **Keep it running after you log out:** add `--background` (`-d`). A background worker stops by
   itself once its jobs are done (`--until-jobs-done`, the default); use `--idle-timeout 4h` or
   `--persistent` instead. `--max-lifetime 24h` adds a hard cap on top of any of these. Stop it with
   `sleap-connect stop`.
 - **Other commands, same version:** with `uvx`, name the version every time, e.g.
-  `uvx --from "sleap-connect>=0.1.0a0" sleap-connect status`. Or install it once (below) and run
+  `uvx --from "sleap-connect>=0.1.0a3" sleap-connect status`. Or install it once (below) and run
   `sleap-connect status`, `sleap-connect stop`, `sleap-connect pair`.
 - **SLURM and other clusters:** the foreground default is what a batch job needs. For several
   jobs sharing one NFS `$HOME`, add `--ephemeral` (a separate runtime folder per job, in
@@ -164,28 +165,28 @@ Every command takes `--help`.
 Install once to put `sleap-connect` on your `PATH`:
 
 ```bash
-uv tool install --python 3.11 "sleap-connect[nn]>=0.1.0a0" --torch-backend auto
+uv tool install --python 3.11 "sleap-connect[nn]>=0.1.0a3" --torch-backend auto
 ```
 
 Or pick a PyTorch build instead of `--torch-backend auto`:
 
 ```bash
 # CUDA GPU (here CUDA 12.8)
-uv tool install --python 3.11 "sleap-connect[nn]>=0.1.0a0" --torch-backend cu128
+uv tool install --python 3.11 "sleap-connect[nn]>=0.1.0a3" --torch-backend cu128
 
 # CPU only
-uv tool install --python 3.11 "sleap-connect[nn]>=0.1.0a0" --torch-backend cpu
+uv tool install --python 3.11 "sleap-connect[nn]>=0.1.0a3" --torch-backend cpu
 ```
 
 With pip, in an environment you manage (Python 3.11 or newer):
 
 ```bash
-pip install "sleap-connect[nn]>=0.1.0a0"
+pip install "sleap-connect[nn]>=0.1.0a3"
 ```
 
 The `nn` extra installs sleap-nn 0.4 and sleap-io 0.10 with the worker. Already have sleap-nn
 installed on its own (`uv tool install sleap-nn`)? Install the worker without the extra,
-`uv tool install "sleap-connect>=0.1.0a0"`, and it runs the `sleap-nn` on your PATH (this release is
+`uv tool install "sleap-connect>=0.1.0a3"`, and it runs the `sleap-nn` on your PATH (this release is
 built for sleap-nn 0.4: `bbox_detr`, pretrained backbones, and SLP 3.0 need `0.4.0a0` or newer,
 and `serve` and `doctor` warn when it's older; newer inference post-processing options such as
 `chirality_view` and pose NMS need `0.4.0a2` or newer; CenterNet and SSD box models work from
