@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **One pairing code for both directions.** Both sides now make the same `sleap-...` code, and it is always pasted on the other side. A worker's code (`serve`, `pair`) goes into SLEAP; SLEAP's code goes to `serve --pair` or the worker's prompt. Pasted on the wrong side, a code says so; an expired or incomplete paste says that too. ([#145](https://github.com/talmolab/sleap-connect/pull/145))
-  - Old `sleap1...` and `sleap2...` codes are still accepted for this release, but no longer printed.
+  - The separate `sleap1...` (worker) and `sleap2...` (SLEAP) codes are gone: every code is `sleap-...`. Old codes are still read for this release, so a worker and an app upgraded at different times can pair, but they are never printed.
   - A SLEAP code from this version needs this worker version (SLEAP's command already pins it).
 - **Plain `serve` in a terminal asks for SLEAP's code** as well as printing its own: whichever pairs first wins, and the other code stops working ("already paired"). Without a terminal it only prints. Its code is replaced by a fresh one every 5 minutes until a device pairs. ([#146](https://github.com/talmolab/sleap-connect/pull/146))
 - A track job naming an unknown `tracker` is refused instead of running the classic tracker.

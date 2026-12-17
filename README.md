@@ -50,12 +50,13 @@ folder you start it in (and its subfolders) with paired devices for this session
 
 - **Without `--pair`**, `serve` prints its own one-time `sleap-...` code (valid 5 minutes) to paste
   into **SLEAP ▸ Connect ▸ Add Worker**. In a terminal it also asks for a code from SLEAP: paste
-  SLEAP's code there instead (the **Copy code only** button). Whichever pairs first wins. Every 5
+  SLEAP's code there instead (**Worker already running? ▸ Copy code** in Add Worker). Whichever pairs first wins. Every 5
   minutes a fresh code replaces the old one, which stops working, until a device pairs. With no
   terminal (a service or a batch job) it only prints the codes. `sleap-connect pair` prints another.
-- **One code format, either side.** A code is always pasted on the other side from the one that
-  made it; pasted on the wrong side, it says so. Older `sleap1...` and `sleap2...` codes are still
-  accepted for this release.
+- **One code format, either side.** Every code starts with `sleap-`, whichever side made it; there
+  are no separate `sleap1...` and `sleap2...` codes anymore. A code is always pasted on the other
+  side from the one that made it; pasted on the wrong side, it says so. A worker that prints or asks
+  for a `sleap1...` or `sleap2...` code is an older release: start it again with SLEAP's command.
 - **Keep it running after you log out:** add `--background` (`-d`). A background worker stops by
   itself once its jobs are done (`--until-jobs-done`, the default); use `--idle-timeout 4h` or
   `--persistent` instead. `--max-lifetime 24h` adds a hard cap on top of any of these. Stop it with
